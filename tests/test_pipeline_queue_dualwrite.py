@@ -1045,16 +1045,24 @@ class TestArchiveStateTransitions:
         assert row['stage'] == 'archive_done'
         assert row['status'] == 'skipped_stationary'
 
-    def test_release_claim_mirrors_pending(self, geodata_db):
-        from services import archive_queue
+    @pytest.mark.parametrize("pipeline", [False, True])
+    def test_release_claim_mirrors_pending(self, geodata_db, pipeline):
+        from services import archive_queue, archive_worker
         src = '/tmp/release.mp4'
         rid = self._enqueue(geodata_db, src)
-        archive_queue.claim_next_for_worker('w1', db_path=geodata_db)
-        # pre-condition: mirror is 'in_progress'
-        assert self._pipeline_row(geodata_db, src)['status'] == 'in_progress'
+        if pipeline:
+            archive_worker._claim_via_pipeline_reader('w1', geodata_db)
+        else:
+            archive_queue.claim_next_for_worker('w1', db_path=geodata_db)
+        claimed = self._pipeline_row(geodata_db, src)
+        assert claimed['status'] == 'in_progress'
         ok = archive_queue.release_claim(rid, db_path=geodata_db)
         assert ok
-        assert self._pipeline_row(geodata_db, src)['status'] == 'pending'
+        released = self._pipeline_row(geodata_db, src)
+        assert released['status'] == 'pending'
+        assert released['claimed_by'] is None
+        assert released['claimed_at'] is None
+        assert released['attempts'] == claimed['attempts']
 
     def test_mark_failed_pending_mirrors_attempts(self, geodata_db):
         from services import archive_queue
