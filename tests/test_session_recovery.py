@@ -177,6 +177,7 @@ def test_unmounted_stale_folder_does_not_prove_rotation(tmp_path, monkeypatch):
     import config
 
     monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
     drive = tmp_path / 'part1-ro' / 'TeslaCam'
     drive.mkdir(parents=True)
     path = str(tmp_path / 'geodata.db')
@@ -329,13 +330,18 @@ def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatc
     monkeypatch.setattr(mapping_service, '_refresh_ro_mount', lambda *_: None)
     edit = tmp_path / 'part1' / 'TeslaCam'
 
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
     monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(worker.os.path, 'ismount', lambda p: Path(p) == mount.parent)
     monkeypatch.setattr(video_service, 'MNT_DIR', str(tmp_path))
     monkeypatch.setattr(video_service, 'RO_MNT_DIR', str(tmp_path))
     monkeypatch.setattr(video_service, 'current_mode', lambda: 'edit' if edit.exists() else 'present')
     if edit_first:
         edit.mkdir(parents=True)
-    clips = ('SavedClips/one/front.mp4', 'SentryClips/two/front.mp4')
+    clips = (
+        'SavedClips/one/front.mp4', 'SavedClips/TeslaCam/front.mp4',
+        'SentryClips/two/front.mp4',
+    )
 
     def after_scan(timeout):
         if edit.is_symlink():

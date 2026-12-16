@@ -24,6 +24,8 @@ The Pi needs temporary space for the ZIP. If the card fills up, free space and r
 
 The Pi presents **TeslaCam**, **LightShow**, and an optional **Music** drive to the car. File notifications, a boot scan, and periodic scans feed a local queue. The worker copies eligible clips to `~/ArchivedClips` by default. Saved and Sentry events have priority. The worker can skip RecentClips that lack GPS data.
 
+Clips you add to TeslaCam in Edit Mode keep one archive job when you return to Present Mode. The archive worker reads from the mounted TeslaCam view. When it continues a job from the other mount, it saves any suspended copy in `.staging/recovered/` before it starts a fresh copy.
+
 A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. Only a complete, validated copy replaces the destination. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists.
 
 At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.

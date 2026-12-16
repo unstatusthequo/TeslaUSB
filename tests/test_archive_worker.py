@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 import pytest
 
+import config
 from services import archive_queue
 from services import archive_worker
 from services import task_coordinator
@@ -433,6 +434,143 @@ class TestArchiveWorkerCopy:
 # ---------------------------------------------------------------------------
 # TestArchiveWorkerStableGate
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('legacy_row', [False, True])
+def test_edit_clip_copies_from_late_read_only_mount_after_source_validation(
+    db, archive_root, tmp_path, monkeypatch, legacy_row,
+):
+    edit = tmp_path / 'part1'
+    recording = tmp_path / 'part1-ro'
+    relative = 'SavedClips/event/front.mp4'
+    source = edit / 'TeslaCam' / relative
+    source.parent.mkdir(parents=True)
+    original = _build_minimal_mp4(b'original')
+    source.write_bytes(original)
+    os.utime(source, (1000, 1000))
+    if legacy_row:
+        with monkeypatch.context() as old_layout:
+            old_layout.setattr(config, 'MNT_DIR', str(tmp_path / 'other'))
+            old_layout.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'other'))
+            assert enqueue_for_archive(str(source), db_path=db)
+
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    if not legacy_row:
+        assert enqueue_for_archive(str(source), db_path=db)
+    edit.rename(recording)
+    source = recording / 'TeslaCam' / relative
+    assert source.read_bytes() == original
+    assert not enqueue_for_archive(str(source), db_path=db)
+
+    ready = False
+    monkeypatch.setattr(os.path, 'ismount', lambda path: ready and Path(path) == recording)
+
+    def process():
+        row = archive_worker._claim_via_pipeline_reader('worker', db)
+        assert row is not None
+        return archive_worker.process_one_claim(
+            row, db, archive_root, None, chunk_size=1024, max_attempts=3,
+            now_fn=lambda: 2000,
+        )
+
+    def stat_unmounted(path):
+        pytest.fail(f'tried to inspect an unmounted recording path: {path}')
+
+    with monkeypatch.context() as unmounted:
+        unmounted.setattr(archive_worker, '_safe_stat', stat_unmounted)
+        assert process() == 'pending'
+    [job] = list_queue(db_path=db)
+    assert job['attempts'] == 0
+    assert job['expected_size'] == len(original)
+
+    ready = True
+    changed = _build_minimal_mp4(b'changed source')
+    source.write_bytes(changed)
+    os.utime(source, (2000, 2000))
+    assert process() == 'pending'
+    [job] = list_queue(db_path=db)
+    assert job['attempts'] == 0
+    assert job['expected_size'] == len(changed)
+    destination = Path(archive_root) / relative
+    assert not destination.exists()
+    assert process() == 'copied'
+    assert destination.read_bytes() == source.read_bytes() == changed
+
+
+@pytest.mark.parametrize('source_missing', [False, True])
+def test_mode_switch_preserves_suspended_copy(
+    db, archive_root, tmp_path, monkeypatch, source_missing,
+):
+    edit = tmp_path / 'part1'
+    recording = tmp_path / 'part1-ro'
+    relative = 'SavedClips/event/front.mp4'
+    source = edit / 'TeslaCam' / relative
+    source.parent.mkdir(parents=True)
+    clip = _build_minimal_mp4(b'synthetic' * 128)
+    source.write_bytes(clip)
+    os.utime(source, (1000, 1000))
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(os.path, 'ismount', lambda path: Path(path) in (edit, recording)
+                        and Path(path).is_dir())
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 0.0)
+    pause = threading.Event()
+    monkeypatch.setattr(archive_worker, '_pause_event', pause)
+    monkeypatch.setattr(archive_worker, '_stop_event', threading.Event())
+    assert enqueue_for_archive(str(source), db_path=db)
+    state = archive_worker._CopyState()
+
+    def process(row=None):
+        if row is None:
+            row = claim_next_for_worker('worker', db_path=db)
+        assert row is not None
+        return archive_worker.process_one_claim(
+            row, db, archive_root, None, chunk_size=64, max_attempts=3, state=state,
+        )
+
+    pause.set()
+    assert process() == 'pending'
+    [partial] = (Path(archive_root) / '.staging').glob('*.partial')
+    assert partial.read_bytes() == clip[:64]
+    assert process() == 'pending'
+    assert partial.read_bytes() == clip[:128]
+
+    with sqlite3.connect(db) as conn:
+        duplicate_id = conn.execute(
+            "INSERT INTO archive_queue (source_path, enqueued_at) VALUES (?, ?)",
+            (str(source), '2000-01-01T00:00:00'),
+        ).lastrowid
+    duplicate = archive_queue.claim_specific_pending(duplicate_id, 'worker', db_path=db)
+    assert duplicate is not None
+    assert process(duplicate) == 'pending'
+    assert partial.read_bytes() == clip[:128]
+
+    edit.rename(recording)
+    source = recording / 'TeslaCam' / relative
+    if source_missing:
+        source.rename(tmp_path / 'rotated.mp4')
+    pause.clear()
+
+    def out_of_space(*args, **kwargs):
+        raise OSError(errno.ENOSPC, 'cannot preserve partial')
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(os, 'rename', out_of_space)
+        assert process() == 'pending'
+        assert partial.read_bytes() == clip[:128]
+        assert list_queue(db_path=db)[0]['attempts'] == 0
+
+    assert process() == ('source_gone' if source_missing else 'copied')
+    assert state.checkpoint is None
+    [saved] = (Path(archive_root) / '.staging' / 'recovered').rglob('*.partial')
+    assert saved.read_bytes() == clip[:128]
+    destination = Path(archive_root) / relative
+    if source_missing:
+        assert not destination.exists()
+        assert (tmp_path / 'rotated.mp4').read_bytes() == clip
+    else:
+        assert destination.read_bytes() == source.read_bytes() == clip
 
 
 class TestArchiveWorkerStableGate:

@@ -628,6 +628,10 @@ def compute_dest_path(source_path: str, archive_root: str,
         raise ValueError("source_path required")
     archive_root = os.path.abspath(archive_root)
     src_abs = os.path.abspath(source_path)
+    location = archive_queue.recording_location(src_abs, archive_queue.recording_mounts())
+    if location is not None:
+        _, relative = location
+        return os.path.join(archive_root, relative)
     teslacam_root = _recording_root(src_abs) or teslacam_root
     if teslacam_root:
         tc_abs = os.path.abspath(teslacam_root).rstrip(os.sep) + os.sep
@@ -709,7 +713,7 @@ def _partial_files(root: int):
                     yield fd, name
 
 
-def _preserve_partial_copies(archive_root: str) -> int:
+def _preserve_partial_copies(archive_root: str, *, staged_name: Optional[str] = None) -> int:
     if not archive_root:
         return 0
     try:
@@ -719,7 +723,17 @@ def _preserve_partial_copies(archive_root: str) -> int:
     try:
         with _recovery_dir(root, _STAGING_DIRNAME) as staging, \
                 _recovery_dir(staging, 'recovered') as recovered:
-            for fd, name in _partial_files(root):
+            if staged_name is None:
+                partials = _partial_files(root)
+            else:
+                try:
+                    info = os.stat(staged_name, dir_fd=staging, follow_symlinks=False)
+                except FileNotFoundError:
+                    return 0
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"cannot preserve non-regular staged copy {staged_name}")
+                partials = ((staging, staged_name),)
+            for fd, name in partials:
                 bucket = uuid.uuid4().hex
                 with _recovery_dir(recovered, bucket, exclusive=True) as target:
                     try:
@@ -729,7 +743,7 @@ def _preserve_partial_copies(archive_root: str) -> int:
                         raise
                     os.fsync(target)
                     os.fsync(fd)
-            return sum(1 for _ in _partial_files(recovered))
+            return 1 if staged_name is not None else sum(1 for _ in _partial_files(recovered))
     finally:
         os.close(root)
 
@@ -990,10 +1004,10 @@ class _CopyState:
     def resume(self, row_id: int, source_path: str, dest_path: str,
                st: os.stat_result) -> Optional[_Checkpoint]:
         saved = self.checkpoint
-        if saved is None or saved.source_path != source_path:
+        if saved is None or saved.row_id != row_id or saved.source_path != source_path:
             return None
         try:
-            if (saved.row_id == row_id and saved.dest_path == dest_path
+            if (saved.dest_path == dest_path
                     and saved.source == _stamp(st)
                     and saved.staged == _stamp(os.lstat(saved.partial))):
                 return saved
@@ -1018,6 +1032,7 @@ def _atomic_copy(source_path: str, dest_path: str,
                  staging_root: Optional[str] = None,
                  state: Optional[_CopyState] = None,
                  row_id: int = 0,
+                 job_path: Optional[str] = None,
                  resume: Optional[_Checkpoint] = None,
                  now_fn: Callable[[], float] = time.monotonic,
                  sleep_fn: Callable[[float], None] = time.sleep) -> int:
@@ -1137,7 +1152,8 @@ def _atomic_copy(source_path: str, dest_path: str,
             dst.flush()
             # On stop, the next worker preserves every partial on disk.
             save_progress = (yielding and state is not None
-                             and (_stop_event.is_set() or state.oldest() in (None, source_path)))
+                             and (_stop_event.is_set()
+                                  or state.oldest() in (None, job_path or source_path)))
             if not yielding or (save_progress and elapsed < budget):
                 try:
                     os.fsync(dst.fileno())
@@ -2029,21 +2045,32 @@ def _read_config_or_defaults():
 # Per-row processing (testable without a thread)
 # ---------------------------------------------------------------------------
 
+def _mounted_source_path(job_path: str) -> Optional[str]:
+    mounts = archive_queue.recording_mounts()
+    location = archive_queue.recording_location(job_path, mounts)
+    if location is not None:
+        _, relative = location
+        for mount in mounts:
+            if os.path.ismount(mount):
+                return os.path.join(mount, 'TeslaCam', relative)
+        return None
+    return job_path
+
+
 def _drive_unavailable(source_path):
+    location = archive_queue.recording_location(source_path, archive_queue.recording_mounts())
+    if location is not None:
+        mount, _ = location
+        return not os.path.ismount(mount)
     drive = _recording_root(source_path)
-    if drive is None:
-        return False
-    from config import MNT_DIR
-    if drive.parent in (Path(MNT_DIR) / 'part1-ro', Path(MNT_DIR) / 'part1'):
-        return not os.path.ismount(drive.parent)
-    return not drive.is_dir()
+    return drive is not None and not drive.is_dir()
 
 
-def _check_recording_source(row_id, source_path, db_path, state, *, missing):
-    if _drive_unavailable(source_path):
+def _check_recording_source(row_id, job_path, source_path, db_path, state, *, missing):
+    if source_path is None or _drive_unavailable(source_path):
         archive_queue.release_claim(row_id, db_path=db_path)
         if state:
-            state.deferred[source_path] = None
+            state.deferred[job_path] = None
         _set_state(source_unavailable=True)
         return 'pending'
     _set_state(source_unavailable=False)
@@ -2097,7 +2124,24 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     it directly without a thread or task_coordinator.
     """
     row_id = int(row['id'])
-    source_path = row['source_path']
+    job_path = row['source_path']
+    source_path = _mounted_source_path(job_path)
+    if source_path is None:
+        return _check_recording_source(row_id, job_path, None, db_path, state, missing=False)
+
+    checkpoint = state.checkpoint if state else None
+    if checkpoint and checkpoint.row_id == row_id and checkpoint.source_path != source_path:
+        outcome = _check_recording_source(row_id, job_path, source_path, db_path, state, missing=False)
+        if outcome:
+            return outcome
+        try:
+            _preserve_partial_copies(archive_root, staged_name=os.path.basename(checkpoint.partial))
+        except OSError as e:
+            logger.warning("archive_worker: could not preserve %s: %s", checkpoint.partial, e)
+            archive_queue.release_claim(row_id, db_path=db_path)
+            state.deferred[job_path] = None
+            return 'pending'
+        state.checkpoint = None
 
     try:
         st = _safe_stat(source_path)
@@ -2105,7 +2149,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         return archive_queue.mark_failed(
             row_id, f"stat: {e!r}", max_attempts=max_attempts, db_path=db_path,
         )
-    outcome = _check_recording_source(row_id, source_path, db_path, state, missing=st is None)
+    outcome = _check_recording_source(row_id, job_path, source_path, db_path, state, missing=st is None)
     if outcome:
         return outcome
     age = now_fn() - st.st_mtime
@@ -2135,7 +2179,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     # copies half-written RecentClips, fails moov-verify, retries,
     # and dead-letters perfectly recoverable rows after 3 attempts.
     if age < _stable_write_age_seconds_for(row) and needs_settling_check:
-        if state and state.oldest() == source_path:
+        if state and state.oldest() == job_path:
             state.discard()
         # Update the snapshot so the next pick uses fresh values.
         archive_queue.release_claim(
@@ -2184,6 +2228,11 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         )
         return 'error'
 
+    if checkpoint and checkpoint.row_id != row_id and checkpoint.dest_path == dest_path:
+        archive_queue.release_claim(row_id, db_path=db_path)
+        state.deferred[job_path] = None
+        return 'pending'
+
     resume = state.resume(row_id, source_path, dest_path, st) if state else None
     remaining = st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
@@ -2192,7 +2241,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         if state:
             if resume:
                 state.discard()
-            state.deferred[source_path] = None
+            state.deferred[job_path] = None
         archive_queue.release_claim(row_id, db_path=db_path)
         return 'pending'
     if disk_verdict == 'critical':
@@ -2235,7 +2284,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         _adaptive_pause, _pause_always = _adaptive_chunk_pause(
             chunk_pause_seconds, _fullness,
         )
-        retry = state and state.oldest() == source_path
+        retry = state and state.oldest() == job_path
         if (not retry and _pause_always and time_budget_seconds > 0
                 and chunk_size > 0 and st.st_size > 0):
             pauses_before_last_chunk = (st.st_size - 1) // chunk_size
@@ -2251,7 +2300,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             chunk_pause_always=_pause_always,
             time_budget_seconds=time_budget_seconds,
             staging_root=_staging_root(archive_root),
-            state=state, row_id=row_id, resume=resume,
+            state=state, row_id=row_id, job_path=job_path, resume=resume,
         )
     except FileNotFoundError as e:
         if ((e.filename is not None and e.filename != source_path)
@@ -2260,7 +2309,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             return 'pending'
         # Tesla rotated the source between stat() and open() — normal,
         # not retryable.
-        return _check_recording_source(row_id, source_path, db_path, state, missing=True)
+        return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
     except _CopyDeferred as e:
         logger.debug(
             "archive_worker: deferring %s until the next retry round (%s)",
@@ -2268,7 +2317,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         )
         archive_queue.release_claim(row_id, db_path=db_path)
         if state:
-            state.deferred[source_path] = None
+            state.deferred[job_path] = None
         return 'pending'
     except _CopyMoovIncomplete as e:
         # Tesla writes RecentClips in ~60-second segments and only
@@ -2284,7 +2333,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # rotates RecentClips slots, the producer's stat() resolves
         # to a different size/mtime, and the row reaches
         # ``mark_source_gone`` when the file finally vanishes.
-        defer_count = _bump_moov_defer_count(source_path)
+        defer_count = _bump_moov_defer_count(job_path)
         if defer_count > _MOOV_DEFER_CAP:
             # Backstop for the rare "stable + corrupt" case (bad SD
             # block, Tesla crashed mid-segment then never rotated):
@@ -2300,7 +2349,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 "being written: %r",
                 source_path, defer_count, _MOOV_DEFER_CAP, e,
             )
-            _reset_moov_defer_count(source_path)
+            _reset_moov_defer_count(job_path)
             new_status = archive_queue.mark_failed(
                 row_id,
                 f"copy: moov-incomplete after {defer_count} defers: {e!r}",
@@ -2330,8 +2379,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         )
         st = _safe_stat(source_path)
         if st is None:
-            _reset_moov_defer_count(source_path)
-            return _check_recording_source(row_id, source_path, db_path, state, missing=True)
+            _reset_moov_defer_count(job_path)
+            return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
         archive_queue.release_claim(
             row_id,
             expected_size=st.st_size,
@@ -2357,7 +2406,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     # Success — mark copied AND enqueue into the indexer queue.
     # Drop any moov-defer counter for this source so a row that
     # recovered after N < cap defers doesn't leave stale state behind.
-    _reset_moov_defer_count(source_path)
+    _reset_moov_defer_count(job_path)
     archive_queue.mark_copied(row_id, dest_path, db_path=db_path)
     # Issue #197: while the just-copied file's pages are still hot
     # in the kernel page cache, parse SEI + mvhd inline and write
