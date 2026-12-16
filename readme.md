@@ -6,13 +6,19 @@ This unofficial community fork builds on Michael Hacker's work as `mphacker`. Th
 
 ## Development status
 
-**Unreleased.** This guide covers the [archive development snapshot](https://github.com/unstatusthequo/TeslaUSB/commit/73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a). The [changelog](CHANGELOG.md) links each change to its pull request and test results. See [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) for live status.
+**Unreleased.** See the [changelog](CHANGELOG.md) for changes and test results, [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) for work under review, and [GitHub milestones](https://github.com/unstatusthequo/TeslaUSB/milestones) for the roadmap.
 
 Large clips can now yield to smaller files and resume on a later turn. Both queue readers passed tests at simulated 95% disk usage. Recording, playback, and watchdog behavior still need tests on a Pi and in a vehicle. The original maintainer reported performance problems on the Pi Zero 2 W.
 
 If your checkout uses port 5000 and has no `config.yaml`, use the [guide for the earlier fork](docs/operator/LEGACY_SETUP.md). The archive version uses port 80 and a different installer.
 
 ![Map with a trip route and an event preview](docs/screenshots/map-event-popup.png)
+
+## Download an event
+
+On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.
+
+The Pi needs temporary space for the ZIP. If the card fills up, free space and retry. Check the downloaded files before deleting any originals. Downloads from RecentClips and ArchivedClips cover the selected session.
 
 ## How the archive works
 

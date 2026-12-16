@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-These entries describe the archive development tree. The linked pull requests show the current review and merge status. A merge into another development branch does not by itself put a change on [main](https://github.com/unstatusthequo/TeslaUSB/tree/main).
+### Event downloads
+
+- [#6](https://github.com/unstatusthequo/TeslaUSB/issues/6) fixes incomplete SavedClips and SentryClips downloads. **Download ZIP** now includes every supported video in the event folder. The old export kept one file per camera and omitted 12 of 18 files in a three-minute, six-camera test.
+- [#34](https://github.com/unstatusthequo/TeslaUSB/issues/34) removes partial ZIPs after a write failure. If the card fills up, the download returns HTTP 507 with instructions to free space and retry.
+
+### Archive baseline
+
+The following changes are on [main](https://github.com/unstatusthequo/TeslaUSB/tree/main). The [milestones](https://github.com/unstatusthequo/TeslaUSB/milestones) track planned work.
 
 | Review order | Change | What to expect |
 | --- | --- | --- |
@@ -10,9 +17,11 @@ These entries describe the archive development tree. The linked pull requests sh
 | [#2](https://github.com/unstatusthequo/TeslaUSB/pull/2) | [Fix the queue stall](https://github.com/unstatusthequo/TeslaUSB/commit/825d2106c64ae0c96a2d95d96a62f0b18bb3312c) | A clip that exceeds the copy budget yields to eligible clips. Both queue readers release the claim without charging an archive failure. |
 | [#4](https://github.com/unstatusthequo/TeslaUSB/pull/4) | [Resume large copies](https://github.com/unstatusthequo/TeslaUSB/commit/73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a) | One staged copy can make progress across turns. A changed source or partial invalidates the checkpoint. A failed disk flush preserves the previous archive. |
 
-[PR #1](https://github.com/unstatusthequo/TeslaUSB/pull/1) covers a swap-file collision on the earlier installer. The proposed baseline already moves a legacy `/var/swap` file before package installation. Cleanup after an interrupted install still needs a separate check.
+[PR #1](https://github.com/unstatusthequo/TeslaUSB/pull/1) covers a swap-file collision on the earlier installer. The current installer moves a legacy `/var/swap` file before package installation. Cleanup after an interrupted install still needs a separate check.
 
 ### Verification
+
+The [event download tests](tests/test_video_download_event.py) check filenames and bytes, missing angles, the grid video, flat sessions, and a retry after a failed write. On Linux ARM64, synthetic three-minute events returned all 18 videos in both SavedClips and SentryClips. A separate HTTP test filled a 1 MiB temporary volume, verified the original survived, and confirmed the next smaller download succeeded.
 
 On 2026-12-16, the Linux ARM64 test suite passed at all three code revisions. The baseline passed 2,088 tests, the queue fix passed 2,093, and resumable copying passed 2,102.
 
