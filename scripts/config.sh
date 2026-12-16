@@ -44,9 +44,9 @@ eval "$(yq -r '
   "LABEL1=\"" + .disk_images.cam_label + "\"",
   "LABEL2=\"" + .disk_images.lightshow_label + "\"",
   "LABEL3=\"" + (.disk_images.music_label // "Music") + "\"",
-  "MUSIC_ENABLED=\"" + (.disk_images.music_enabled // true | tostring) + "\"",
+  "MUSIC_ENABLED=\"" + (if .disk_images.music_enabled == null then true else .disk_images.music_enabled end | tostring) + "\"",
   "MUSIC_FS=\"" + (.disk_images.music_fs // "fat32") + "\"",
-  "BOOT_FSCK_ENABLED=\"" + (.disk_images.boot_fsck_enabled | tostring) + "\"",
+  "BOOT_FSCK_ENABLED=\"" + (if .disk_images.boot_fsck_enabled == null then true else .disk_images.boot_fsck_enabled end | tostring) + "\"",
   "PART1_SIZE=\"" + .setup.part1_size + "\"",
   "PART2_SIZE=\"" + .setup.part2_size + "\"",
   "PART3_SIZE=\"" + (.setup.part3_size // "") + "\"",
@@ -104,3 +104,11 @@ IMG_CAM="$GADGET_DIR/$IMG_CAM_NAME"
 IMG_LIGHTSHOW="$GADGET_DIR/$IMG_LIGHTSHOW_NAME"
 IMG_MUSIC="$GADGET_DIR/$IMG_MUSIC_NAME"
 STATE_FILE="$GADGET_DIR/state.txt"
+
+lock_usb_mode() {
+  exec 9< "$GADGET_DIR"
+  if ! flock -n 9; then
+    echo "USB mode busy. Another operation has the gadget directory locked." >&2
+    exit 75
+  fi
+}

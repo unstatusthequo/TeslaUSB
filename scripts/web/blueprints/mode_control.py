@@ -392,7 +392,7 @@ def present_usb():
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 cwd=GADGET_DIR,
-                timeout=120,  # Increased to 120s - large drives can take time for fsck and mounting
+                timeout=120,
             )
 
         # Check for lock-related errors in the log
@@ -412,7 +412,7 @@ def present_usb():
             # picks up any clips that landed during the switch.
             _restart_watcher_after_mode_switch()
         else:
-            flash(f"Present mode switch completed with warnings. Check {log_path} for details.", "info")
+            flash(f"USB presentation failed. Check {log_path} for details.", "error")
 
     except subprocess.TimeoutExpired:
         flash("Error: Script timed out after 120 seconds", "error")
