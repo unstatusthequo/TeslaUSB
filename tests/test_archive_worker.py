@@ -2458,11 +2458,11 @@ class TestAtomicCopySdioSafeguards:
 
 
 @pytest.mark.parametrize("pipeline", [False, True])
-@pytest.mark.parametrize("pressure", ["mandatory_pauses", "slow_io"])
+@pytest.mark.parametrize("pressure", ["mandatory_pauses", "slow_io", "sustained"])
 def test_large_clips_yield_to_small_clip_then_retry(
     db, archive_root, teslacam_root, make_clip, monkeypatch, pipeline, pressure,
 ):
-    large = _build_minimal_mp4(b"x" * 256)
+    large = _build_minimal_mp4(bytes(range(256)))
     clips = [
         make_clip("SavedClips/first.mp4", large, mtime=1000),
         make_clip("SavedClips/second.mp4", large, mtime=2000),
@@ -2475,6 +2475,8 @@ def test_large_clips_yield_to_small_clip_then_retry(
     turns = 0
     copied = []
     started = []
+    partial_sizes = []
+    pauses = []
     atomic_copy = archive_worker._atomic_copy
 
     def advance(seconds):
@@ -2489,15 +2491,24 @@ def test_large_clips_yield_to_small_clip_then_retry(
                 advance(0.6)
             return now
 
-        return atomic_copy(src, *args, now_fn=clock, sleep_fn=advance, **kwargs)
+        def sleep(seconds):
+            pauses.append(seconds)
+            advance(seconds)
+
+        return atomic_copy(src, *args, now_fn=clock, sleep_fn=sleep, **kwargs)
 
     def wait(timeout):
         nonlocal turns
         turns += 1
+        partial_sizes.extend(p.stat().st_size for p in Path(archive_root).rglob("*.partial"))
         advance(1 if turns == 3 else timeout)
-        if turns >= 8 or len(copied) == 3:
+        if turns >= 40 or len(copied) == 3:
             stop.set()
         return stop.is_set()
+
+    def fullness(_):
+        crowded = pressure == "sustained" or (pressure == "mandatory_pauses" and turns < 3)
+        return 95 if crowded else 40
 
     stop = threading.Event()
     monkeypatch.setattr(stop, "wait", wait)
@@ -2506,8 +2517,7 @@ def test_large_clips_yield_to_small_clip_then_retry(
     monkeypatch.setattr(archive_worker, "_use_pipeline_reader_enabled", lambda: pipeline)
     monkeypatch.setattr(archive_worker, "_read_config_or_defaults",
                         lambda: (128, 3, 1, 0.1, 0, 1, 0.25, 1))
-    monkeypatch.setattr(archive_worker, "_disk_fullness_pct",
-                        lambda _: 95 if pressure == "mandatory_pauses" and turns < 3 else 40)
+    monkeypatch.setattr(archive_worker, "_disk_fullness_pct", fullness)
     monkeypatch.setattr(archive_worker, "_atomic_copy", timed_copy)
     monkeypatch.setattr(archive_worker, "_enqueue_indexed",
                         lambda dest, _: copied.append(Path(dest)))
@@ -2518,6 +2528,9 @@ def test_large_clips_yield_to_small_clip_then_retry(
     assert [dest.name for dest in copied] == ["small.mp4", "first.mp4", "second.mp4"]
     if pressure == "mandatory_pauses":
         assert started == [clips[2], clips[0], clips[1]]
+    if pressure == "sustained":
+        assert any(0 < size < len(large) for size in partial_sizes)
+        assert pauses == [0.5] * 7
     for dest, src in zip(copied, [clips[2], clips[0], clips[1]]):
         assert dest.read_bytes() == Path(src).read_bytes()
     assert not list(Path(archive_root).rglob("*.partial"))
