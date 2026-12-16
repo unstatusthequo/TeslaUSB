@@ -1,4 +1,5 @@
 """Historical mount alias rows bypass current enqueue admission."""
+import errno
 import os
 import sqlite3
 import threading
@@ -307,6 +308,23 @@ def test_copy_published_before_queue_commit_is_reused(historical_pair, monkeypat
     assert _statuses(pair) == [('copied', 0), ('copied', 0)]
 
 
+def test_settled_clip_is_preserved_when_both_queued_versions_differ(historical_pair, monkeypatch):
+    pair = historical_pair
+    settled = _build_minimal_mp4(b'original plus final bytes')
+    pair.paths[1].write_bytes(settled)
+    os.utime(pair.paths[1], (1100, 1100))
+
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == pair.paths[1].read_bytes() == settled
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+    archive_queue.recover_archive_claims(pair.db)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == settled
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
 @pytest.mark.parametrize('missing', [False, True])
 def test_mount_conflict_survives_recovery_with_one_alias(historical_pair, monkeypatch, missing):
     pair = historical_pair
@@ -436,6 +454,27 @@ def test_existing_queue_is_upgraded_before_historical_jobs_drain(historical_pair
     assert pair.process() == 'copied'
     assert pair.claim() is None
     assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+
+
+def test_stat_failure_preserves_owned_partial(historical_pair, monkeypatch):
+    pair = historical_pair
+    state = archive_worker._CopyState()
+    archive_worker._pause_event.set()
+    assert pair.process(state=state) == 'pending'
+    checkpoint = state.checkpoint
+    archive_worker._pause_event.clear()
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('UPDATE archive_queue SET attempts=2 WHERE id=1')
+
+    def failed_stat(_):
+        raise OSError(errno.EIO, 'source I/O error')
+
+    monkeypatch.setattr(archive_worker, '_safe_stat', failed_stat)
+    assert pair.process(state=state) == 'dead_letter'
+    assert state.checkpoint is None
+    partial, = Path(checkpoint.partial).parent.joinpath('recovered').rglob('*.partial')
+    assert partial.read_bytes() == pair.clip[:32]
+    assert _statuses(pair) == [('dead_letter', 3), ('pending', 0)]
 
 
 def test_failed_alias_does_not_redirect_a_live_source(historical_pair):

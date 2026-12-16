@@ -2129,6 +2129,7 @@ class _MountPairCopy:
         self.dest_path = dest_path
         self.source = None
         self.sources: dict[str, _FileStamp] = {}
+        self.current_matches = True
         self.finish_peer = False
         self.compare_aliases = jobs[1]['status'] in ('pending', 'copied')
         mounts = archive_queue.recording_mounts()
@@ -2183,9 +2184,10 @@ class _MountPairCopy:
                     raise OSError('the mounted aliases contain different clips')
             current, peer = self.jobs
             version = st.st_size, st.st_mtime
-            if (current['expected_size'], current['expected_mtime']) != version:
-                raise OSError('the mounted clip differs from the queued version')
-            self.finish_peer = (peer['expected_size'], peer['expected_mtime']) == version
+            self.current_matches = (current['expected_size'], current['expected_mtime']) == version
+            self.finish_peer = self.current_matches and (
+                peer['expected_size'], peer['expected_mtime'],
+            ) == version
 
     def complete(self):
         dest = self.dest_path
@@ -2200,9 +2202,19 @@ class _MountPairCopy:
             if _stamp(os.fstat(existing.fileno())) != stamp:
                 return False
             os.fsync(existing.fileno())
-        # The verified file and its directory entries must survive a restart
-        # before both jobs can rely on them.
-        directory = os.path.dirname(dest)
+        self.sync_archive_directories()
+
+        def still_verified():
+            self.check_destination_path()
+            return self.source_stamps() == self.sources and _stamp(os.lstat(dest)) == stamp
+
+        return archive_queue.complete_mount_pair(
+            self.jobs, dest, still_verified, finish_peer=self.finish_peer, db_path=self.db_path,
+        )
+
+    def sync_archive_directories(self):
+        # The directory entries must survive a restart before jobs rely on them.
+        directory = os.path.dirname(self.dest_path)
         while True:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -2212,14 +2224,6 @@ class _MountPairCopy:
             if directory == os.path.abspath(self.archive_root):
                 break
             directory = os.path.dirname(directory)
-
-        def still_verified():
-            self.check_destination_path()
-            return self.source_stamps() == self.sources and _stamp(os.lstat(dest)) == stamp
-
-        return archive_queue.complete_mount_pair(
-            self.jobs, dest, still_verified, finish_peer=self.finish_peer, db_path=self.db_path,
-        )
 
 
 def _preserve_checkpoint(state: _CopyState, archive_root: str) -> None:
@@ -2330,8 +2334,13 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     try:
         st = _safe_stat(source_path)
     except OSError as e:
-        if pair:
+        if pair and _drive_unavailable(source_path):
             return pair.defer(state, e)
+        if pair and checkpoint and checkpoint.row_id == row_id:
+            try:
+                _preserve_checkpoint(state, archive_root)
+            except OSError as error:
+                return pair.defer(state, error)
         return archive_queue.mark_failed(
             row_id, f"stat: {e!r}", max_attempts=max_attempts, db_path=db_path,
         )
@@ -2405,6 +2414,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             if os.path.lexists(dest_path):
                 if checkpoint and checkpoint.row_id == row_id:
                     _preserve_checkpoint(state, archive_root)
+                if not pair.current_matches:
+                    return pair.defer(state, 'the mounted clip differs from the queued version')
                 if not pair.complete():
                     return pair.defer(state, 'the existing archive cannot satisfy the queued version')
                 _enqueue_indexed(dest_path, db_path)
@@ -2428,6 +2439,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if _is_recent_clips_priority(row):
         gps_signal = _clip_has_gps_signal(source_path)
         if gps_signal is False:
+            if pair and not pair.current_matches:
+                return pair.defer(state, 'the mounted clip differs from the queued version')
             archive_queue.mark_skipped_stationary(row_id, db_path=db_path)
             logger.info(
                 "archive_worker: skipped stationary RecentClips %s "
@@ -2641,6 +2654,10 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     _reset_moov_defer_count(job_path)
     if pair:
         try:
+            if not pair.current_matches:
+                pair.sync_archive_directories()
+                _enqueue_indexed(dest_path, db_path)
+                return pair.defer(state, 'archived the mounted clip, but the queued version differs')
             if not pair.complete():
                 return pair.defer(state, 'source, archive or queue changed during copy')
         except (OSError, sqlite3.Error) as error:
