@@ -202,7 +202,7 @@ runs only against files in `~/ArchivedClips/`.
 
 | Trigger                         | When                                               |
 |----------------------------------|---------------------------------------------------|
-| Boot catch-up scan              | Once at gadget_web start                           |
+| Periodic scan | At startup and every rescan interval on the read-only recording path, even if the drive appears late |
 | File watcher callback            | Every new `.mp4` on the RO USB mount               |
 | Manual trigger                   | UI "Archive Now" button                            |
 

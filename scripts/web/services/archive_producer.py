@@ -600,8 +600,8 @@ def start_producer(teslacam_root: Optional[str],
     running.
 
     Args:
-        teslacam_root: A fixed directory, or None to wait for the first
-            available mount. Queue keys include the mount path.
+        teslacam_root: Scan this directory or use the configured
+            read-only recording path, even if it mounts after startup.
         db_path: Override for the queue DB path. ``None`` resolves
             via :data:`config.MAPPING_DB_PATH` inside the queue module.
         rescan_interval_seconds: Seconds between successive scans.
@@ -619,6 +619,9 @@ def start_producer(teslacam_root: Optional[str],
             initialization storm that previously triggered hardware
             watchdog reboots on the Pi Zero 2 W.
     """
+    if teslacam_root is None:
+        from config import RO_MNT_DIR
+        teslacam_root = os.path.join(RO_MNT_DIR, 'part1-ro', 'TeslaCam')
     global _thread
     with _state_lock:
         if _thread is not None and _thread.is_alive():
@@ -696,7 +699,7 @@ def get_producer_status() -> Dict:
     return snap
 
 
-def _run_loop(teslacam_root: Optional[str], db_path: Optional[str],
+def _run_loop(teslacam_root: str, db_path: Optional[str],
               rescan_interval_seconds: float,
               boot_catchup_enabled: bool,
               boot_scan_defer_seconds: float = 0.0) -> None:
@@ -724,12 +727,8 @@ def _run_loop(teslacam_root: Optional[str], db_path: Optional[str],
 
     while not _stop_event.is_set():
         try:
-            if teslacam_root is None:
-                from services.video_service import get_teslacam_path
-                teslacam_root = get_teslacam_path()
-            result = _scan_once(teslacam_root, db_path or '') if teslacam_root else {}
+            result = _scan_once(teslacam_root, db_path or '')
             with _state_lock:
-                _state['teslacam_root'] = teslacam_root
                 _state['iterations'] += 1
                 _state['last_scan_at'] = time.time()
                 _state['last_seen'] = int(result.get('seen', 0))

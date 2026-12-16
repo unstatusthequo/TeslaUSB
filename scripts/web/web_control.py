@@ -349,12 +349,8 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"Warning: Failed to start indexing worker: {e}")
 
-    # Archive queue producer thread (issue #76 Phase 2a). Mirrors the
-    # indexing worker's lifecycle: starts after the watcher is
-    # registered so the boot catch-up scan and the every-60-s rescan
-    # observe the same TeslaCam root. Failure here must never take
-    # down gadget_web. Issue #184 Wave 1 made the producer
-    # unconditional — no enable flag, boot catch-up always runs.
+    # Keep periodic scans on the recording path across edit-mode switches.
+    # The file watcher follows the active mount separately.
     try:
         from config import (
             ARCHIVE_QUEUE_RESCAN_INTERVAL_SECONDS,

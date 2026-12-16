@@ -306,7 +306,9 @@ def test_mount_alias_does_not_flatten_events(tmp_path):
         assert worker.compute_dest_path(str(queued / rel), str(archive), str(active)) == str(archive / rel)
 
 
-def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatch):
+@pytest.mark.parametrize('edit_first', [False, True])
+def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatch, edit_first):
+    import config
     from services import archive_producer as producer, mapping_service, video_service
 
     path = str(tmp_path / 'geodata.db')
@@ -327,21 +329,23 @@ def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatc
     monkeypatch.setattr(mapping_service, '_refresh_ro_mount', lambda *_: None)
     edit = tmp_path / 'part1' / 'TeslaCam'
 
-    def current_mount():
-        if edit.exists():
-            return str(edit)
-        return str(mount) if mount.exists() else None
-
-    monkeypatch.setattr(video_service, 'get_teslacam_path', current_mount)
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(video_service, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(video_service, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(video_service, 'current_mode', lambda: 'edit' if edit.exists() else 'present')
+    if edit_first:
+        edit.mkdir(parents=True)
     clips = ('SavedClips/one/front.mp4', 'SentryClips/two/front.mp4')
 
     def after_scan(timeout):
-        if edit.exists():
+        if edit.is_symlink():
             return True
         if mount.exists():
-            edit.parent.mkdir()
+            edit.parent.mkdir(exist_ok=True)
             edit.symlink_to(mount, target_is_directory=True)
             return False
+        if edit_first:
+            edit.rmdir()
         for rel in clips:
             source = mount / rel
             source.parent.mkdir(parents=True)
@@ -350,7 +354,10 @@ def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatc
         return False
 
     monkeypatch.setattr(stop, 'wait', after_scan)
-    producer._run_loop(None, path, 1, True)
+    monkeypatch.setattr(producer, '_thread', None)
+    assert producer.start_producer(None, db_path=path, rescan_interval_seconds=1)
+    producer._thread.join(timeout=5)
+    assert not producer._thread.is_alive()
     assert {row['source_path'] for row in queue.list_queue(db_path=path)} == {
         str(mount / rel) for rel in clips
     }
