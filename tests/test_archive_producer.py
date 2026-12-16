@@ -200,19 +200,24 @@ def test_edit_mode_clip_queues_once_after_recording_mount_returns(
         watcher._watcher_generation,
     )
 
-    edit_mount.rename(recording_mount)
     with closing(sqlite3.connect(db)) as conn:
+        jobs = conn.execute("SELECT id, source_path FROM archive_queue").fetchall()
+        assert len(jobs) == 1
+        select_mirrors = (
+            "SELECT legacy_id, source_path FROM pipeline_queue "
+            "WHERE legacy_table = 'archive_queue'"
+        )
+        assert conn.execute(select_mirrors).fetchall() == jobs
+        edit_mount.rename(recording_mount)
         for _ in range(2):
             archive_producer._scan_once(str(recording_mount / "TeslaCam"), db)
-            jobs = conn.execute("SELECT id, source_path FROM archive_queue").fetchall()
-            assert len(jobs) == 1, [
-                os.path.relpath(source_path, tmp_path) for _, source_path in jobs
+            scanned = conn.execute("SELECT id, source_path FROM archive_queue").fetchall()
+            assert len(scanned) == 1, [
+                os.path.relpath(source_path, tmp_path) for _, source_path in scanned
             ]
-            mirrors = conn.execute(
-                "SELECT legacy_id, source_path FROM pipeline_queue "
-                "WHERE legacy_table = 'archive_queue'"
-            ).fetchall()
-            assert mirrors == jobs
+            assert scanned == jobs
+            assert conn.execute(select_mirrors).fetchall() == jobs
+            archive_queue.recover_archive_claims(db)
 
 
 # ---------------------------------------------------------------------------

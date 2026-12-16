@@ -1271,18 +1271,21 @@ class TestStateTransitionErrorSwallowing:
         finally:
             conn.close()
 
-    def test_dual_write_failure_does_not_break_legacy_archive(
-        self, geodata_db, monkeypatch,
-    ):
+    def test_dual_write_failure_does_not_break_legacy_archive(self, geodata_db):
         """A simulated failure inside the pipeline_queue helper must
         NOT propagate back to ``enqueue_for_archive`` — the legacy
         write succeeded and the producer must report success."""
         from services import archive_queue
 
-        def boom(**kwargs):
-            raise RuntimeError("simulated pipeline_queue failure")
-
-        monkeypatch.setattr(pqs, 'dual_write_enqueue', boom)
+        conn = sqlite3.connect(geodata_db)
+        try:
+            conn.execute("""
+                CREATE TRIGGER fail_mirror BEFORE INSERT ON pipeline_queue
+                BEGIN SELECT RAISE(ABORT, 'simulated mirror failure'); END
+            """)
+            conn.commit()
+        finally:
+            conn.close()
         ok = archive_queue.enqueue_for_archive(
             '/tmp/legacy-must-survive.mp4',
             priority=2,
@@ -1297,6 +1300,7 @@ class TestStateTransitionErrorSwallowing:
                 ('/tmp/legacy-must-survive.mp4',),
             ).fetchone()[0]
             assert n == 1
+            assert conn.execute("SELECT COUNT(*) FROM pipeline_queue").fetchone()[0] == 0
         finally:
             conn.close()
 

@@ -83,7 +83,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Container, Dict, Iterable, Iterator, List, Optional
+from typing import Container, Dict, Iterable, Iterator, List, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -409,86 +409,37 @@ def _safe_stat(path: str):
         return None
 
 
-# SQLite's connection-level threadsafety guarantees that ``cur.rowcount``
-# after ``INSERT OR IGNORE`` reflects only that cursor's own outcome:
-# the winning connection sees ``rowcount == 1``, the losing connection
-# sees ``rowcount == 0``. Each enqueue opens its own connection via
-# :func:`_open_archive_conn`, so no Python-level lock is needed to make
-# the single-row return value reliable. The bulk path
-# (``enqueue_many_for_archive``) uses ``conn.total_changes`` deltas
-# inside an explicit ``BEGIN IMMEDIATE`` … ``COMMIT`` for the same
-# reason — same guarantee, no lock.
+def recording_mounts() -> tuple[str, str]:
+    """Return the configured recording and edit mounts, in that order."""
+    from config import MNT_DIR, RO_MNT_DIR
+    return (os.path.join(os.path.normpath(RO_MNT_DIR), 'part1-ro'),
+            os.path.join(os.path.normpath(MNT_DIR), 'part1'))
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+def recording_location(source_path: str, mounts: tuple[str, str]) -> Optional[tuple[str, str]]:
+    """Recognize only TeslaCam files under the configured mount aliases."""
+    path = os.path.normpath(source_path)
+    for mount in mounts:
+        prefix = os.path.join(mount, 'TeslaCam') + os.sep
+        if path.startswith(prefix):
+            return mount, path[len(prefix):]
+    return None
+
+
+class _ArchiveAdmission(NamedTuple):
+    source_path: str
+    priority: int
+    enqueued_at: str
+    expected_size: Optional[int]
+    expected_mtime: Optional[float]
+    edit_path: Optional[str]
+
 
 def enqueue_for_archive(source_path: str, *,
                         priority: Optional[int] = None,
                         db_path: Optional[str] = None) -> bool:
-    """Idempotently enqueue ``source_path`` for archival.
-
-    Returns ``True`` if a new row was inserted, ``False`` if the path
-    was already in the queue (any status) or was rejected (empty path).
-
-    Args:
-        source_path: Absolute path under the RO USB mount (or a test
-            fixture path). Must be non-empty.
-        priority: Override the inferred priority. ``None`` (default)
-            means infer from the path: 1 for RecentClips, 2 for
-            SentryClips/SavedClips, 3 otherwise.
-        db_path: Override the default ``geodata.db`` path. ``None``
-            (default) resolves via :data:`config.MAPPING_DB_PATH`.
-
-    Behavior on failure:
-      * Empty / falsy ``source_path`` → return False, log nothing.
-      * ``os.stat`` failure → row is still inserted with NULL
-        ``expected_size`` / ``expected_mtime``. The worker's stat
-        gate will catch the missing file later.
-      * SQLite error → return False, log a warning. Producer threads
-        keep running.
-    """
-    if not source_path:
-        return False
-    if priority is None:
-        priority = _infer_priority(source_path)
-    db_path = _resolve_db_path(db_path)
-    st = _safe_stat(source_path)
-    expected_size = st.st_size if st is not None else None
-    expected_mtime = st.st_mtime if st is not None else None
-    enqueued_at = _iso_now()
-    conn = None
-    try:
-        conn = _open_archive_conn(db_path)
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO archive_queue
-                (source_path, priority, status,
-                 enqueued_at, expected_size, expected_mtime)
-            VALUES (?, ?, 'pending', ?, ?, ?)
-            """,
-            (source_path, int(priority), enqueued_at,
-             expected_size, expected_mtime),
-        )
-        inserted = cur.rowcount == 1
-        if inserted:
-            new_id = cur.lastrowid
-            _dual_write_pipeline_archive(
-                db_path, source_path, int(priority),
-                expected_size, expected_mtime, new_id,
-            )
-        return inserted
-    except sqlite3.Error as e:
-        logger.warning("enqueue_for_archive failed for %s: %s",
-                       source_path, e)
-        return False
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+    """Return whether the clip was newly enqueued."""
+    return bool(enqueue_many_for_archive((source_path,), priority=priority, db_path=db_path))
 
 
 def enqueue_many_for_archive(source_paths: Iterable[str], *,
@@ -496,9 +447,9 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
                              db_path: Optional[str] = None) -> int:
     """Batch enqueue. Returns the count of newly-inserted rows.
 
-    Same semantics as :func:`enqueue_for_archive` for each path. Empty
-    paths and duplicates within ``source_paths`` are silently skipped
-    (the ``source_path UNIQUE`` constraint handles duplicates atomically).
+    TeslaCam files use the recording-mount path as their queue key.
+    Size and mtime come from the observed path, which may be in edit mode.
+    Empty paths and duplicate keys are silently skipped.
 
     **Transaction semantics (Phase 2.8 — issue #97).** The connection
     helper :func:`_open_archive_conn` is opened in autocommit mode
@@ -526,55 +477,54 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
         return 0
     db_path = _resolve_db_path(db_path)
     enqueued_at = _iso_now()
+    mounts = recording_mounts()
+    recording_mount, edit_mount = mounts
     rows = []
-    for p in paths:
-        prio = priority if priority is not None else _infer_priority(p)
-        st = _safe_stat(p)
-        rows.append((
-            p,
-            int(prio),
-            enqueued_at,
+    for path in paths:
+        location = recording_location(path, mounts)
+        source_path = path
+        edit_path = None
+        if location is not None:
+            _, relative = location
+            source_path = os.path.join(recording_mount, 'TeslaCam', relative)
+            edit_path = os.path.join(edit_mount, 'TeslaCam', relative)
+        prio = priority if priority is not None else _infer_priority(path)
+        st = _safe_stat(path)
+        rows.append(_ArchiveAdmission(
+            source_path, int(prio), enqueued_at,
             st.st_size if st is not None else None,
             st.st_mtime if st is not None else None,
+            edit_path,
         ))
     try:
         with _atomic_archive_op(db_path) as conn:
+            previous_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM archive_queue").fetchone()[0]
             before = conn.total_changes
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO archive_queue
                     (source_path, priority, status,
                      enqueued_at, expected_size, expected_mtime)
-                VALUES (?, ?, 'pending', ?, ?, ?)
+                SELECT ?1, ?2, 'pending', ?3, ?4, ?5
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM archive_queue
+                    WHERE source_path = ?6
+                      AND status IN ('pending', 'claimed', 'copied', 'skipped_stationary')
+                )
                 """,
                 rows,
             )
             after = conn.total_changes
             inserted_count = max(0, after - before)
-            # Wave 4 PR-B fix (review #191 Info #6): look up the
-            # legacy_id of every row we just inserted so the batched
-            # dual-write can populate ``pipeline_queue.legacy_id``.
-            # Without this, every state mutation on a batched row
-            # (mark_copied, mark_source_gone, mark_skipped_stationary,
-            # mark_failed) would fail to find the mirror — they look
-            # up by ``(legacy_table, legacy_id)``. The IN-clause is
-            # bounded by the executemany batch size (Tesla's 120-file
-            # flush), so it stays well under SQLite's 999-host-parameter
-            # limit and runs as a single indexed scan over the unique
-            # ``idx_archive_source_path`` index.
-            legacy_id_map: Dict[str, int] = {}
+            pending = []
             if inserted_count:
-                placeholders = ','.join('?' for _ in paths)
-                cur = conn.execute(
-                    f"SELECT id, source_path FROM archive_queue "
-                    f"WHERE status='pending' AND source_path IN ({placeholders})",
-                    paths,
-                )
-                for row in cur.fetchall():
-                    legacy_id_map[row['source_path']] = int(row['id'])
-        if inserted_count:
-            pending = [row for row in rows if row[0] in legacy_id_map]
-            _dual_write_pipeline_archive_many(db_path, pending, legacy_id_map)
+                pending = conn.execute(
+                    "SELECT id, source_path, priority, expected_size, expected_mtime "
+                    "FROM archive_queue WHERE id > ?",
+                    (previous_id,),
+                ).fetchall()
+        if pending:
+            _dual_write_pipeline_archive_many(db_path, pending)
         return inserted_count
     except sqlite3.Error as e:
         logger.warning("enqueue_many_for_archive failed: %s", e)
@@ -589,66 +539,25 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
 # any failure here is logged and swallowed so a producer never fails
 # on pipeline_queue trouble.
 
-def _dual_write_pipeline_archive(db_path: str, source_path: str,
-                                 priority: int,
-                                 expected_size: Optional[int],
-                                 expected_mtime: Optional[float],
-                                 legacy_id: Optional[int]) -> None:
-    try:
-        from services import pipeline_queue_service as pqs
-        pqs.dual_write_enqueue(
-            source_path=source_path,
-            stage=pqs.STAGE_ARCHIVE_PENDING,
-            legacy_table=pqs.LEGACY_TABLE_ARCHIVE,
-            legacy_id=legacy_id,
-            priority=int(priority),
-            payload={
-                'expected_size': expected_size,
-                'expected_mtime': expected_mtime,
-            },
-            db_path=db_path,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "pipeline_queue dual-write skipped for %s: %s",
-            source_path, e,
-        )
-
-
 def _dual_write_pipeline_archive_many(
-    db_path: str, rows,
-    legacy_id_map: Optional[Dict[str, int]] = None,
+    db_path: str, rows: Iterable[sqlite3.Row],
 ) -> None:
-    """``rows`` is a list of (source_path, priority, enqueued_at,
-    expected_size, expected_mtime) tuples — same shape as the legacy
-    executemany rows. ``legacy_id_map`` is an optional
-    ``{source_path: id}`` lookup populated by
-    :func:`enqueue_many_for_archive` after the executemany so each
-    pipeline_queue mirror row carries a back-pointer to its legacy
-    row. Without it, every state mutation on a batched row would
-    fail to find the mirror — the mark_* helpers look up by
-    ``(legacy_table, legacy_id)``. The ``UNIQUE(source_path, stage,
-    legacy_table)`` constraint still enforces per-source idempotency
-    for the rare case where ``legacy_id_map`` is missing.
-    """
-    if legacy_id_map is None:
-        legacy_id_map = {}
     try:
         from services import pipeline_queue_service as pqs
         pqs.dual_write_enqueue_many(
             (
                 {
-                    'source_path': src,
+                    'source_path': row['source_path'],
                     'stage': pqs.STAGE_ARCHIVE_PENDING,
                     'legacy_table': pqs.LEGACY_TABLE_ARCHIVE,
-                    'legacy_id': legacy_id_map.get(src),
-                    'priority': int(prio),
+                    'legacy_id': row['id'],
+                    'priority': row['priority'],
                     'payload': {
-                        'expected_size': es,
-                        'expected_mtime': em,
+                        'expected_size': row['expected_size'],
+                        'expected_mtime': row['expected_mtime'],
                     },
                 }
-                for (src, prio, _enqueued_at, es, em) in rows
+                for row in rows
             ),
             db_path=db_path,
         )

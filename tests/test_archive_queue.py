@@ -208,6 +208,40 @@ class TestEnqueueManyForArchive:
         assert enqueue_many_for_archive([], db_path=db) == 0
         assert enqueue_many_for_archive(iter([]), db_path=db) == 0
 
+    @pytest.mark.parametrize('status, admitted', [
+        ('copied', 0), ('skipped_stationary', 0), ('source_gone', 1), ('dead_letter', 1),
+    ])
+    def test_recording_scan_respects_legacy_edit_job_outcome(
+        self, db, tmp_path, monkeypatch, status, admitted,
+    ):
+        import config
+
+        monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+        monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+        relative = 'TeslaCam/SavedClips/event/front.mp4'
+        edit = tmp_path / 'part1' / relative
+        recording = tmp_path / 'part1-ro' / relative
+        recording.parent.mkdir(parents=True)
+        recording.write_bytes(b'synthetic')
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute(
+                "INSERT INTO archive_queue (source_path, status, enqueued_at) VALUES (?, ?, ?)",
+                (str(edit), status, '2000-01-01T00:00:00'),
+            )
+            conn.commit()
+            assert enqueue_many_for_archive([str(recording)], db_path=db) == admitted
+            assert enqueue_many_for_archive([str(recording)], db_path=db) == 0
+            assert conn.execute(
+                "SELECT status FROM archive_queue WHERE source_path = ?", (str(edit),),
+            ).fetchone() == (status,)
+            assert conn.execute("SELECT COUNT(*) FROM archive_queue").fetchone() == (1 + admitted,)
+            assert conn.execute(
+                "SELECT source_path FROM pipeline_queue WHERE stage = 'archive_pending'"
+            ).fetchall() == [(str(recording),)] * admitted
+        finally:
+            conn.close()
+
     def test_batch_priority_override_applies_to_all(self, db, tmp_path):
         f1 = tmp_path / "a.mp4"; f1.write_bytes(b"a")
         f2 = tmp_path / "RecentClips"; f2.mkdir()
