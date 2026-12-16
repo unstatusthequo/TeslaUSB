@@ -269,3 +269,77 @@ def test_inactive_session_stops_before_validation_and_bind(present, tmp_path):
     assert 'No active TeslaUSB session' in output
     assert not trace
     assert not (tmp_path / 'teslausb-image-checks.json').exists()
+
+
+@pytest.mark.parametrize('previous_mode,reason', [('present', 'writer'), ('edit', 'probe')])
+def test_blocked_presentation_replaces_stale_mode_and_can_retry(
+    present, tmp_path, monkeypatch, previous_mode, reason,
+):
+    from jinja2 import Template
+    from services import mode_service
+
+    state = tmp_path / 'state.txt'
+    monkeypatch.setattr(mode_service, 'STATE_FILE', str(state))
+    state.write_text(previous_mode + '\n')
+    if reason == 'writer':
+        with (tmp_path / 'usb_cam.img').open('r+b'):
+            trace, _ = present('--boot', rc=75)
+    else:
+        probe = tmp_path / 'losetup'
+        original = probe.read_text()
+        command(probe, 'exit 1')
+        trace, _ = present(rc=75)
+        probe.write_text(original)
+
+    assert 'bind' not in trace
+    token = mode_service.mode_display()[0]
+    assert token == 'blocked'
+    settings = (ROOT / 'scripts/web/templates/index.html').read_text()
+    card = settings.split('<!-- Device Status Card -->')[1].split('<!--')[0]
+    html = Template(card).render(mode_token=token)
+    assert 'Retry USB connection' in html
+    assert 'Connected to Tesla' not in html
+    assert 'Network Sharing Active' not in html
+    trace, _ = present()
+    assert trace == ['-n', '-n', 'bind']
+    assert mode_service.mode_display()[0] == 'present'
+
+
+def test_slow_interpreter_and_stalled_checker_share_budget(present, tmp_path):
+    command(tmp_path / 'python3', f'sleep 1.2; exec "{sys.executable}" "$@"')
+    command(tmp_path / 'fsck.vfat', 'echo start >> "$TRACE"; exec sleep 10')
+    trace, _ = present('--boot')
+    assert trace == ['start', 'bind']
+    assert {c['outcome'] for c in report(tmp_path)['checks']} == {'timeout'}
+
+
+def test_transient_loop_release_is_rechecked_before_bind(present, tmp_path):
+    command(tmp_path / 'losetup', '''
+if [[ "$1" != -j ]]; then
+    echo /dev/null
+elif [[ ! -e "$TRACE" ]]; then
+    echo busy >> "$TRACE"
+    echo /dev/loop7
+fi''')
+    trace, _ = present('--boot')
+    assert trace == ['busy', '-n', '-n', 'bind']
+
+
+def test_checker_memory_exhaustion_is_advisory(present, tmp_path):
+    command(tmp_path / 'fsck.vfat', '''
+if [[ $(ulimit -v) == unlimited ]]; then exit 0; fi
+exec python3 -c 'bytearray(110 * 1024 * 1024)'
+''')
+    trace, _ = present('--boot')
+    assert trace == ['bind']
+    assert {c['outcome'] for c in report(tmp_path)['checks']} == {'errors'}
+
+
+def test_blocked_mode_cannot_overwrite_a_busy_image(present, tmp_path):
+    image = tmp_path / 'usb_cam.img'
+    original = image.read_bytes()
+    os.link(image, tmp_path / 'state.txt')
+    with image.open('r+b'):
+        trace, _ = present('--boot', rc=75)
+    assert 'bind' not in trace
+    assert image.read_bytes() == original
