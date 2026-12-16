@@ -1,12 +1,13 @@
 """Blueprint for video browsing and management routes."""
 
+import errno
 import os
 import logging
 import tempfile
 import zipfile
-from flask import Blueprint, request, redirect, url_for, flash, send_file, jsonify, Response, after_this_request
+from flask import Blueprint, request, redirect, url_for, flash, send_file, jsonify, Response
 
-from config import IMG_CAM_PATH
+from config import IMG_CAM_PATH, VIDEO_EXTENSIONS
 from utils import get_base_context
 from services.mode_service import current_mode
 from services.video_service import (
@@ -14,7 +15,6 @@ from services.video_service import (
     get_session_videos,
     get_teslacam_folders,
     get_events,
-    get_event_details,
     group_videos_by_session,
     is_valid_mp4,
 )
@@ -370,49 +370,46 @@ def download_event(folder, event_name):
             if os.path.isfile(video_path):
                 video_files.append((video_path, video['name']))
     else:
-        # SavedClips/SentryClips: Get event folder videos
-        event_path = os.path.join(folder_path, os.path.basename(event_name))
-        if os.path.isdir(event_path):
-            event = get_event_details(folder_path, event_name)
-            if event:
-                for camera_key, filename in event['camera_videos'].items():
-                    if filename:
-                        video_path = os.path.join(event_path, filename)
-                        if os.path.isfile(video_path):
-                            video_files.append((video_path, filename))
+        event_name = os.path.basename(event_name)
+        event_path = os.path.join(folder_path, event_name)
+        if (folder in ('.', '..') or event_name in ('.', '..')
+                or os.path.islink(folder_path) or os.path.islink(event_path)):
+            return "Folder not found", 404
+
+        try:
+            with os.scandir(event_path) as entries:
+                for entry in entries:
+                    if (entry.name.lower().endswith(VIDEO_EXTENSIONS)
+                            and entry.is_file(follow_symlinks=False)):
+                        video_files.append((entry.path, entry.name))
+        except OSError:
+            return "No videos found for this event", 404
 
     if not video_files:
         return "No videos found for this event", 404
 
-    # Create zip file on disk (not in /tmp which is RAM-based and too small)
-    # Use GADGET_DIR for temp storage to avoid filling tmpfs
+    # Event ZIPs can exceed the RAM-backed /tmp on the Pi.
     from config import GADGET_DIR as _gadget_dir
     temp_dir = os.path.join(_gadget_dir, '.cache', 'zip_temp')
-    os.makedirs(temp_dir, exist_ok=True)
+    try:
+        os.makedirs(temp_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(suffix='.zip', dir=temp_dir) as temp:
+            with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                for video_path, filename in video_files:
+                    zipf.write(video_path, filename)
+            temp.flush()
 
-    temp_fd, temp_path = tempfile.mkstemp(suffix='.zip', dir=temp_dir)
-    os.close(temp_fd)
-
-    with zipfile.ZipFile(temp_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        for video_path, filename in video_files:
-            zipf.write(video_path, filename)
-
-    # Register cleanup callback to delete temp file after response is sent
-    @after_this_request
-    def cleanup(response):
-        try:
-            os.unlink(temp_path)
-        except Exception as e:
-            logger.error(f"Failed to cleanup temp zip: {e}")
-        return response
-
-    # Send the zip file
-    return send_file(
-        temp_path,
-        as_attachment=True,
-        download_name=f"{event_name}.zip",
-        mimetype='application/zip'
-    )
+            # On Linux, send_file keeps the open file readable after unlink.
+            return send_file(
+                temp.name,
+                as_attachment=True,
+                download_name=f"{event_name}.zip",
+                mimetype='application/zip'
+            )
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            return "Not enough disk space to create the ZIP. Free space on TeslaUSB and try again.", 507
+        raise
 
 
 @videos_bp.route("/delete_event/<folder>/<event_name>", methods=["POST"])
