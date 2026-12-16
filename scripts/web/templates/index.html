@@ -50,10 +50,18 @@
         <div class="device-status-header">
             <span class="status-dot status-unknown"></span>
             <div class="device-status-info">
+                {% if mode_token == 'blocked' %}
+                <strong>USB connection blocked</strong>
+                <p>The car cannot record to this drive. Review the filesystem checks below and close any programs using the images before retrying.</p>
+                {% else %}
                 <strong>Status Unknown</strong>
                 <p>Unable to determine current device status.</p>
+                {% endif %}
             </div>
         </div>
+        {% if mode_token == 'blocked' %}
+        <button type="button" class="present-btn" id="modeActionBtn">Retry USB connection</button>
+        {% endif %}
     </div>
     {% endif %}
 

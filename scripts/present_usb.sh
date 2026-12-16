@@ -338,11 +338,13 @@ if [ "$MUSIC_ENABLED_BOOL" -eq 1 ]; then
   images+=("$IMG_MUSIC")
 fi
 rm -f /run/teslausb-image-checks.json || true
-if timeout -k 0.25 3 python3 "$SCRIPT_DIR/web/helpers/image_check.py" \
+read -r check_start _ < /proc/uptime
+if TESLAUSB_CHECK_START="$check_start" timeout -k 0.25 3 python3 "$SCRIPT_DIR/web/helpers/image_check.py" \
     "$context" "$BOOT_FSCK_ENABLED" "${images[@]}"; then
   log_timing "Image policy completed"
 else
   echo "Image busy or ownership unknown (rc=$?). Refusing concurrent USB access." >&2
+  echo "blocked" > "$STATE_FILE" || echo "Unable to save blocked USB status." >&2
   exit 75
 fi
 

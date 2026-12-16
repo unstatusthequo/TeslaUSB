@@ -3,9 +3,10 @@
 Mode service for TeslaUSB web control interface.
 
 This module handles mode detection, state file management, and mode-related
-UI logic. The system can be in one of three modes:
+UI logic. The system reports these modes:
 - present: USB gadget is active (Tesla can record)
 - edit: Partitions mounted read-write with Samba access
+- blocked: USB presentation stopped because exclusive access was uncertain
 - unknown: State cannot be determined
 """
 

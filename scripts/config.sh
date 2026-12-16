@@ -111,4 +111,11 @@ lock_usb_mode() {
     echo "USB mode busy. Another operation has the gadget directory locked." >&2
     exit 75
   fi
+  local image
+  for image in "$IMG_CAM" "$IMG_LIGHTSHOW" "$IMG_MUSIC"; do
+    if [[ "$STATE_FILE" -ef "$image" ]]; then
+      echo "Refusing to overwrite an image with USB mode state." >&2
+      exit 75
+    fi
+  done
 }

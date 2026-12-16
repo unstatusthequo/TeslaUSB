@@ -13,6 +13,7 @@ REPORT = Path('/run/teslausb-image-checks.json')
 SESSION = Path(__file__).with_name('session.py')
 CHECKERS = {'vfat': 'fsck.vfat', 'exfat': 'fsck.exfat'}
 BUDGET = 2.0
+CHECKER_MEMORY = 64 * 1024 * 1024
 
 
 def _run(command, deadline, *, fd=None, capture=False):
@@ -32,7 +33,7 @@ def _dirty(header, filesystem):
     return bool(header[65 if fat32 else 37] & 0x03)
 
 
-def inspect_fd(fd, deadline, *, repair=False):
+def inspect_fd(fd, deadline, *, repair=False, memory_limit=None):
     """Check a pinned regular file. Only an unpublished O_TMPFILE can enter repair."""
     result = dict(outcome='failed', filesystem='unknown', rc=None)
     try:
@@ -58,7 +59,10 @@ def inspect_fd(fd, deadline, *, repair=False):
         options = ['-n']
         if repair:
             options = ['-p', '-s' if filesystem == 'exfat' else '-f']
-        rc = _run([CHECKERS[filesystem], *options, path], deadline, fd=fd).returncode
+        command = [CHECKERS[filesystem], *options, path]
+        if memory_limit:
+            command = ['prlimit', f'--as={memory_limit}', '--', *command]
+        rc = _run(command, deadline, fd=fd).returncode
         result['rc'] = rc
         if repair and rc in (0, 1):
             result['outcome'] = 'checked'
@@ -125,13 +129,27 @@ def previous_session(deadline):
     return 'unknown'
 
 
+def _reserve_for_presentation(fd, deadline):
+    if _try_reserve_idle_image(fd, deadline):
+        return True
+    # Loop autoclear and gadget teardown can release their file references asynchronously.
+    if deadline - time.monotonic() <= 0.1:
+        return False
+    time.sleep(0.1)
+    return _try_reserve_idle_image(fd, deadline)
+
+
 def presentation(context, enabled, images):
     start = time.monotonic()
+    if 'TESLAUSB_CHECK_START' in os.environ:
+        # /proc/uptime uses CLOCK_BOOTTIME and includes the interpreter's cold start.
+        start -= time.clock_gettime(time.CLOCK_BOOTTIME) - float(os.environ['TESLAUSB_CHECK_START'])
     deadline = start + BUDGET
     previous = previous_session(deadline) if enabled and context == 'boot' else 'unknown'
     reason = previous if context == 'boot' else 'transition'
     if not enabled:
         reason = 'disabled'
+    ownership_deadline = max(deadline, time.monotonic() + 0.5)
     checks = []
     pending = []
     with ExitStack() as stack:
@@ -142,7 +160,7 @@ def presentation(context, enabled, images):
             checks.append(check)
             try:
                 fd = _open_image(image, stack)
-                if not _try_reserve_idle_image(fd, deadline):
+                if not _reserve_for_presentation(fd, ownership_deadline):
                     check['outcome'] = 'busy'
                 else:
                     pending.append((fd, check))
@@ -162,7 +180,7 @@ def presentation(context, enabled, images):
                 if then >= deadline:
                     check.update(outcome='timeout', reason='budget exhausted')
                     continue
-                check.update(inspect_fd(fd, deadline))
+                check.update(inspect_fd(fd, deadline, memory_limit=CHECKER_MEMORY))
                 check['elapsed_ms'] += round((time.monotonic() - then) * 1000)
         for fd, check in pending:
             if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
