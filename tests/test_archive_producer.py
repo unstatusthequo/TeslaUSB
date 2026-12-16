@@ -14,13 +14,17 @@ Phase 2a producer for issue #76. These tests cover:
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
-from services import archive_producer, archive_queue
-from services.mapping_service import _init_db
+import config
+from services import (
+    archive_producer, archive_queue, file_watcher_service, mapping_service,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -38,7 +42,7 @@ def _stop_any_producer():
 @pytest.fixture
 def db(tmp_path):
     db_path = str(tmp_path / "geodata.db")
-    _init_db(db_path).close()
+    mapping_service._init_db(db_path).close()
     return db_path
 
 
@@ -164,6 +168,51 @@ class TestRunBootCatchupOnce:
         # fixture seeds 3 SentryClips events and 2 RecentClips, so
         # the sorted priority list is [1, 1, 1, 2, 2].
         assert priorities == [1, 1, 1, 2, 2]
+
+
+def test_edit_mode_clip_queues_once_after_recording_mount_returns(
+    db, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(config, "MNT_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "RO_MNT_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "ARCHIVE_DIR", str(tmp_path / "ArchivedClips"))
+    monkeypatch.setattr(mapping_service, "_refresh_ro_mount", lambda _root: None)
+    watcher = file_watcher_service
+    monkeypatch.setattr(watcher, "_on_archive_callbacks", [])
+    monkeypatch.setattr(watcher, "_status", watcher._status.copy())
+    watcher.register_archive_callback(
+        lambda paths: archive_producer.enqueue_with_peek(paths, db_path=db)
+    )
+
+    edit_mount = tmp_path / "part1"
+    recording_mount = tmp_path / "part1-ro"
+    edit_root = edit_mount / "TeslaCam"
+    clip = edit_root / "SavedClips" / "event" / "manual.mp4"
+    clip.parent.mkdir(parents=True)
+    watch_paths = [str(edit_root)]
+    known_files = set()
+    watcher._scan_for_new_files(watch_paths, known_files)
+
+    clip.write_bytes(b"synthetic")
+    os.utime(clip, (1, 1))
+    watcher._notify_callbacks(
+        watcher._scan_for_new_files(watch_paths, known_files),
+        watcher._watcher_generation,
+    )
+
+    edit_mount.rename(recording_mount)
+    with closing(sqlite3.connect(db)) as conn:
+        for _ in range(2):
+            archive_producer._scan_once(str(recording_mount / "TeslaCam"), db)
+            jobs = conn.execute("SELECT id, source_path FROM archive_queue").fetchall()
+            assert len(jobs) == 1, [
+                os.path.relpath(source_path, tmp_path) for _, source_path in jobs
+            ]
+            mirrors = conn.execute(
+                "SELECT legacy_id, source_path FROM pipeline_queue "
+                "WHERE legacy_table = 'archive_queue'"
+            ).fetchall()
+            assert mirrors == jobs
 
 
 # ---------------------------------------------------------------------------
