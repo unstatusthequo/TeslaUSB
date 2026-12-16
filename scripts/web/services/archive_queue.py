@@ -83,7 +83,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Container, Dict, Iterable, Iterator, List, NamedTuple, Optional
+from typing import Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +424,149 @@ def recording_location(source_path: str, mounts: tuple[str, str]) -> Optional[tu
         if path.startswith(prefix):
             return mount, path[len(prefix):]
     return None
+
+
+def _mount_pair(conn: sqlite3.Connection, source_path: str,
+                peer_path: str) -> tuple[Optional[dict], Optional[dict]]:
+    rows = conn.execute("""
+        SELECT a.*, EXISTS (
+            SELECT 1 FROM pipeline_queue AS p
+             WHERE p.source_path=a.source_path AND p.stage='archive_pending'
+               AND p.legacy_table='archive_queue'
+               AND (p.status='in_progress' OR p.claimed_by IS NOT NULL OR p.claimed_at IS NOT NULL)
+               AND (a.status!='claimed' OR p.legacy_id IS NOT a.id
+                    OR (p.claimed_by IS NOT NULL AND p.claimed_by IS NOT a.claimed_by))
+        ) AS foreign_claim
+          FROM archive_queue AS a
+         WHERE a.source_path IN (?, ?)
+    """, (source_path, peer_path))
+    jobs = {row['source_path']: dict(row) for row in rows}
+    return jobs.get(source_path), jobs.get(peer_path)
+
+
+class MountClaimLost(Exception):
+    pass
+
+
+def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
+    """Snapshot the claimed job and its historical alias in one read."""
+    source_path = claim['source_path']
+    mounts = recording_mounts()
+    location = recording_location(source_path, mounts)
+    if location is None or os.path.normpath(source_path) != source_path:
+        return None
+    mount, relative = location
+    other = mounts[1] if mount == mounts[0] else mounts[0]
+    peer_path = os.path.join(other, 'TeslaCam', relative)
+    conn = _open_archive_conn(db_path)
+    try:
+        current, peer = _mount_pair(conn, source_path, peer_path)
+        if (current is None or current['status'] != 'claimed'
+                or any(current[key] != claim[key] for key in ('id', 'claimed_by', 'claimed_at'))):
+            raise MountClaimLost
+        if peer is not None:
+            return current, peer
+        return None
+    finally:
+        conn.close()
+
+
+def release_mount_claim(row: dict, *, db_path: str) -> None:
+    """Defer this claim without releasing another reader's newer claim."""
+    identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
+    with _atomic_archive_op(db_path) as conn:
+        released = conn.execute("""
+            UPDATE archive_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
+             WHERE id=? AND source_path=? AND claimed_by IS ? AND claimed_at IS ?
+               AND status='claimed'
+        """, identity).rowcount
+        if released:
+            conn.execute("""
+                UPDATE pipeline_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
+                 WHERE legacy_id=? AND source_path=? AND (claimed_by IS NULL OR claimed_by IS ?)
+                   AND legacy_table='archive_queue' AND stage='archive_pending'
+                   AND status='in_progress'
+            """, identity[:3])
+
+
+def _conflict_key(pair: tuple[dict, dict]) -> tuple[str, str]:
+    current, peer = pair
+    a, b = sorted((current['source_path'], peer['source_path']))
+    return a, b
+
+
+def mount_conflict(pair: tuple[dict, dict], *, db_path: str, record: bool = False) -> bool:
+    paths = _conflict_key(pair)
+    conn = _open_archive_conn(db_path)
+    try:
+        if record:
+            conn.execute(
+                'INSERT OR IGNORE INTO archive_mount_conflicts (first_path, second_path) VALUES (?, ?)',
+                paths,
+            )
+            return True
+        return conn.execute(
+            'SELECT 1 FROM archive_mount_conflicts WHERE first_path=? AND second_path=?', paths,
+        ).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
+                        still_verified: Callable[[], bool], *,
+                        finish_peer: bool, db_path: str) -> bool:
+    """Commit both readers' results only while the verified snapshots hold."""
+    current, peer = pair
+    if peer['status'] == 'claimed' or any(job['foreign_claim'] for job in pair):
+        return False
+    paths = current['source_path'], peer['source_path']
+    completed = paths if finish_peer else (paths[0], paths[0])
+    with _atomic_archive_op(db_path) as conn:
+        if _mount_pair(conn, *paths) != pair:
+            return False
+        if not still_verified():
+            return False
+
+        conn.execute("""
+            UPDATE archive_queue
+               SET status='copied', copied_at=?, dest_path=?, claimed_by=NULL, claimed_at=NULL
+             WHERE source_path IN (?, ?) AND status!='copied'
+        """, (_iso_now(), dest_path, *completed))
+        # A rescan can leave both stages. Keep the highest claim count for
+        # the same job, without adding attempts from stale or repeated mirrors.
+        conn.execute("""
+            INSERT INTO pipeline_queue
+                (source_path, dest_path, stage, status, priority, attempts, last_error,
+                 enqueued_at, completed_at, payload_json, legacy_id, legacy_table)
+            SELECT a.source_path, a.dest_path, 'archive_done', 'done', a.priority,
+                   COALESCE(MAX(p.attempts), a.attempts), a.last_error,
+                   COALESCE(strftime('%s', a.enqueued_at) + 0, 0),
+                   strftime('%s', a.copied_at) + 0,
+                   json_object('expected_size', a.expected_size, 'expected_mtime', a.expected_mtime),
+                   a.id, 'archive_queue'
+              FROM archive_queue AS a
+              LEFT JOIN pipeline_queue AS p
+                ON p.source_path=a.source_path AND p.legacy_id=a.id
+               AND p.legacy_table='archive_queue' AND p.stage IN ('archive_pending', 'archive_done')
+             WHERE a.source_path IN (?, ?)
+             GROUP BY a.id
+            ON CONFLICT(source_path, stage, legacy_table) DO UPDATE SET
+                legacy_id=excluded.legacy_id, status='done', dest_path=excluded.dest_path,
+                priority=excluded.priority, attempts=excluded.attempts, last_error=excluded.last_error,
+                enqueued_at=excluded.enqueued_at, completed_at=excluded.completed_at,
+                payload_json=excluded.payload_json, claimed_by=NULL, claimed_at=NULL, next_retry_at=NULL
+        """, completed)
+        conn.execute("""
+            DELETE FROM pipeline_queue
+             WHERE legacy_table='archive_queue' AND stage='archive_pending'
+               AND source_path IN (?, ?)
+        """, completed)
+        if finish_peer:
+            conn.execute(
+                'DELETE FROM archive_mount_conflicts WHERE first_path=? AND second_path=?',
+                _conflict_key(pair),
+            )
+    return True
 
 
 class _ArchiveAdmission(NamedTuple):
