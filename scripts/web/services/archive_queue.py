@@ -83,7 +83,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import AbstractSet, Dict, Iterable, Iterator, List, Optional
+from typing import Container, Dict, Iterable, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -1237,7 +1237,7 @@ def delete_dead_letter(row_id: Optional[int] = None,
 
 
 def claim_next_for_worker(claimed_by: str, *,
-                          exclude: Optional[AbstractSet[str]] = None,
+                          exclude: Optional[Container[str]] = None,
                           db_path: Optional[str] = None) -> Optional[Dict]:
     """Atomically claim the next ready row for the worker.
 

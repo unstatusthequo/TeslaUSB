@@ -290,8 +290,8 @@ archive_queue:
   # 3-6 minutes, starving the userspace watchdog daemon long enough
   # to trigger the BCM2835 hardware watchdog (90s timeout). These two
   # knobs add per-chunk and per-file safety nets inside _atomic_copy.
-  chunk_pause_seconds: 0.25              # Sleep between chunks when 1-min loadavg > load_pause_threshold (issue #104 mitigation A)
-  per_file_time_budget_seconds: 60.0     # Abort + requeue (no attempts bump) any single copy taking longer than this (issue #104 mitigation B)
+  chunk_pause_seconds: 0.25              # Pause under load or at 80% fullness. Doubles at 95%.
+  per_file_time_budget_seconds: 60.0     # Wall-clock budget per copy turn. The worker can resume on a later turn.
   # Phase 5.9 (issue #102) — additional advanced tunables exposed via
   # the Settings → Advanced sub-page so power users can tune without
   # editing this file by SSH.

@@ -77,7 +77,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
-from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Container, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -830,7 +830,7 @@ def release_pipeline_claim_by_source_path(
 # on it.
 
 def _deferred_path_filter(conn: sqlite3.Connection,
-                          exclude: Optional[AbstractSet[str]]) -> str:
+                          exclude: Optional[Container[str]]) -> str:
     if not exclude:
         return ""
     # A round can exceed SQLite's parameter limit for a NOT IN list.
@@ -844,7 +844,7 @@ def claim_next_for_stage(
     claimed_by: str,
     db_path: Optional[str] = None,
     now: Optional[float] = None,
-    exclude: Optional[AbstractSet[str]] = None,
+    exclude: Optional[Container[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim the next pending row in ``stage``.
 
@@ -1105,7 +1105,7 @@ def peek_top_n_paths_for_stage(
     limit: int,
     db_path: Optional[str] = None,
     now: Optional[float] = None,
-    exclude: Optional[AbstractSet[str]] = None,
+    exclude: Optional[Container[str]] = None,
 ) -> Tuple[str, ...]:
     """Return up to ``limit`` ``source_path`` candidates in pick order.
 

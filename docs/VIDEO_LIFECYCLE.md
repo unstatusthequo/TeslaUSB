@@ -219,12 +219,16 @@ sequenceDiagram
     loop Every cycle
         W->>TC: acquire_task('archive', wait=60)
         TC-->>W: lock acquired
-        W->>Q: Select eligible clip with highest priority
-        W->>Q: UPDATE status='claimed'
-        W->>FS: _atomic_copy(src, dest.tmp)
-        W->>FS: fsync, rename to dest
-        W->>Q: UPDATE status='copied'
-        W->>IDX: enqueue_for_indexing(dest)
+        W->>Q: Claim an eligible clip or the oldest due retry
+        W->>FS: Check source and available space
+        alt Yield or defer
+            W->>FS: Close files and retain at most one partial
+            W->>Q: Release to pending without a failure
+        else Copy complete
+            W->>FS: Sync, validate and atomically replace destination
+            W->>Q: Mark copied
+            W->>IDX: Enqueue destination
+        end
         W->>TC: release
         W->>W: sleep(inter_file_sleep_seconds)
     end
@@ -253,27 +257,41 @@ The worker paces writes so the watchdog can run while the archive drains.
 | `chunk_pause_seconds`                | 0.25 s  | Pause after a chunk under load or when storage is at least 80% full |
 | `per_file_time_budget_seconds`       | 60.0 s  | Elapsed time limit checked after each chunk, including prior pauses |
 | `load_pause_threshold`               | 3.5     | Pause above this one-minute load average. The threshold falls as storage fills. |
-| `load_pause_seconds`                 | 30 s    | High-load pause and minimum delay before a new retry round |
+| `load_pause_seconds`                 | 30 s    | High-load pause and delay between retry turns |
 | `boot_scan_defer_seconds`            | 30 s    | Don't run boot catch-up scan for the first 30 s after gadget_web start    |
 | CPU scheduling policy                | `SCHED_IDLE` | Request idle CPU scheduling for the worker thread on Linux |
 | `ionice` class                       | idle    | Request idle I/O scheduling for the worker thread on Linux |
 
-At 95% fullness the worker doubles the pause. With the defaults, a
-121 MiB clip needs 120 half-second pauses before its last 1 MiB chunk.
-Those pauses alone consume the 60-second budget. The worker skips the
-write when it can predict this. If a copy times out during I/O,
-`_atomic_copy` removes the partial file.
+### Resuming a large clip
 
-In both cases the clip stays `pending` without using an archive failure
-attempt. Both queue readers give other clips a turn in their usual
-priority order. The first deferral starts a `load_pause_seconds` timer.
-Once it expires, the worker retries the deferred clips after processing
-a different clip within budget or finding no other eligible work.
-Another timeout alone cannot restart the round.
+At 95% fullness, the default pause doubles to half a second. A 121 MiB
+clip needs 120 pauses before its last 1 MiB chunk. The pauses alone use
+the entire 60-second budget. The worker gives smaller clips a turn first,
+then copies the deferred clip in stages. Both queue readers alternate
+due retries with opportunities to claim other work.
 
-Restarting the worker clears these temporary exclusions. Retries copy
-from the beginning. A clip that still cannot fit the budget stays
-pending until conditions improve or its source disappears.
+With a positive budget, the worker aims to yield after half the budget
+or 30 seconds, whichever is shorter. It checks elapsed time at chunk
+boundaries. A blocking system call can still run longer. If the next
+pause won't fit, the worker releases the coordinator and waits at least
+that long before claiming more work.
+
+The worker keeps one unfinished copy under `.staging/`. Between turns
+it closes both files and returns the clip to `pending`. On the next
+turn it checks the queue ID, paths, device and inode numbers, sizes and
+timestamps. If they still match, it continues at the staged byte count.
+Only the complete, validated file replaces the destination and reaches
+the indexer.
+
+- **Pause and resume** keeps progress while the same worker runs.
+- **Changed or missing partial** causes a fresh copy. A changed source
+  invalidates the saved prefix. A missing source becomes `source_gone`.
+- **Worker stop or restart** loses the in-memory checkpoint. Startup
+  removes orphan partials. Pending work starts over from the source.
+- **Low space** defers a clip if its remaining bytes would consume the
+  critical reserve. Smaller clips can still run. If free space itself
+  falls below the reserve, the worker discards the checkpoint and
+  pauses all copies.
 
 ### Status transitions
 
@@ -307,12 +325,12 @@ pending until conditions improve or its source disappears.
 | Condition                                          | Outcome                                                              |
 |----------------------------------------------------|----------------------------------------------------------------------|
 | Source file no longer exists when claimed          | `source_gone` (terminal) — Tesla rotated it out before we got to it |
-| Source file is older than retention horizon        | `skipped_stationary` (terminal) — too old to be worth copying        |
+| RecentClip classified as stationary                | `skipped_stationary` (terminal)        |
 | Copy completes successfully                        | `copied` (terminal) — enqueue for indexing                           |
-| Mandatory pauses exhaust the budget or a copy times out | Defer the clip without charging an archive failure attempt         |
+| Copy yields or the clip cannot fit above the reserve | Defer the clip without charging an archive failure attempt         |
 | Copy raises any other exception                    | `error` → retry with backoff                                          |
 | `attempts >= retry_max_attempts`                   | `dead_letter`                                                         |
-| `loadavg[0] >= 3.5` between files                  | Sleep 30 s, then retry from queue                                     |
+| Load exceeds the adaptive threshold between files | Wait `load_pause_seconds` before checking again                                     |
 | LES has a pending row                              | Yield: release lock, sleep briefly, re-acquire                        |
 
 ---

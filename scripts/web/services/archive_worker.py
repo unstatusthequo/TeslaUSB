@@ -2,10 +2,8 @@
 
 Drains the ``archive_queue`` table one file at a time. For each row:
 
-1. Pick + claim the next ``pending`` row, ordered ``priority ASC,
-   expected_mtime ASC NULLS LAST`` (RecentClips first, then
-   Sentry/Saved, then everything else; closest-to-Tesla-rotation first
-   within each band).
+1. Pick an eligible clip, prioritizing Sentry and Saved events. Give
+   deferred clips a turn between ordinary claims.
 2. Run a "fully written" gate: re-stat the source; if the file is
    younger than 5 s AND its size or mtime drift past the values seen
    when it was enqueued, release the claim with refreshed metadata and
@@ -18,19 +16,17 @@ Drains the ``archive_queue`` table one file at a time. For each row:
    proceeds. NOT the indexer's ``yield_to_waiters=True`` cyclic form.
 4. Compute the destination under ``ARCHIVE_DIR`` mirroring the
    ``TeslaCam/<sub>/<file>`` layout.
-5. Atomic copy: stage to ``<archive_root>/.staging/<hash>-<name>.partial``
-   in 1-MiB chunks, ``fsync``, ``os.replace`` to the final name,
-   verify size matches the source. The single staging dir keeps the
-   archive tree free of in-flight bytes (so directory traversals
-   never trip on partials) and reduces orphan-sweep cost from
-   ``os.walk`` to one ``os.scandir`` (issue #184 Wave 3 — Phase H).
+5. Stage the copy under ``.staging``. One partial can survive across
+   claims while this worker runs. Sync and validate the complete file
+   before publishing it with ``os.replace``.
 6. On success, mark the row ``copied`` and enqueue the **destination**
    path into ``indexing_queue`` via
    ``indexing_queue_service.enqueue_for_indexing`` so the indexer
    picks it up next.
 7. Failure handling:
-   * ``FileNotFoundError`` (source rotated by Tesla mid-flight) → mark
-     ``source_gone``. No retry, no dead-letter.
+   * A missing source becomes ``source_gone``. A copy that yields
+     returns to ``pending`` without penalty. If the checkpoint is
+     missing or stale, the next copy starts at byte zero.
    * Any other ``OSError`` / ``shutil.Error`` / ``sqlite3.Error`` →
      bump ``attempts``; at ``attempts >= retry_max_attempts`` the row
      transitions to ``dead_letter`` and a sidecar text file lands at
@@ -43,9 +39,8 @@ Drains the ``archive_queue`` table one file at a time. For each row:
   ``partition_mount_service``, ``quick_edit_part2``, or
   ``rebind_usb_gadget``. Tesla may be actively recording; ANY USB
   disruption from a background subsystem loses footage.
-* The ``task_coordinator`` lock is **always released before any sleep**.
-  Holding the lock across ``_stop_event.wait()`` was the May 7
-  starvation bug — never re-introduce it.
+* Release the coordinator before inter-file waits, idle waits and
+  retries. The adaptive pauses between chunks count toward the budget.
 * No heavy imports. ``os``, ``shutil``, ``sqlite3``, ``logging``,
   ``threading``, ``time`` only — the Pi Zero 2 W steady-state RSS
   budget for this thread is ~30 MB.
@@ -66,15 +61,17 @@ Public API mirrors :mod:`indexing_worker`::
 from __future__ import annotations
 
 import collections
+import errno
 import hashlib
 import logging
 import os
 import shutil
+import stat
 import sys
 import threading
 import time
 import uuid
-from typing import AbstractSet, Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, Callable, Container, Deque, Dict, NamedTuple, Optional, Tuple
 
 from services import archive_queue
 from services import task_coordinator
@@ -625,7 +622,7 @@ def compute_dest_path(source_path: str, archive_root: str,
 def _safe_stat(path: str):
     try:
         return os.stat(path)
-    except OSError:
+    except FileNotFoundError:
         return None
 
 
@@ -759,19 +756,12 @@ def _sweep_partial_orphans(archive_root: str) -> int:
     return removed + legacy_removed
 
 
-class _CopyTimeBudgetExceeded(OSError):
-    """Raised by ``_atomic_copy`` when ``time_budget_seconds`` is hit.
+class _CopyDeferred(OSError):
+    """Release the claim without counting an archive failure."""
 
-    Distinct from ordinary ``OSError`` so the caller in
-    ``process_one_claim`` can recognize a "system overloaded; back off
-    and retry" signal versus a real I/O failure that should burn an
-    attempt and eventually transition to ``dead_letter``. See issue
-    #104 mitigation B for the full rationale: a pathological copy
-    that consistently overruns its budget is a sign of SDIO
-    contention, not a defective file — the row goes back to
-    ``pending`` so the next iteration's between-files load-pause
-    guard fires.
-    """
+
+class _CopyTimeBudgetExceeded(_CopyDeferred):
+    """The copy exhausted its budget or yielded early, including on pause or stop."""
 
 
 class _CopyMoovIncomplete(OSError):
@@ -965,6 +955,82 @@ def _verify_destination_complete(dest_path: str) -> bool:
         return False
 
 
+class _FileStamp(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def _stamp(st: os.stat_result) -> _FileStamp:
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("archive copy requires a regular file")
+    return _FileStamp(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+class _Checkpoint(NamedTuple):
+    row_id: int
+    source_path: str
+    dest_path: str
+    partial: str
+    source: _FileStamp
+    staged: _FileStamp
+
+
+def _remove_partial(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("archive_worker: cannot remove %s: %s", path, e)
+
+
+class _OtherPaths:
+    def __init__(self, selected: str):
+        self.selected = selected
+
+    def __contains__(self, path: object) -> bool:
+        return path != self.selected
+
+
+class _CopyState:
+    def __init__(self):
+        self.deferred: dict[str, None] = {}
+        self.checkpoint: Optional[_Checkpoint] = None
+        self.pause_due = 0.0
+
+    def oldest(self) -> Optional[str]:
+        return next(iter(self.deferred), None)
+
+    def discard(self) -> None:
+        if self.checkpoint:
+            _remove_partial(self.checkpoint.partial)
+            self.checkpoint = None
+
+    def resume(self, row_id: int, source_path: str, dest_path: str,
+               st: os.stat_result) -> Optional[_Checkpoint]:
+        saved = self.checkpoint
+        if saved is None or saved.source_path != source_path:
+            return None
+        try:
+            if (saved.row_id == row_id and saved.dest_path == dest_path
+                    and saved.source == _stamp(st)
+                    and saved.staged == _stamp(os.lstat(saved.partial))):
+                return saved
+        except OSError:
+            pass
+        self.discard()
+        return None
+
+
+def _open_nofollow(path: str, flags: int) -> int:
+    if flags & os.O_CREAT:
+        flags |= os.O_EXCL
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+
+
 def _atomic_copy(source_path: str, dest_path: str,
                  chunk_size: int, *,
                  load_pause_threshold: float = 0.0,
@@ -972,6 +1038,9 @@ def _atomic_copy(source_path: str, dest_path: str,
                  chunk_pause_always: bool = False,
                  time_budget_seconds: float = 0.0,
                  staging_root: Optional[str] = None,
+                 state: Optional[_CopyState] = None,
+                 row_id: int = 0,
+                 resume: Optional[_Checkpoint] = None,
                  now_fn: Callable[[], float] = time.monotonic,
                  sleep_fn: Callable[[float], None] = time.sleep) -> int:
     """Copy ``source_path`` → ``dest_path`` atomically. Returns size.
@@ -1011,18 +1080,12 @@ def _atomic_copy(source_path: str, dest_path: str,
       syscall is O(1) (~1 µs) and the branch is taken only when
       the box is actually overloaded — zero overhead in the normal
       case.
-    * If ``time_budget_seconds > 0``, raise
-      :class:`_CopyTimeBudgetExceeded` (an ``OSError`` subclass) if
-      the copy takes longer than that many seconds. The caller
-      catches this BEFORE the generic ``OSError`` handler and
-      releases the claim back to ``pending`` *without* bumping
-      ``attempts`` — the next iteration's between-files load-pause
-      guard gets a chance to fire. A clip that consistently times
-      out is a sign of pathological I/O, not a file defect; we let
-      the system breathe rather than push it to ``dead_letter``.
 
     ``now_fn`` and ``sleep_fn`` are injectable for tests.
     """
+    started = now_fn()
+    budget = time_budget_seconds
+    target = min(30.0, budget / 2)
     parent = os.path.dirname(dest_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1044,54 +1107,82 @@ def _atomic_copy(source_path: str, dest_path: str,
         )
     else:
         partial = dest_path + '.partial'
-    expected = os.path.getsize(source_path)
-    written = 0
-    started = now_fn()
-    deadline = (
-        started + time_budget_seconds
-        if time_budget_seconds > 0 else 0.0
-    )
+    if resume:
+        if state is None or state.checkpoint is not resume:
+            raise ValueError("resume requires the worker's current checkpoint")
+        state.checkpoint = None
+        written = resume.staged.size
+    else:
+        written = 0
+        _remove_partial(partial)
     try:
-        # ``shutil.copyfile`` does buffered chunked copies under the
-        # hood; we wrap manually so we can fsync + size-verify and
-        # interpose the per-chunk SDIO-contention safeguards.
-        with open(source_path, 'rb') as src, open(partial, 'wb') as dst:
-            while True:
-                chunk = src.read(chunk_size)
+        with open(source_path, 'rb', opener=_open_nofollow) as src, open(
+            partial, 'r+b' if resume else 'wb', opener=_open_nofollow,
+        ) as dst:
+            source = _stamp(os.fstat(src.fileno()))
+            expected = source.size
+            if resume:
+                if (source != resume.source
+                        or _stamp(os.fstat(dst.fileno())) != resume.staged):
+                    raise _CopyDeferred("checkpoint changed during open")
+                src.seek(written)
+                dst.seek(written)
+
+            elapsed = 0.0
+            yielding = False
+            while written < expected:
+                chunk = src.read(min(chunk_size, expected - written))
                 if not chunk:
                     break
                 dst.write(chunk)
                 written += len(chunk)
-                # Per-file time-budget check (issue #104 mitigation B).
-                # Done BEFORE the load-aware backoff so a budget-exceeded
-                # condition fires deterministically even when load is
-                # also high (otherwise we'd add an extra sleep before
-                # the abort).
-                if deadline > 0.0 and now_fn() >= deadline:
-                    raise _CopyTimeBudgetExceeded(
-                        f"copy exceeded {time_budget_seconds:.1f}s budget "
-                        f"after {written}/{expected} bytes"
-                    )
-                # Mid-copy load-aware backoff (issue #104 mitigation A,
-                # extended by issue #109 mitigation #4 with always-apply
-                # mode at high disk fullness).
-                if chunk_pause_always:
-                    if chunk_pause_seconds > 0:
-                        sleep_fn(chunk_pause_seconds)
-                elif load_pause_threshold > 0:
+                elapsed = now_fn() - started if budget > 0 else 0.0
+                pause = chunk_pause_always
+                if not pause and load_pause_threshold > 0:
                     try:
-                        load1 = os.getloadavg()[0]
+                        pause = os.getloadavg()[0] > load_pause_threshold
                     except (AttributeError, OSError):
-                        load1 = 0.0
-                    if load1 > load_pause_threshold:
-                        sleep_fn(chunk_pause_seconds)
+                        pass
+                if pause and chunk_pause_seconds > 0:
+                    after_pause = elapsed + chunk_pause_seconds
+                    if budget > 0 and (after_pause >= budget or (state and after_pause > target)):
+                        if state:
+                            state.pause_due = chunk_pause_seconds
+                        yielding = True
+                        break
+                    sleep_fn(chunk_pause_seconds)
+                    if budget > 0:
+                        elapsed = now_fn() - started
+                if budget > 0 and elapsed >= budget:
+                    yielding = True
+                    break
+                if state and (_stop_event.is_set() or _pause_event.is_set()
+                              or (0 < target <= elapsed and written < expected)):
+                    yielding = True
+                    break
             dst.flush()
-            try:
-                os.fsync(dst.fileno())
-            except OSError:
-                # Best-effort; some filesystems (tmpfs, network mounts)
-                # don't support fsync. Don't fail the copy on that.
-                pass
+            save_progress = (yielding and state is not None
+                             and state.oldest() in (None, source_path))
+            if not yielding or (save_progress and elapsed < budget):
+                try:
+                    os.fsync(dst.fileno())
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        raise
+            staged = _stamp(os.fstat(dst.fileno()))
+            if staged.size != written or _stamp(os.fstat(src.fileno())) != source:
+                raise _CopyDeferred("file changed during copy")
+        if _stamp(os.lstat(source_path)) != source or _stamp(os.lstat(partial)) != staged:
+            raise _CopyDeferred("file replaced during copy")
+        if yielding:
+            if save_progress:
+                state.checkpoint = _Checkpoint(
+                    row_id, source_path, dest_path, partial, source, staged,
+                )
+            raise _CopyTimeBudgetExceeded(
+                f"yielding within {time_budget_seconds:.1f}s budget "
+                f"after {written}/{expected} bytes"
+            )
         if written != expected:
             raise OSError(
                 f"size mismatch: wrote {written}, expected {expected}"
@@ -1108,20 +1199,22 @@ def _atomic_copy(source_path: str, dest_path: str,
                     f"destination MP4 missing moov or mdat box — "
                     f"source may still be writing: {source_path}"
                 )
-        # Copy mtime so downstream consumers (indexer, ZIP exporter)
-        # see the original timestamp.
+        if _stamp(os.lstat(source_path)) != source or _stamp(os.lstat(partial)) != staged:
+            raise _CopyDeferred("file replaced during validation")
         try:
-            shutil.copystat(source_path, partial)
+            shutil.copystat(source_path, partial, follow_symlinks=False)
         except OSError:
             pass
+        # copystat changes both timestamps. Check the file identity again.
+        final = _stamp(os.lstat(partial))
+        if (final.device != staged.device or final.inode != staged.inode
+                or final.size != staged.size or _stamp(os.lstat(source_path)) != source):
+            raise _CopyDeferred("file replaced before promotion")
         os.replace(partial, dest_path)
         return written
     except Exception:
-        # Clean up the partial on any failure path.
-        try:
-            os.remove(partial)
-        except OSError:
-            pass
+        if not (state and state.checkpoint and state.checkpoint.partial == partial):
+            _remove_partial(partial)
         raise
 
 
@@ -1451,14 +1544,7 @@ def _adaptive_chunk_pause(
     return (base, False)
 
 
-def _check_disk_space_guard(archive_root: str) -> str:
-    """Classify free disk space at ``archive_root``.
-
-    Returns one of ``'ok'``, ``'warning'``, ``'critical'``. ``'critical'``
-    means a copy MUST NOT proceed. ``'warning'`` is informational; the
-    copy proceeds but logs a WARNING line. Stat failures return ``'ok'``
-    so a transient FS hiccup doesn't lock the archive subsystem out.
-    """
+def _check_disk_space_guard(archive_root: str, remaining: int = 0) -> str:
     try:
         usage = shutil.disk_usage(archive_root)
     except OSError:
@@ -1473,6 +1559,8 @@ def _check_disk_space_guard(archive_root: str) -> str:
             _resolve_disk_space_pause_seconds(),
         )
         return 'critical'
+    if usage.free - remaining < crit_mb * 1024 * 1024:
+        return 'insufficient'
     if free_mb < warn_mb:
         logger.warning(
             "Archive disk-space LOW: %d MB free at %s "
@@ -1974,7 +2062,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                       load_pause_threshold: float = 0.0,
                       chunk_pause_seconds: float = 0.25,
                       time_budget_seconds: float = 0.0,
-                      deferred: Optional[set[str]] = None,
+                      state: Optional[_CopyState] = None,
                       now_fn: Callable[[], float] = time.time) -> str:
     """Process a single claimed row. Returns the new status string.
 
@@ -2004,8 +2092,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     aggressive as the SD card fills (less load tolerance, longer
     always-applied chunk pauses at 80%+ fullness).
 
-    If supplied, ``deferred`` collects paths that cannot meet the copy
-    budget so the worker can try other files before retrying them.
+    ``state`` holds the worker's deferred paths and single suspended copy.
 
     Pure dispatch logic kept separate from the loop so tests can drive
     it directly without a thread or task_coordinator.
@@ -2013,9 +2100,12 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     row_id = int(row['id'])
     source_path = row['source_path']
 
-    # Stable-write gate. If the file is too fresh AND its size or mtime
-    # have shifted since enqueue, requeue with refreshed metadata.
-    st = _safe_stat(source_path)
+    try:
+        st = _safe_stat(source_path)
+    except OSError as e:
+        return archive_queue.mark_failed(
+            row_id, f"stat: {e!r}", max_attempts=max_attempts, db_path=db_path,
+        )
     if st is None:
         archive_queue.mark_source_gone(row_id, db_path=db_path)
         return 'source_gone'
@@ -2046,6 +2136,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     # copies half-written RecentClips, fails moov-verify, retries,
     # and dead-letters perfectly recoverable rows after 3 attempts.
     if age < _stable_write_age_seconds_for(row) and needs_settling_check:
+        if state and state.oldest() == source_path:
+            state.discard()
         # Update the snapshot so the next pick uses fresh values.
         archive_queue.release_claim(
             row_id,
@@ -2084,16 +2176,29 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # gps_signal None → couldn't decide, fall through to copy
         # (data-preservation default).
 
-    # Disk-space pre-archive guard. We do this AFTER the stable-write
-    # gate (which requires only stat() on the source) but BEFORE any
-    # write attempt to ``archive_root``. A 'critical' verdict releases
-    # the claim back to pending without burning an attempt and arms a
-    # module-level pause so the worker stops claiming for ~5 minutes;
-    # the watchdog re-evaluates on its next tick. 'warning' is logged
-    # but the copy proceeds — we only refuse new copies on critical.
+    try:
+        dest_path = compute_dest_path(source_path, archive_root, teslacam_root)
+    except ValueError as e:
+        archive_queue.mark_failed(
+            row_id, f"compute_dest: {e!r}",
+            max_attempts=max_attempts, db_path=db_path,
+        )
+        return 'error'
+
+    resume = state.resume(row_id, source_path, dest_path, st) if state else None
+    remaining = st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
-    disk_verdict = _check_disk_space_guard(archive_root)
+    disk_verdict = _check_disk_space_guard(archive_root, remaining)
+    if disk_verdict == 'insufficient':
+        if state:
+            if resume:
+                state.discard()
+            state.deferred[source_path] = None
+        archive_queue.release_claim(row_id, db_path=db_path)
+        return 'pending'
     if disk_verdict == 'critical':
+        if state:
+            state.discard()
         archive_queue.release_claim(row_id, db_path=db_path)
         _disk_space_pause_until = (
             now_fn() + _resolve_disk_space_pause_seconds()
@@ -2115,16 +2220,6 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         _maybe_trigger_critical_cleanup(archive_root)
         return 'pending'
 
-    # Compute destination + atomic copy.
-    try:
-        dest_path = compute_dest_path(source_path, archive_root, teslacam_root)
-    except ValueError as e:
-        archive_queue.mark_failed(
-            row_id, f"compute_dest: {e!r}",
-            max_attempts=max_attempts, db_path=db_path,
-        )
-        return 'error'
-
     try:
         # Issue #109 — derive adaptive throttling values from current
         # SD-card fullness. ``shutil.disk_usage`` is one syscall; cheap
@@ -2141,7 +2236,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         _adaptive_pause, _pause_always = _adaptive_chunk_pause(
             chunk_pause_seconds, _fullness,
         )
-        if (_pause_always and time_budget_seconds > 0
+        retry = state and state.oldest() == source_path
+        if (not retry and _pause_always and time_budget_seconds > 0
                 and chunk_size > 0 and st.st_size > 0):
             pauses_before_last_chunk = (st.st_size - 1) // chunk_size
             if pauses_before_last_chunk * _adaptive_pause >= time_budget_seconds:
@@ -2156,20 +2252,25 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             chunk_pause_always=_pause_always,
             time_budget_seconds=time_budget_seconds,
             staging_root=_staging_root(archive_root),
+            state=state, row_id=row_id, resume=resume,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        if ((e.filename is not None and e.filename != source_path)
+                or (state and _safe_stat(source_path) is not None)):
+            archive_queue.release_claim(row_id, db_path=db_path)
+            return 'pending'
         # Tesla rotated the source between stat() and open() — normal,
         # not retryable.
         archive_queue.mark_source_gone(row_id, db_path=db_path)
         return 'source_gone'
-    except _CopyTimeBudgetExceeded as e:
-        logger.warning(
+    except _CopyDeferred as e:
+        logger.debug(
             "archive_worker: deferring %s until the next retry round (%s)",
             source_path, e,
         )
         archive_queue.release_claim(row_id, db_path=db_path)
-        if deferred is not None:
-            deferred.add(source_path)
+        if state:
+            state.deferred[source_path] = None
         return 'pending'
     except _CopyMoovIncomplete as e:
         # Tesla writes RecentClips in ~60-second segments and only
@@ -2544,7 +2645,7 @@ def _claim_via_pipeline_reader(
     worker_id: str,
     db_path: str,
     *,
-    exclude: Optional[AbstractSet[str]] = None,
+    exclude: Optional[Container[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Claim the next ``archive_pending`` row via ``pipeline_queue``,
     mirror to ``archive_queue``, and return a legacy-shaped row dict.
@@ -2699,11 +2800,6 @@ def _run_worker_loop(db_path: str, archive_root: str,
                      teslacam_root: Optional[str],
                      worker_id: str) -> None:
     """The thread target. One file at a time, until stop is signaled."""
-    # ``_load_pause_until`` is read AND written below (leading edge sets it,
-    # trailing edge clears it). Declare global at function scope per
-    # Python convention rather than burying it inside a conditional.
-    global _load_pause_until
-
     _apply_low_priority()
     try:
         # Phase 5.9 (#102): pull the stale-claim age from config so
@@ -2762,12 +2858,22 @@ def _run_worker_loop(db_path: str, archive_root: str,
             worker_id, e,
         )
 
+    state = _CopyState()
+    try:
+        _drain_queue(db_path, archive_root, teslacam_root, worker_id, state)
+    finally:
+        state.discard()
+
+
+def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
+                 worker_id: str, state: _CopyState) -> None:
+    global _load_pause_until
     chunk_size, max_attempts, idle_sleep, inter_file_sleep, \
         load_pause_threshold, load_pause_seconds, \
         chunk_pause_seconds, time_budget_seconds = _read_config_or_defaults()
 
-    deferred: set[str] = set()
     retry_at: Optional[float] = None
+    retry: Optional[str] = None
     while not _stop_event.is_set():
         # Honor pause requests at the iteration boundary.
         if _pause_event.is_set():
@@ -2871,6 +2977,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
                 break
             continue
 
+        exclude = _OtherPaths(retry) if retry else state.deferred.keys()
         row: Optional[Dict[str, Any]] = None
         new_status: Optional[str] = None
         claim_failed = False
@@ -2898,7 +3005,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
             if _use_pipeline_reader_enabled():
                 try:
                     row = _claim_via_pipeline_reader(
-                        worker_id, db_path, exclude=deferred,
+                        worker_id, db_path, exclude=exclude,
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.warning(
@@ -2930,7 +3037,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
                         shadow_candidates = pqs.peek_top_n_paths_for_stage(
                             stage='archive_pending',
                             limit=_SHADOW_PEEK_CANDIDATE_COUNT,
-                            db_path=db_path, exclude=deferred,
+                            db_path=db_path, exclude=exclude,
                         )
                     except Exception as e:  # noqa: BLE001
                         # Shadow path must NEVER affect the worker. Log
@@ -2943,7 +3050,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
 
                 try:
                     row = archive_queue.claim_next_for_worker(
-                        worker_id, db_path=db_path, exclude=deferred,
+                        worker_id, db_path=db_path, exclude=exclude,
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("claim_next_for_worker raised: %s", e)
@@ -2981,7 +3088,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
                             load_pause_threshold=load_pause_threshold,
                             chunk_pause_seconds=chunk_pause_seconds,
                             time_budget_seconds=time_budget_seconds,
-                            deferred=deferred,
+                            state=state,
                         )
                         if new_status == 'copied':
                             with _state_lock:
@@ -3013,7 +3120,13 @@ def _run_worker_loop(db_path: str, archive_root: str,
             else:
                 _record_idle()
 
-        if deferred and retry_at is None:
+        if retry and not claim_failed:
+            if row is None or new_status != 'pending' or not state.checkpoint:
+                state.discard()
+                state.deferred.pop(retry)
+            retry_at = None
+        retry_scheduled_this_turn = retry_at is None and bool(state.deferred)
+        if retry_scheduled_this_turn:
             retry_at = time.monotonic() + load_pause_seconds
 
         # All sleeps happen AFTER the lock is released. Wake events
@@ -3021,21 +3134,22 @@ def _run_worker_loop(db_path: str, archive_root: str,
         if claim_failed:
             _wait_with_wake(_BACKOFF_SLEEP_SECONDS)
         elif row is None:
-            if not deferred:
+            if not state.deferred:
                 _set_state(last_drained_at=time.time())
             _wait_with_wake(idle_sleep)
         else:
             # Inter-file pause. Don't honor wake() here — we just
             # finished work; we want the kernel to flush before the
             # next read-heavy copy.
-            if _stop_event.wait(timeout=inter_file_sleep):
+            pause = max(inter_file_sleep, state.pause_due)
+            state.pause_due = 0.0
+            if _stop_event.wait(timeout=pause):
                 break
 
-        if retry_at is not None and not claim_failed:
-            another_timeout = row is not None and row['source_path'] in deferred
-            if not another_timeout and time.monotonic() >= retry_at:
-                deferred.clear()
-                retry_at = None
+        retry = None
+        if (not retry_scheduled_this_turn and retry_at is not None
+                and time.monotonic() >= retry_at):
+            retry = state.oldest()
 
 
 def _wait_with_wake(seconds: float) -> None:
@@ -3044,7 +3158,7 @@ def _wait_with_wake(seconds: float) -> None:
     Clears the wake event after consuming it so the next iteration
     starts fresh. Called only when the lock is NOT held.
     """
-    deadline = time.time() + seconds
+    deadline = time.monotonic() + seconds
     remaining = seconds
     while remaining > 0:
         if _stop_event.wait(timeout=min(remaining, 1.0)):
@@ -3052,4 +3166,4 @@ def _wait_with_wake(seconds: float) -> None:
         if _wake_event.is_set():
             _wake_event.clear()
             return
-        remaining = deadline - time.time()
+        remaining = deadline - time.monotonic()
