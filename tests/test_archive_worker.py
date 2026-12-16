@@ -22,6 +22,7 @@ import os
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import List
 from unittest.mock import patch
 
@@ -2454,6 +2455,74 @@ class TestAtomicCopySdioSafeguards:
         # body — first chunk crosses the deadline, abort raises with
         # zero sleep_fn invocations.
         assert sleep_calls == []
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("pressure", ["mandatory_pauses", "slow_io"])
+def test_large_clips_yield_to_small_clip_then_retry(
+    db, archive_root, teslacam_root, make_clip, monkeypatch, pipeline, pressure,
+):
+    large = _build_minimal_mp4(b"x" * 256)
+    clips = [
+        make_clip("SavedClips/first.mp4", large, mtime=1000),
+        make_clip("SavedClips/second.mp4", large, mtime=2000),
+        make_clip("RecentClips/small.mp4", mtime=3000),
+    ]
+    for clip in clips:
+        assert enqueue_for_archive(clip, db_path=db)
+
+    now = 0.0
+    turns = 0
+    copied = []
+    started = []
+    atomic_copy = archive_worker._atomic_copy
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def timed_copy(src, *args, **kwargs):
+        started.append(src)
+
+        def clock():
+            if pressure == "slow_io" and turns < 3:
+                advance(0.6)
+            return now
+
+        return atomic_copy(src, *args, now_fn=clock, sleep_fn=advance, **kwargs)
+
+    def wait(timeout):
+        nonlocal turns
+        turns += 1
+        advance(60 if turns == 3 else timeout)
+        if turns >= 8 or len(copied) == 3:
+            stop.set()
+        return stop.is_set()
+
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(archive_worker, "_stop_event", stop)
+    monkeypatch.setattr(archive_worker, "_apply_low_priority", lambda: None)
+    monkeypatch.setattr(archive_worker, "_use_pipeline_reader_enabled", lambda: pipeline)
+    monkeypatch.setattr(archive_worker, "_read_config_or_defaults",
+                        lambda: (128, 3, 1, 0.1, 0, 30, 0.25, 1))
+    monkeypatch.setattr(archive_worker, "_disk_fullness_pct",
+                        lambda _: 95 if pressure == "mandatory_pauses" and turns < 3 else 40)
+    monkeypatch.setattr(archive_worker, "_atomic_copy", timed_copy)
+    monkeypatch.setattr(archive_worker, "_enqueue_indexed",
+                        lambda dest, _: copied.append(Path(dest)))
+    with patch.object(archive_worker, "time", wraps=time) as timer:
+        timer.monotonic.side_effect = lambda: now
+        archive_worker._run_worker_loop(db, archive_root, teslacam_root, "test")
+
+    assert [dest.name for dest in copied] == ["small.mp4", "first.mp4", "second.mp4"]
+    if pressure == "mandatory_pauses":
+        assert started == [clips[2], clips[0], clips[1]]
+    for dest, src in zip(copied, [clips[2], clips[0], clips[1]]):
+        assert dest.read_bytes() == Path(src).read_bytes()
+    assert not list(Path(archive_root).rglob("*.partial"))
+    rows = list_queue(db_path=db)
+    assert [(row["status"], row["attempts"]) for row in rows] == [("copied", 0)] * 3
 
 
 # ---------------------------------------------------------------------------
