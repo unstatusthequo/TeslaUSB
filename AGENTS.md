@@ -19,6 +19,23 @@ control flow, and duplicated logic. Check correctness and data safety separately
 Re-run affected tests after fixes. If a skill is unavailable, report the gap
 and perform the equivalent checks manually.
 
+## Cross-LLM review
+
+Use Claude Opus 5.5 High through CLIProxyAPI when reviewers disagree or a
+high-risk change warrants a second opinion, especially if it could lose
+footage or prevent boot. Skip this extra review for routine changes.
+
+Use the configured local CLIProxyAPI client. Send `POST /v1/messages` with
+`model` set to `claude-opus-5-5`, `thinking.type` to `adaptive`, and
+`output_config.effort` to `high`. The proxy forwards prompts to a hosted model.
+Share only the relevant, authorized diff and context. Exclude credentials,
+personal configuration, vehicle data, and footage.
+
+Ask for specific failure cases and tests. Resolve disagreements against the
+code and test results. Record any remaining risks in the PR. If the proxy or
+model is unavailable, report that and still complete any required independent
+review through another reviewer.
+
 ## Choose the workflow
 
 - Documentation, roadmap updates, and minor cosmetic changes may go directly
