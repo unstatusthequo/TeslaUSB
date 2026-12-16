@@ -83,6 +83,26 @@ Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Z
 - Use **Media** for chimes, light shows, wraps, plates, music, and Boombox sounds. Available controls depend on the disk images.
 - To edit files over Samba, stop recording first. Select **Settings** > **Enable Network Sharing**. This disconnects the drives from the car. Use `gadget_part1`, `gadget_part2`, and, if enabled, `gadget_part3`. Close all shares before you select **Reconnect to Tesla**.
 
+## Check the recording images
+
+Leave `disk_images.boot_fsck_enabled: true` in `config.yaml` to check TeslaCam, LightShow and enabled Music before USB connects. A missing key also enables checks. Keep an existing `false` to skip automatic checks. No key rename is needed. The change takes effect at the next presentation. Upgrade the scripts, web app, boot unit and installer sudo rules together on the spare card.
+
+- At boot, an interrupted or unknown shutdown triggers validation. A confirmed orderly shutdown skips it. Without a working `session.py previous` helper, the previous shutdown is unknown. Returning from Network Sharing always triggers validation when enabled.
+- The images share two seconds, with TeslaCam first. The script allows three seconds for the helper plus 250 ms to stop it. There is no deferred repair. An active loop device, a writer or an incomplete ownership check blocks USB even with validation disabled. The service exits with status 75 and skips automatic restart. Stop the conflicting access and retry when safe. A checker timeout or reported image errors still allow USB to connect. **Verify that the car records a new clip.**
+- Open **Settings** > **Filesystem Health Check** or read `journalctl -b -u present_usb_on_boot.service`. The latest presentation report is also in `/run/teslausb-image-checks.json` and the `presentation` field of `GET /fsck/api/status`. It records the reason, filesystem, checker exit code and elapsed milliseconds per image. Partitions 1, 2 and 3 correspond to TeslaCam, LightShow and Music.
+- Only `clean` means a completed read-only check found no errors. A dirty flag or `errors` requires offline inspection. Skipped, timed out, unsupported, failed, busy and inconclusive checks leave health unknown. A manual **Quick Check** can be inconclusive while an image is in use.
+- Raspberry Pi OS handles its own filesystems. Inspect `journalctl -b -u 'systemd-fsck*'` separately. An empty log gives no health verdict.
+
+### Recover an image offline
+
+The web app no longer repairs images or disconnects the vehicle for a check. The API rejects `mode=repair`. Power down, preserve the original card and work from an offline backup. On a Linux host with `dosfstools`, `exfatprogs` and `util-linux`, unmount the image and detach its loop device. As the image owner, run this from the reviewed checkout with a new destination on a filesystem such as ext4 that supports unnamed temporary files and hard links. Allow space for the full image.
+
+```bash
+python3 scripts/web/helpers/repair_copy.py /backup/usb_cam.img /recovery/usb_cam.img --confirm
+```
+
+The command requires exclusive access to the source and repairs a private copy. Use a separate host. Do not mount images or start external writers during a mode change. A clean check produces no copy. A checker can miss orphaned footage, so keep the backup even after a clean result. A corrected copy must pass a fresh read-only check before it appears at the destination. The command requests orphan recovery (`-f` on FAT and `-s` on exFAT). Repair can still discard files. Inspect the recovered footage before restoring anything. Keep the backup if verification fails.
+
 ## Upgrade or recover
 
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.

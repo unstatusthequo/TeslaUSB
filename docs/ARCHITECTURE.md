@@ -400,8 +400,9 @@ The full coordinator contract is the subject of a future
 These shaped the architecture and are worth knowing:
 
 1. **Power loss at any time.** Tesla cuts USB power when the car
-   sleeps. All file writes use atomic `temp + fsync + rename`. Boot
-   `fsck` (`disk_images.boot_fsck_enabled`) auto-repairs the FATs.
+   sleeps. All file writes use atomic `temp + fsync + rename`. Before USB connects,
+   `image_check.py` can validate FAT and exFAT images read-only within
+   one two-second budget. Only offline recovery repairs a private copy.
    Stale claims in queues are reset to `pending` on startup.
 2. **SDIO bus saturation.** Heavy archive copies + concurrent rclone
    uploads + Tesla writes can starve the kernel `mmc1` driver and

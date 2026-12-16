@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Filesystem checks
+
+- [#38](https://github.com/unstatusthequo/TeslaUSB/issues/38) makes `disk_images.boot_fsck_enabled` control bounded read-only validation before USB connects. Existing `false` settings remain disabled. Settings reports unresolved checks. The [offline recovery command](readme.md#recover-an-image-offline) replaces in-place repair and needs space for a full copy.
+
 ### Event downloads
 
 - [#6](https://github.com/unstatusthequo/TeslaUSB/issues/6) fixes incomplete SavedClips and SentryClips downloads. **Download ZIP** now includes every supported video in the event folder. The old export kept one file per camera and omitted 12 of 18 files in a three-minute, six-camera test.
