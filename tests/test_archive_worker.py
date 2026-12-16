@@ -498,6 +498,62 @@ def test_edit_clip_copies_from_late_read_only_mount_after_source_validation(
     assert destination.read_bytes() == source.read_bytes() == changed
 
 
+@pytest.mark.parametrize('pipeline_reader', [False, True])
+def test_historical_mount_pair_copies_once(db, archive_root, tmp_path, monkeypatch,
+                                           pipeline_reader):
+    recording = tmp_path / 'part1-ro'
+    edit = tmp_path / 'part1'
+    relative = 'SavedClips/event/front.mp4'
+    source = recording / 'TeslaCam' / relative
+    source.parent.mkdir(parents=True)
+    original = _build_minimal_mp4(b'synthetic')
+    source.write_bytes(original)
+    os.utime(source, (1000, 1000))
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(os.path, 'ismount', lambda path: Path(path) == recording)
+    with sqlite3.connect(db) as conn:
+        for mount in (edit, recording):
+            path = str(mount / 'TeslaCam' / relative)
+            job_id = conn.execute('''
+                INSERT INTO archive_queue (source_path, priority, enqueued_at,
+                                           expected_size, expected_mtime)
+                VALUES (?, 1, '2000-01-01T00:00:00', ?, 1000)
+            ''', (path, len(original))).lastrowid
+            conn.execute('''
+                INSERT INTO pipeline_queue (source_path, stage, priority, enqueued_at,
+                                            legacy_table, legacy_id)
+                VALUES (?, 'archive_pending', 1, 0, 'archive_queue', ?)
+            ''', (path, job_id))
+
+    archive_queue.recover_archive_claims(db)
+    claim = (lambda: archive_worker._claim_via_pipeline_reader('worker', db)
+             if pipeline_reader else claim_next_for_worker('worker', db_path=db))
+    copies = []
+    atomic_copy = archive_worker._atomic_copy
+
+    def count_copy(*args, **kwargs):
+        result = atomic_copy(*args, **kwargs)
+        copies.append(args[1])
+        return result
+
+    monkeypatch.setattr(archive_worker, '_atomic_copy', count_copy)
+    while row := claim():
+        assert archive_worker.process_one_claim(
+            row, db, archive_root, None, chunk_size=1024, max_attempts=3,
+        ) == 'copied'
+    destination = Path(archive_root) / relative
+    assert copies == [str(destination)]
+    assert destination.read_bytes() == source.read_bytes() == original
+    assert not any(archive_queue.recover_archive_claims(db).values())
+    assert claim() is None
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM archive_queue').fetchone() == (2,)
+        assert conn.execute('''
+            SELECT COUNT(*) FROM pipeline_queue WHERE stage='archive_pending'
+        ''').fetchone() == (0,)
+
+
 @pytest.mark.parametrize('source_missing', [False, True])
 def test_mode_switch_preserves_suspended_copy(
     db, archive_root, tmp_path, monkeypatch, source_missing,
