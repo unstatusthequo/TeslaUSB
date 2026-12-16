@@ -24,7 +24,7 @@ disk_images:
   music_label: Music # Filesystem label for Music drive (Tesla expects FAT32)
   music_enabled: true # Create and present music partition (LUN2)
   music_fs: fat32 # Filesystem for music image (fat32 recommended for Tesla)
-  boot_fsck_enabled: true # Auto-repair filesystems on boot (recommended)
+  boot_fsck_enabled: true # Bounded read-only image checks after interrupted or unknown shutdown and on return to USB
 
 # ============================================================================
 # Setup Configuration (used only by setup_usb.sh)

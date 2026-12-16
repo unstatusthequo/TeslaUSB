@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Filesystem checks
+
+- [#38](https://github.com/unstatusthequo/TeslaUSB/issues/38) makes `disk_images.boot_fsck_enabled` control bounded read-only validation before USB connects. Existing `false` settings remain disabled. Settings reports unresolved checks. The [offline recovery command](readme.md#recover-an-image-offline) replaces in-place repair and needs space for a full copy.
+
 ### Interrupted sessions
 
 - [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) adds **Previous Session** to System Health. TeslaUSB records shutdown separately from startup stability. Install the updated service units with the scripts. USB presentation and the web app require a durable session record.

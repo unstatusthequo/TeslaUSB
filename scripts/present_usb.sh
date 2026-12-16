@@ -53,6 +53,7 @@ create_loop() {
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 log_timing "Script start"
 source "$SCRIPT_DIR/config.sh"
+lock_usb_mode
 log_timing "Config loaded"
 
 MUSIC_ENABLED_LC="$(printf '%s' "${MUSIC_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')"
@@ -97,9 +98,14 @@ log_timing "Lock check completed"
 
 # Boot mode detection: skip Samba/unmount/loop cleanup when called at boot
 # (nothing is mounted yet — saves ~2-3 seconds)
+CONFIGFS_GADGET="/sys/kernel/config/usb_gadget/teslausb"
 BOOT_MODE=0
 if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
+  if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
+    echo "USB already bound. Skipping image checks and presentation."
+    exit 0
+  fi
   echo "Boot mode: skipping Samba/unmount/loop cleanup (nothing mounted yet)"
   log_timing "Boot mode — skipping cleanup"
 fi
@@ -218,76 +224,6 @@ sleep 0.2
 log_timing "Loop devices cleaned up"
 fi # end BOOT_MODE unmount/cleanup skip
 
-# ============================================================================
-# Boot-time filesystem check and repair (optional, ~1 second total)
-# ============================================================================
-# These variables will hold loop devices for reuse later in the script
-LOOP_CAM=""
-LOOP_LIGHTSHOW=""
-LOOP_MUSIC=""
-
-# Skip fsck at boot — USB gadget presentation is #1 priority.
-# fsck runs on edit→present transitions (non-boot mode) to catch corruption.
-# At boot, the images were either: (a) freshly created, or (b) previously fsck'd.
-if [ $BOOT_MODE -eq 1 ]; then
-  echo "Boot mode: deferring fsck (USB presentation is priority)"
-  log_timing "fsck deferred (boot mode)"
-elif [ "${BOOT_FSCK_ENABLED:-false}" = "true" ]; then
-  echo "Running filesystem check and repair (parallel)..."
-
-  # Create loop devices for fsck (will be reused for local mounts too)
-  LOOP_CAM=$(create_loop "$IMG_CAM")
-  LOOP_LIGHTSHOW=$(create_loop "$IMG_LIGHTSHOW")
-  if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-    LOOP_MUSIC=$(create_loop "$IMG_MUSIC")
-  fi
-
-  # Detect filesystem types
-  FS_TYPE_CAM=$(sudo blkid -o value -s TYPE "$LOOP_CAM" 2>/dev/null || echo "exfat")
-  FS_TYPE_LIGHTSHOW=$(sudo blkid -o value -s TYPE "$LOOP_LIGHTSHOW" 2>/dev/null || echo "vfat")
-  if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-    FS_TYPE_MUSIC=$(sudo blkid -o value -s TYPE "$LOOP_MUSIC" 2>/dev/null || echo "vfat")
-  fi
-
-  # Helper to run fsck on a single partition
-  run_fsck() {
-    local label="$1" fs_type="$2" loop="$3"
-    if [ "$fs_type" = "exfat" ]; then
-      sudo fsck.exfat -p "$loop" >/dev/null 2>&1
-    else
-      sudo fsck.vfat -p "$loop" >/dev/null 2>&1
-    fi
-    local rc=$?
-    if [ $rc -eq 0 ]; then
-      echo "    ✓ $label: clean"
-    else
-      echo "    ⚠ $label: repaired or has issues (rc=$rc)"
-    fi
-  }
-
-  # Run all fsck operations in parallel for speed
-  run_fsck "TeslaCam" "$FS_TYPE_CAM" "$LOOP_CAM" &
-  FSCK_PID1=$!
-  run_fsck "LightShow" "$FS_TYPE_LIGHTSHOW" "$LOOP_LIGHTSHOW" &
-  FSCK_PID2=$!
-  if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-    run_fsck "Music" "$FS_TYPE_MUSIC" "$LOOP_MUSIC" &
-    FSCK_PID3=$!
-  fi
-
-  # Wait for all fsck jobs to complete
-  wait $FSCK_PID1 || true
-  wait $FSCK_PID2 || true
-  if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-    wait $FSCK_PID3 || true
-  fi
-
-  echo "  Loop devices preserved for local mount reuse"
-  log_timing "Boot fsck completed (parallel)"
-else
-  echo "Boot-time fsck disabled (set disk_images.boot_fsck_enabled: true to enable)"
-fi
-
 # Remove mount directories to avoid accidental access when unmounted
 echo "Removing mount directories..."
 REMOVE_TARGETS=("$MNT_DIR/part1" "$MNT_DIR/part2")
@@ -308,15 +244,6 @@ done
 # Flush any pending writes to the image files
 echo "Flushing pending filesystem buffers..."
 sync
-
-# Note: We don't need to detach existing loop devices for the gadget to work.
-# The USB gadget uses the image files directly, not through loop devices.
-# Loop devices are only needed for local mounting. If they exist from a previous
-# session, that's fine - the gadget can still access the files.
-
-# Path to our configfs gadget (declared up front so the boot-mode skip
-# wrapper below can safely reference it under `set -u`).
-CONFIGFS_GADGET="/sys/kernel/config/usb_gadget/teslausb"
 
 # At boot, the conflicting-service stop loop, the rmmod check, and the
 # configfs cleanup are all dead work — setup_usb.sh masks rpi-usb-gadget
@@ -398,6 +325,29 @@ if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
   exit 1
 fi
 
+context=transition
+if [ "$BOOT_MODE" -eq 1 ]; then
+  context=boot
+fi
+if [ "$MUSIC_ENABLED_BOOL" -eq 1 ] && [ ! -f "$IMG_MUSIC" ]; then
+  echo "WARNING: Music image not found at $IMG_MUSIC — skipping LUN 2" >&2
+  MUSIC_ENABLED_BOOL=0
+fi
+images=("$IMG_CAM" "$IMG_LIGHTSHOW")
+if [ "$MUSIC_ENABLED_BOOL" -eq 1 ]; then
+  images+=("$IMG_MUSIC")
+fi
+rm -f /run/teslausb-image-checks.json || true
+read -r check_start _ < /proc/uptime
+if TESLAUSB_CHECK_START="$check_start" timeout -k 0.25 3 python3 "$SCRIPT_DIR/web/helpers/image_check.py" \
+    "$context" "$BOOT_FSCK_ENABLED" "${images[@]}"; then
+  log_timing "Image policy completed"
+else
+  echo "Image busy or ownership unknown (rc=$?). Refusing concurrent USB access." >&2
+  echo "blocked" > "$STATE_FILE" || echo "Unable to save blocked USB status." >&2
+  exit 75
+fi
+
 # Present dual-LUN gadget using configfs
 echo "Presenting USB gadget with dual LUNs (TeslaCam RW + Lightshow RO)..."
 
@@ -443,16 +393,11 @@ echo "$IMG_LIGHTSHOW" | sudo tee functions/mass_storage.usb0/lun.1/file > /dev/n
 
 # Configure LUN 2: Music (READ-ONLY to Tesla)
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-  if [ ! -f "$IMG_MUSIC" ]; then
-    echo "WARNING: Music image not found at $IMG_MUSIC — skipping LUN 2" >&2
-    MUSIC_ENABLED_BOOL=0
-  else
-    sudo mkdir -p functions/mass_storage.usb0/lun.2
-    echo 1 | sudo tee functions/mass_storage.usb0/lun.2/removable > /dev/null
-    echo 1 | sudo tee functions/mass_storage.usb0/lun.2/ro > /dev/null
-    echo 0 | sudo tee functions/mass_storage.usb0/lun.2/cdrom > /dev/null
-    echo "$IMG_MUSIC" | sudo tee functions/mass_storage.usb0/lun.2/file > /dev/null
-  fi
+  sudo mkdir -p functions/mass_storage.usb0/lun.2
+  echo 1 | sudo tee functions/mass_storage.usb0/lun.2/removable > /dev/null
+  echo 1 | sudo tee functions/mass_storage.usb0/lun.2/ro > /dev/null
+  echo 0 | sudo tee functions/mass_storage.usb0/lun.2/cdrom > /dev/null
+  echo "$IMG_MUSIC" | sudo tee functions/mass_storage.usb0/lun.2/file > /dev/null
 fi
 
 # Link function to configuration
@@ -475,6 +420,8 @@ fi
 echo "Binding to UDC: $UDC_DEVICE"
 echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
 
+log_timing "USB bound to controller"
+
 echo "Updating mode state..."
 echo "present" > "$STATE_FILE"
 chown "$TARGET_USER:$TARGET_USER" "$STATE_FILE" 2>/dev/null || true
@@ -496,79 +443,25 @@ fi
 UID_VAL=$(id -u "$TARGET_USER")
 GID_VAL=$(id -g "$TARGET_USER")
 
-# Mount TeslaCam image (part1) - reuse fsck loop device if available, otherwise create
-if [ -z "$LOOP_CAM" ] || [ ! -e "$LOOP_CAM" ]; then
-  LOOP_CAM=$(create_loop "$IMG_CAM")
-fi
-
-if [ -n "$LOOP_CAM" ] && [ -e "$LOOP_CAM" ]; then
-  # Detect filesystem type
-  FS_TYPE=$(sudo blkid -o value -s TYPE "$LOOP_CAM" 2>/dev/null || echo "vfat")
-
-  echo "  Mounting ${LOOP_CAM} (TeslaCam) at $RO_MNT_DIR/part1-ro (read-only)..."
-
-  if [ "$FS_TYPE" = "vfat" ]; then
-    sudo nsenter --mount=/proc/1/ns/mnt mount -t vfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_CAM" "$RO_MNT_DIR/part1-ro"
-  elif [ "$FS_TYPE" = "exfat" ]; then
-    sudo nsenter --mount=/proc/1/ns/mnt mount -t exfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_CAM" "$RO_MNT_DIR/part1-ro"
-  else
-    sudo nsenter --mount=/proc/1/ns/mnt mount -o ro "$LOOP_CAM" "$RO_MNT_DIR/part1-ro"
+mount_for_browsing() {
+  local image="$1" target="$2" loop fs_type
+  loop=$(create_loop "$image") || return 1
+  fs_type=$(sudo blkid -o value -s TYPE "$loop" 2>/dev/null) || fs_type=unknown
+  if [[ "$fs_type" == vfat || "$fs_type" == exfat ]] &&
+    sudo nsenter --mount=/proc/1/ns/mnt mount -t "$fs_type" \
+      -o "ro,uid=$UID_VAL,gid=$GID_VAL,umask=022" "$loop" "$target"; then
+    echo "Read-only mount available at $target"
+    return 0
   fi
+  sudo losetup -d "$loop" || true
+  return 1
+}
 
-  echo "  Mounted successfully at $RO_MNT_DIR/part1-ro"
-else
-  echo "  Warning: Unable to attach loop device for TeslaCam read-only mounting"
-fi
-
-# Mount Lightshow image (part2) - reuse fsck loop device if available, otherwise create
-if [ -z "$LOOP_LIGHTSHOW" ] || [ ! -e "$LOOP_LIGHTSHOW" ]; then
-  LOOP_LIGHTSHOW=$(create_loop "$IMG_LIGHTSHOW")
-fi
-
-if [ -n "$LOOP_LIGHTSHOW" ] && [ -e "$LOOP_LIGHTSHOW" ]; then
-  # Detect filesystem type
-  FS_TYPE=$(sudo blkid -o value -s TYPE "$LOOP_LIGHTSHOW" 2>/dev/null || echo "vfat")
-
-  echo "  Mounting ${LOOP_LIGHTSHOW} (Lightshow) at $RO_MNT_DIR/part2-ro (read-only)..."
-
-  if [ "$FS_TYPE" = "vfat" ]; then
-    sudo nsenter --mount=/proc/1/ns/mnt mount -t vfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_LIGHTSHOW" "$RO_MNT_DIR/part2-ro"
-  elif [ "$FS_TYPE" = "exfat" ]; then
-    sudo nsenter --mount=/proc/1/ns/mnt mount -t exfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_LIGHTSHOW" "$RO_MNT_DIR/part2-ro"
-  else
-    sudo nsenter --mount=/proc/1/ns/mnt mount -o ro "$LOOP_LIGHTSHOW" "$RO_MNT_DIR/part2-ro"
-  fi
-
-  echo "  Mounted successfully at $RO_MNT_DIR/part2-ro"
-else
-  echo "  Warning: Unable to attach loop device for Lightshow read-only mounting"
-fi
-
-# Mount Music image (part3) when enabled - reuse fsck loop device if available, otherwise create
-if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-  if [ -z "$LOOP_MUSIC" ] || [ ! -e "$LOOP_MUSIC" ]; then
-    LOOP_MUSIC=$(create_loop "$IMG_MUSIC")
-  fi
-
-  if [ -n "$LOOP_MUSIC" ] && [ -e "$LOOP_MUSIC" ]; then
-    FS_TYPE=$(sudo blkid -o value -s TYPE "$LOOP_MUSIC" 2>/dev/null || echo "vfat")
-
-    echo "  Mounting ${LOOP_MUSIC} (Music) at $RO_MNT_DIR/part3-ro (read-only)..."
-
-    if [ "$FS_TYPE" = "vfat" ]; then
-      sudo nsenter --mount=/proc/1/ns/mnt mount -t vfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_MUSIC" "$RO_MNT_DIR/part3-ro"
-    elif [ "$FS_TYPE" = "exfat" ]; then
-      sudo nsenter --mount=/proc/1/ns/mnt mount -t exfat -o ro,uid=$UID_VAL,gid=$GID_VAL,umask=022 "$LOOP_MUSIC" "$RO_MNT_DIR/part3-ro"
-    else
-      sudo nsenter --mount=/proc/1/ns/mnt mount -o ro "$LOOP_MUSIC" "$RO_MNT_DIR/part3-ro"
-    fi
-
-    echo "  Mounted successfully at $RO_MNT_DIR/part3-ro"
-  else
-    echo "  Warning: Unable to attach loop device for Music read-only mounting"
-  fi
-fi
-log_timing "USB gadget fully configured and mounted"
+for ((i=0; i<2+MUSIC_ENABLED_BOOL; i++)); do
+  mount_for_browsing "${images[i]}" "$RO_MNT_DIR/part$((i+1))-ro" ||
+    echo "Warning: part$((i+1)) unavailable for local browsing" >&2
+done
+log_timing "Local browsing setup complete"
 
 echo "USB gadget presented successfully!"
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -581,11 +474,5 @@ echo "  - LUN 1: Lightshow (Read-Only) - Optimized read performance for Tesla"
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
   echo "  - LUN 2: Music (Read-Only) - Media files for Tesla audio"
 fi
-if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-  echo "Read-only mounts available at: $RO_MNT_DIR/part1-ro, $RO_MNT_DIR/part2-ro, $RO_MNT_DIR/part3-ro"
-else
-  echo "Read-only mounts available at: $RO_MNT_DIR/part1-ro and $RO_MNT_DIR/part2-ro"
-fi
-
 log_timing "Script completed successfully"
 echo "[PERFORMANCE] Total execution time: $(($(date +%s%3N) - SCRIPT_START))ms"

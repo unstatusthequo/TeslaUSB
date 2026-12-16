@@ -46,6 +46,7 @@ log_timing "Script start"
 # Load configuration
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
+lock_usb_mode
 
 MUSIC_ENABLED_LC="$(printf '%s' "${MUSIC_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')"
 MUSIC_ENABLED_BOOL=0

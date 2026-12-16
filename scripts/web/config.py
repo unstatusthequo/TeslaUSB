@@ -372,6 +372,7 @@ PART_LABEL_MAP = {
 MODE_DISPLAY = {
     "present": ("USB Gadget Mode", "present"),
     "edit": ("Edit Mode", "edit"),
+    "blocked": ("USB connection blocked", "unknown"),
     "unknown": ("Unknown", "unknown"),
 }
 

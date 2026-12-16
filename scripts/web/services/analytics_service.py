@@ -171,38 +171,24 @@ def get_storage_health():
         'fsck_status': {}
     }
 
-    # Check filesystem health for each partition
-    partition_nums = [1, 2] + ([3] if MUSIC_ENABLED else [])
-    for partition_num in partition_nums:
-        last_check = fsck_service.get_last_check(partition_num)
-        partition_name = f"part{partition_num}"
-        friendly_name = _friendly_name(partition_name)
+    presentation = fsck_service.get_presentation()
+    for partition_num in ([1, 2, 3] if MUSIC_ENABLED else [1, 2]):
+        name = f'part{partition_num}'
+        result, age = fsck_service.latest_result(partition_num, presentation)
+        health['fsck_status'][name] = {'result': result, 'age_hours': age}
+        if result == 'clean' and age is not None and 0 <= age <= 30 * 24:
+            continue
 
-        if last_check:
-            health['fsck_status'][partition_name] = {
-                'result': last_check['result'],
-                'age_hours': last_check['age_hours']
-            }
-
-            # Warn if filesystem check is old (>30 days) or never checked
-            if last_check['age_hours'] > 720:  # 30 days
-                if health['status'] == 'healthy':
-                    health['status'] = 'warning'
-                health['alerts'].append(
-                    f"{friendly_name}: Filesystem not checked in {int(last_check['age_hours'] / 24)} days"
-                )
-                health['recommendations'].append(
-                    f"Run filesystem check on {friendly_name} drive (Settings page)"
-                )
+        health['status'] = 'warning'
+        drive = _friendly_name(name)
+        if result == 'clean':
+            message = 'No recent filesystem check with a valid date.'
+        elif result == 'never_checked':
+            message = 'No filesystem check recorded.'
         else:
-            health['fsck_status'][partition_name] = {
-                'result': 'never_checked',
-                'age_hours': None
-            }
-            # Don't alert on first boot, but note it's available
-            health['recommendations'].append(
-                f"Consider running initial filesystem check on {friendly_name} drive (Settings page)"
-            )
+            message = f'Filesystem check unresolved ({result}).'
+        health['alerts'].append(f'{drive}: {message}')
+        health['recommendations'].append(f'Review {drive} in Settings under Filesystem Health Check.')
 
     # Check each partition for storage space
     for partition_name, stats in usage.items():

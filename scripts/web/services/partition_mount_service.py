@@ -5,6 +5,8 @@ Provides safe temporary read-write mounting of partition 2 (lightshow)
 while in Present mode without disrupting Tesla recording on partition 1.
 """
 
+import fcntl
+from functools import wraps
 import os
 import subprocess
 import time
@@ -378,6 +380,22 @@ def check_and_recover_gadget_state():
     return result
 
 
+def _with_gadget_lock(operation):
+    @wraps(operation)
+    def locked(*args, **kwargs):
+        fd = os.open(GADGET_DIR, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False, "USB mode busy. Retry after the current operation finishes."
+            return operation(*args, **kwargs)
+        finally:
+            os.close(fd)
+    return locked
+
+
+@_with_gadget_lock
 def quick_edit_part2(operation_callback, timeout=10):
     """
     Temporarily mount part2 (lightshow) read-write to execute an operation.
@@ -708,6 +726,7 @@ def quick_edit_part2(operation_callback, timeout=10):
         return False, f"Unexpected error: {str(e)}"
 
 
+@_with_gadget_lock
 def quick_edit_part3(operation_callback, timeout=10):
     """
     Temporarily mount part3 (music) read-write to execute an operation.
@@ -1017,6 +1036,7 @@ def quick_edit_part3(operation_callback, timeout=10):
         return False, f"Unexpected error: {str(e)}"
 
 
+@_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):
     """
     Unbind and rebind the USB gadget to force Tesla to re-enumerate the device.

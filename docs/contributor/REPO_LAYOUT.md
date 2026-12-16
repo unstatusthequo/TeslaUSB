@@ -38,7 +38,6 @@ TeslaUSB/
 │   ├── boot_deferred_tasks.sh
 │   ├── ap_control.sh              ← offline AP enable/disable wrapper
 │   ├── wifi-monitor.sh            ← STA loss → AP fallback service
-│   ├── fsck_with_swap.sh          ← boot-time fsck (uses swap on low RAM)
 │   ├── optimize_network.sh
 │   ├── check_chime_schedule.py    ← periodic chime scheduler tick
 │   ├── select_random_chime.py     ← boot-time random chime selection
@@ -88,7 +87,8 @@ the Flask application under `web/`.
 | `boot_deferred_tasks.sh`            | Post-boot cleanup + random chime selection            |
 | `ap_control.sh`                     | Wrapper around hostapd / dnsmasq for AP control       |
 | `wifi-monitor.sh`                   | STA-loss detector with exponential AP-retry backoff   |
-| `fsck_with_swap.sh`                 | Boot-time `fsck -p` against `usb_cam.img` and `usb_lightshow.img` |
+| `web/helpers/image_check.py` | Read-only image checks before USB presentation and on demand |
+| `web/helpers/repair_copy.py` | Offline recovery to a verified copy |
 | `config.sh`                         | Bash wrapper around `config.yaml` (uses `yq`)          |
 
 ### Python utilities at `scripts/`

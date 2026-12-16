@@ -241,7 +241,6 @@ hand and `systemctl daemon-reload` is faster.
 
 ### When a reboot is required
 
-- Any change to `disk_images.boot_fsck_enabled`
 - Any change to `installation.mount_dir`
 - Any change to `disk_images.music_enabled` from `true` to `false`
   (the gadget config has to be regenerated and the kernel module
@@ -278,7 +277,7 @@ when introducing new fallbacks.
 |-------------------------------------------------------|-------------------------------------------------------|---------------------------------------------------------------|
 | Where do `.img` files live?                            | `installation.mount_dir`                              | All `.img` files placed there                                  |
 | Should the third (Music) LUN be presented?            | `disk_images.music_enabled`                           | `True` → 3 LUNs at boot; `False` → 2                           |
-| Should boot-time fsck run?                            | `disk_images.boot_fsck_enabled`                       | `True` → `fsck -p` on each `.img` before UDC bind              |
+| Should boot-time fsck run?                            | `disk_images.boot_fsck_enabled`                       | True or absent enables bounded `-n` checks at the next presentation after interrupted or unknown shutdown and on return from Network Sharing              |
 | Which port does Flask bind to?                        | `network.web_port`                                    | Should always be `80` for captive portal                       |
 | Should LES be active?                                 | `live_event_sync.enabled`                             | `False` (default) → no thread, no callback, no DB writes       |
 | Should non-event clips be cloud-uploaded?             | `cloud_archive.sync_non_event_videos`                 | `False` (default) → only events + geolocated clips             |
