@@ -43,7 +43,7 @@ def _read():
                 and data['observed_at'] >= 0
                 and data.get('time_confidence') in ('synchronized', 'unverified')):
             return data
-    except (FileNotFoundError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         pass
     return None
 

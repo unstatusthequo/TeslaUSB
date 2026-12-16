@@ -1135,8 +1135,9 @@ def _atomic_copy(source_path: str, dest_path: str,
                     yielding = True
                     break
             dst.flush()
+            # On stop, the next worker preserves every partial on disk.
             save_progress = (yielding and state is not None
-                             and state.oldest() in (None, source_path))
+                             and (_stop_event.is_set() or state.oldest() in (None, source_path)))
             if not yielding or (save_progress and elapsed < budget):
                 try:
                     os.fsync(dst.fileno())
@@ -2646,31 +2647,9 @@ def _claim_via_pipeline_reader(
     """Claim the next ``archive_pending`` row via ``pipeline_queue``,
     mirror to ``archive_queue``, and return a legacy-shaped row dict.
 
-    Three failure paths, all return ``None`` (worker treats as "no
-    work this iteration", same as legacy ``claim_next_for_worker``):
-
-    1. ``pipeline_queue.claim_next_for_stage`` returns ``None`` —
-       queue empty, missing DB, or sqlite error. Already logged
-       inside the helper (DEBUG / WARNING as appropriate).
-    2. The pipeline row has no ``legacy_id`` (data-shape gap).
-       Logged at WARNING because it indicates a dual-write
-       enqueue that didn't supply the back-pointer — should never
-       happen in production but handled defensively. The pipeline
-       row stays ``in_progress`` with ``last_error`` updated to
-       describe the gap; the next ``recover_stale_claims_pipeline``
-       cycle will release it once ``claimed_at`` ages past the
-       stale window.
-    3. ``archive_queue.claim_specific_pending`` returns ``None`` —
-       the legacy row was deleted, already-claimed by a stale
-       process, or never existed. We release the pipeline claim back
-       to ``pending`` so the next iteration can reconcile, and log
-       at WARNING with the legacy_id for forensics.
-
-    Success path: pipeline_queue row is in_progress, archive_queue
-    row is claimed, returned dict is legacy-shaped. The downstream
-    ``mark_copied`` / ``mark_failed`` / ``release_claim`` calls all
-    take the legacy id and dual-write back to pipeline_queue via
-    the existing PR-B hooks — no further wiring required.
+    Rows without a legacy ID go to dead letter. If the ID and path
+    no longer identify a pending row, release the mirror. Worker startup
+    reconciles stale mirrors before either reader can claim a clip.
     """
     try:
         from services import pipeline_queue_service as pqs
@@ -2726,18 +2705,6 @@ def _claim_via_pipeline_reader(
         int(legacy_id), worker_id, source_path=pipeline_row['source_path'], db_path=db_path,
     )
     if legacy_row is None:
-        # Wave 4 PR-F1 review fix #2 (PR #198): legacy row missing
-        # or already-claimed. Release the pipeline_queue claim back
-        # to ``pending`` AND clear ``claimed_by`` / ``claimed_at`` so
-        # the row presents as a clean ``pending`` row to operators
-        # and to ``recover_stale_claims_pipeline``. (Leaving the
-        # claim metadata stale on a ``pending`` row would look like
-        # a stuck active claim AND would NOT be picked up by
-        # recovery — which filters on ``status='in_progress'``.)
-        # The next worker iteration will re-attempt; since the
-        # legacy row is missing, the same code path will fire
-        # again — but the legacy reader (or stale-recovery in the
-        # legacy queue) will eventually reconcile the gap.
         try:
             pqs.release_pipeline_claim(
                 legacy_table=pqs.LEGACY_TABLE_ARCHIVE,

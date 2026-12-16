@@ -325,13 +325,23 @@ def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatc
     monkeypatch.setattr(producer, '_state', producer._state.copy())
     monkeypatch.setattr(producer, '_stop_event', stop)
     monkeypatch.setattr(mapping_service, '_refresh_ro_mount', lambda *_: None)
-    monkeypatch.setattr(video_service, 'get_teslacam_path',
-                        lambda: str(mount) if mount.exists() else None)
+    edit = tmp_path / 'part1' / 'TeslaCam'
+
+    def current_mount():
+        if edit.exists():
+            return str(edit)
+        return str(mount) if mount.exists() else None
+
+    monkeypatch.setattr(video_service, 'get_teslacam_path', current_mount)
     clips = ('SavedClips/one/front.mp4', 'SentryClips/two/front.mp4')
 
     def after_scan(timeout):
-        if mount.exists():
+        if edit.exists():
             return True
+        if mount.exists():
+            edit.parent.mkdir()
+            edit.symlink_to(mount, target_is_directory=True)
+            return False
         for rel in clips:
             source = mount / rel
             source.parent.mkdir(parents=True)
@@ -341,6 +351,9 @@ def test_fresh_database_recovers_before_late_teslacam_mount(tmp_path, monkeypatc
 
     monkeypatch.setattr(stop, 'wait', after_scan)
     producer._run_loop(None, path, 1, True)
+    assert {row['source_path'] for row in queue.list_queue(db_path=path)} == {
+        str(mount / rel) for rel in clips
+    }
     monkeypatch.setattr(worker, '_enqueue_indexed', lambda *_: None)
     for _ in clips:
         row = worker._claim_via_pipeline_reader('new', path)
@@ -366,7 +379,8 @@ def test_all_terminal_statuses_recover_without_new_attempts(interrupted, status)
     assert source.read_bytes() == b'original'
 
 
-def test_sigterm_during_real_copy_preserves_partial_and_blocks_restart(tmp_path):
+@pytest.mark.parametrize('offline_first', [False, True])
+def test_sigterm_during_real_copy_preserves_partial_and_blocks_restart(tmp_path, offline_first):
     import subprocess
     import sys
 
@@ -380,6 +394,9 @@ def test_sigterm_during_real_copy_preserves_partial_and_blocks_restart(tmp_path)
     destination.write_bytes(b'previous')
     path = str(tmp_path / 'geodata.db')
     _init_db(path).close()
+    if offline_first:
+        offline = tmp_path / 'unmounted' / 'TeslaCam' / 'SentryClips' / 'earlier.mp4'
+        assert queue.enqueue_for_archive(str(offline), db_path=path, priority=0)
     assert queue.enqueue_for_archive(str(source), db_path=path)
     child = """
 import os, signal, sys, threading
@@ -410,12 +427,15 @@ else:
 """
     subprocess.run([sys.executable, '-c', child, path, archive], check=True, timeout=15,
                    cwd=Path(worker.__file__).parents[1])
-    row, = queue.list_queue(db_path=path)
-    assert (row['status'], row['attempts']) == ('pending', 0)
+    rows = queue.list_queue(db_path=path)
+    assert len(rows) == 1 + int(offline_first)
+    assert all((row['status'], row['attempts']) == ('pending', 0) for row in rows)
     assert source.read_bytes() == original
     assert destination.read_bytes() == b'previous'
     assert worker._preserve_partial_copies(str(archive)) == 1
     partial, = (archive / '.staging/recovered').rglob('*.partial')
+    assert partial.read_bytes() == original[:1024]
+    assert worker._preserve_partial_copies(str(archive)) == 1
     assert partial.read_bytes() == original[:1024]
 
 

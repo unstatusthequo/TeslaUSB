@@ -34,6 +34,23 @@ def test_unknown_state_never_means_clean_or_interrupted(boot, raw):
     assert session.status()['time_confidence'] == 'unverified'
 
 
+def test_unreadable_record_can_be_replaced_on_writable_storage(boot, monkeypatch):
+    boot(1)
+    shutdown(monkeypatch)
+    original = Path.open
+
+    def fail_read(path, mode='r', *args, **kwargs):
+        if path == session.RECORD and mode == 'rb':
+            raise OSError(errno.EIO, 'unreadable session')
+        return original(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'open', fail_read)
+        assert boot(2) == 'unknown'
+    assert boot(2) == 'unknown'
+    assert boot(3) == 'interrupted'
+
+
 def test_cut_during_start_recording_and_recovery(boot, monkeypatch):
     counter = session.RECORD.with_name('boot_count')
     counter.write_text('stable startup')
@@ -224,6 +241,7 @@ def test_install_does_not_restart_untracked_writers():
     setup = (Path(__file__).parents[1] / 'setup_usb.sh').read_text()
     before, enable, after = setup.partition('systemctl enable --now teslausb-session.service')
     assert enable
+    assert 'MISSING_PACKAGES=()' in after
     for unit in ('chime_scheduler.timer', 'gadget_web.service'):
         assert f'systemctl start {unit}' not in before
         assert f'systemctl enable --now {unit}' in after

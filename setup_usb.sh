@@ -804,6 +804,26 @@ for unit in chime_scheduler.timer chime_scheduler.service gadget_web.service; do
   fi
 done
 
+# Install the session dependencies together so an interrupted package
+# upgrade can still boot with the updated presentation script.
+TEMPLATES_DIR="$SCRIPT_DIR/templates"
+
+configure_service() {
+  local template_file="$1"
+  local output_file="$2"
+
+  sed -e "s|__GADGET_DIR__|$GADGET_DIR|g" \
+      -e "s|__MNT_DIR__|$MNT_DIR|g" \
+      -e "s|__TARGET_USER__|$TARGET_USER|g" \
+      "$template_file" > "$output_file"
+}
+
+for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler; do
+  configure_service "$TEMPLATES_DIR/$unit.service" "/etc/systemd/system/$unit.service"
+done
+systemctl daemon-reload
+systemctl enable --now teslausb-session.service
+
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
   if ! dpkg -s "$pkg" >/dev/null 2>&1; then
@@ -1350,7 +1370,6 @@ fi
 
 # ===== Configure scripts (no copying - run in place) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TEMPLATES_DIR="$SCRIPT_DIR/templates"
 SCRIPTS_DIR="$SCRIPT_DIR/scripts"
 
 echo "Verifying scripts directory structure..."
@@ -1471,27 +1490,6 @@ fi
 # ===== Systemd services =====
 echo "Installing systemd services..."
 
-# Helper function to process systemd service templates
-configure_service() {
-  local template_file="$1"
-  local output_file="$2"
-
-  sed -e "s|__GADGET_DIR__|$GADGET_DIR|g" \
-      -e "s|__MNT_DIR__|$MNT_DIR|g" \
-      -e "s|__TARGET_USER__|$TARGET_USER|g" \
-      "$template_file" > "$output_file"
-}
-
-# Web UI service
-SERVICE_FILE="/etc/systemd/system/gadget_web.service"
-configure_service "$TEMPLATES_DIR/gadget_web.service" "$SERVICE_FILE"
-
-# Auto-present service
-AUTO_SERVICE="/etc/systemd/system/present_usb_on_boot.service"
-configure_service "$TEMPLATES_DIR/present_usb_on_boot.service" "$AUTO_SERVICE"
-
-configure_service "$TEMPLATES_DIR/teslausb-session.service" "/etc/systemd/system/teslausb-session.service"
-
 # Safe-mode boot detection service
 SAFE_MODE_SERVICE="/etc/systemd/system/teslausb-safe-mode.service"
 configure_service "$TEMPLATES_DIR/teslausb-safe-mode.service" "$SAFE_MODE_SERVICE"
@@ -1509,10 +1507,6 @@ for sshd_name in ssh sshd; do
     echo "  Installed SSH protection drop-in for ${sshd_name}.service"
   fi
 done
-
-# Chime scheduler service
-CHIME_SCHEDULER_SERVICE="/etc/systemd/system/chime_scheduler.service"
-configure_service "$TEMPLATES_DIR/chime_scheduler.service" "$CHIME_SCHEDULER_SERVICE"
 
 # Chime scheduler timer
 CHIME_SCHEDULER_TIMER="/etc/systemd/system/chime_scheduler.timer"
@@ -1555,7 +1549,6 @@ fi
 
 # Reload systemd and enable services
 systemctl daemon-reload
-systemctl enable --now teslausb-session.service
 systemctl enable --now gadget_web.service || systemctl restart gadget_web.service
 
 systemctl daemon-reload
