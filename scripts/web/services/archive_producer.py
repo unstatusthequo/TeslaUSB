@@ -588,7 +588,7 @@ def run_boot_catchup_once(teslacam_root: str,
 # Lifecycle
 # ---------------------------------------------------------------------------
 
-def start_producer(teslacam_root: str,
+def start_producer(teslacam_root: Optional[str],
                    db_path: Optional[str] = None,
                    *,
                    rescan_interval_seconds: float = _DEFAULT_RESCAN_INTERVAL,
@@ -600,8 +600,8 @@ def start_producer(teslacam_root: str,
     running.
 
     Args:
-        teslacam_root: Absolute path to the TeslaCam RO mount root
-            (typically ``/mnt/gadget/part1-ro/TeslaCam``).
+        teslacam_root: A fixed directory, or None to follow the active
+            mount on each scan, including when the drive appears late.
         db_path: Override for the queue DB path. ``None`` resolves
             via :data:`config.MAPPING_DB_PATH` inside the queue module.
         rescan_interval_seconds: Seconds between successive scans.
@@ -696,7 +696,7 @@ def get_producer_status() -> Dict:
     return snap
 
 
-def _run_loop(teslacam_root: str, db_path: Optional[str],
+def _run_loop(teslacam_root: Optional[str], db_path: Optional[str],
               rescan_interval_seconds: float,
               boot_catchup_enabled: bool,
               boot_scan_defer_seconds: float = 0.0) -> None:
@@ -724,8 +724,16 @@ def _run_loop(teslacam_root: str, db_path: Optional[str],
 
     while not _stop_event.is_set():
         try:
-            result = _scan_once(teslacam_root, db_path or '')
+            root = teslacam_root
+            if root is None:
+                from services.video_service import get_teslacam_path
+                root = get_teslacam_path()
+            if root:
+                result = _scan_once(root, db_path or '')
+            else:
+                result = {}
             with _state_lock:
+                _state['teslacam_root'] = root
                 _state['iterations'] += 1
                 _state['last_scan_at'] = time.time()
                 _state['last_seen'] = int(result.get('seen', 0))

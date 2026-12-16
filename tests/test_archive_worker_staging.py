@@ -10,6 +10,9 @@ production now uses.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -46,8 +49,8 @@ class TestStagingPathHelpers:
         root = str(tmp_path / "ArchivedClips")
         d1 = os.path.join(root, '2026-05-04_08-00-00', 'front.mp4')
         d2 = os.path.join(root, '2026-05-05_09-00-00', 'front.mp4')
-        p1 = archive_worker._staging_partial_path(root, d1)
-        p2 = archive_worker._staging_partial_path(root, d2)
+        p1 = archive_worker._staging_partial_path(os.path.join(root, ".staging"), d1)
+        p2 = archive_worker._staging_partial_path(os.path.join(root, ".staging"), d2)
         # Same basename — but the hash prefix MUST differ so two
         # in-flight copies of differently-located ``front.mp4`` clips
         # cannot clobber each other in the staging dir.
@@ -58,8 +61,8 @@ class TestStagingPathHelpers:
     def test_staging_partial_path_is_stable_for_same_dest(self, tmp_path):
         root = str(tmp_path / "ArchivedClips")
         d = os.path.join(root, 'sub', 'clip.mp4')
-        p1 = archive_worker._staging_partial_path(root, d)
-        p2 = archive_worker._staging_partial_path(root, d)
+        p1 = archive_worker._staging_partial_path(os.path.join(root, ".staging"), d)
+        p2 = archive_worker._staging_partial_path(os.path.join(root, ".staging"), d)
         assert p1 == p2
 
 
@@ -132,60 +135,131 @@ class TestAtomicCopyWithStaging:
         assert not (sub / "front.mp4.partial").exists()
 
 
-# ---------------------------------------------------------------------------
-# _sweep_partial_orphans — staging scandir + legacy-tree fallback.
-# ---------------------------------------------------------------------------
+def test_interrupted_recovery_preserves_same_named_partials(tmp_path, monkeypatch):
+    archive = tmp_path / "ArchivedClips"
+    staging = archive / ".staging"
+    staging.mkdir(parents=True)
+    (staging / "front.mp4.partial").write_bytes(b"staged")
+    (staging / "keep.txt").write_bytes(b"metadata")
+    event = archive / "event"
+    event.mkdir()
+    (event / "front.mp4.partial").write_bytes(b"legacy")
+    rename = os.rename
 
-class TestSweepPartialOrphansStagingMode:
-    def test_sweep_removes_orphans_from_staging_dir(self, tmp_path):
-        archive = tmp_path / "ArchivedClips"
-        archive.mkdir()
-        staging = archive_worker._staging_root(str(archive))
-        os.makedirs(staging, exist_ok=True)
-        # Three orphans in staging from a prior crash.
-        for i in range(3):
-            with open(os.path.join(staging, f"abc{i}-clip.mp4.partial"), 'wb') as f:
-                f.write(b"x" * 64)
-        # A non-partial in staging must NOT be touched (defensive —
-        # production never puts non-partials there but the sweeper
-        # shouldn't decide policy).
-        keep = os.path.join(staging, "keep.txt")
-        with open(keep, 'w') as f:
-            f.write("metadata")
-        removed = archive_worker._sweep_partial_orphans(str(archive))
-        assert removed == 3
-        assert os.path.isfile(keep)
-        for entry in os.listdir(staging):
-            assert entry == "keep.txt"
+    def cut_after_rename(*args, **kwargs):
+        rename(*args, **kwargs)
+        raise SystemExit
 
-    def test_sweep_combines_staging_and_legacy_orphans(self, tmp_path):
-        archive = tmp_path / "ArchivedClips"
-        archive.mkdir()
-        staging = archive_worker._staging_root(str(archive))
-        os.makedirs(staging, exist_ok=True)
-        # One orphan in staging (Wave 3+ leftover).
-        with open(os.path.join(staging, "abc-new.mp4.partial"), 'wb') as f:
-            f.write(b"a")
-        # One legacy orphan inside an event dir (pre-Wave-3 leftover).
-        sub = archive / "2026-05-11_14-44-00"
-        sub.mkdir()
-        with open(os.path.join(str(sub), "old.mp4.partial"), 'wb') as f:
-            f.write(b"b")
-        removed = archive_worker._sweep_partial_orphans(str(archive))
-        assert removed == 2
-        assert not os.path.isfile(os.path.join(staging, "abc-new.mp4.partial"))
-        assert not os.path.isfile(os.path.join(str(sub), "old.mp4.partial"))
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", cut_after_rename)
+        with pytest.raises(SystemExit):
+            archive_worker._preserve_partial_copies(str(archive))
 
-    def test_sweep_skips_non_partial_files_in_staging(self, tmp_path):
-        archive = tmp_path / "ArchivedClips"
-        archive.mkdir()
-        staging = archive_worker._staging_root(str(archive))
-        os.makedirs(staging, exist_ok=True)
-        # A bare .mp4 in staging is a defensive corner case — must NOT
-        # be deleted by the orphan sweep.
-        keep = os.path.join(staging, "real.mp4")
-        with open(keep, 'wb') as f:
-            f.write(b"keep")
-        removed = archive_worker._sweep_partial_orphans(str(archive))
-        assert removed == 0
-        assert os.path.isfile(keep)
+    assert archive_worker._preserve_partial_copies(str(archive)) == 2
+    (staging / "front.mp4.partial").write_bytes(b"again")
+    for _ in range(2):
+        assert archive_worker._preserve_partial_copies(str(archive)) == 3
+    assert (staging / "keep.txt").read_bytes() == b"metadata"
+    saved = (staging / "recovered").rglob("*.partial")
+    assert sorted(f.read_bytes() for f in saved) == [b"again", b"legacy", b"staged"]
+
+
+@pytest.mark.parametrize("directory", [".staging", ".staging/recovered"])
+def test_sweep_refuses_symlinked_directories(tmp_path, directory):
+    archive = tmp_path / "archive"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "clip.partial").write_bytes(b"outside")
+    link = archive / directory
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside)
+    (archive / "clip.partial").write_bytes(b"inside")
+    with pytest.raises(OSError):
+        archive_worker._preserve_partial_copies(str(archive))
+    assert (outside / "clip.partial").read_bytes() == b"outside"
+    assert (archive / "clip.partial").read_bytes() == b"inside"
+
+
+def test_sweep_skips_symlinks(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    outside = tmp_path / "clip.partial"
+    outside.write_bytes(b"outside")
+    link = archive / "clip.partial"
+    link.symlink_to(outside)
+    assert archive_worker._preserve_partial_copies(str(archive)) == 0
+    assert link.is_symlink()
+    assert link.read_bytes() == b"outside"
+
+
+def test_new_copy_never_overwrites_an_unrecovered_partial(tmp_path):
+    archive = tmp_path / "archive"
+    staging = archive / ".staging"
+    staging.mkdir(parents=True)
+    destination = archive / "clip.mp4"
+    destination.write_bytes(b"previous")
+    source = tmp_path / "source.mp4"
+    partial = Path(archive_worker._staging_partial_path(str(staging), str(destination)))
+    partial.write_bytes(b"interrupted")
+
+    def copy():
+        archive_worker._atomic_copy(str(source), str(destination), 64, staging_root=str(staging))
+
+    with pytest.raises(FileNotFoundError):
+        copy()
+    assert partial.read_bytes() == b"interrupted"
+    _write_valid_mp4(str(source))
+    with pytest.raises(FileExistsError):
+        copy()
+    assert partial.read_bytes() == b"interrupted"
+    assert destination.read_bytes() == b"previous"
+    assert archive_worker._preserve_partial_copies(str(archive)) == 1
+    copy()
+    saved, = (staging / "recovered").rglob("*.partial")
+    assert saved.read_bytes() == b"interrupted"
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_cut_during_copy_keeps_previous_archive_and_source(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    source = tmp_path / "source.mp4"
+    _write_valid_mp4(str(source), b"a" * 1024 * 1024)
+    expected = source.read_bytes()
+    destination = archive / "clip.mp4"
+    destination.write_bytes(b"previous")
+    staging = archive / ".staging"
+
+    child = """
+import os, sys
+from services.archive_worker import _atomic_copy
+_atomic_copy(sys.argv[1], sys.argv[2], 262144, staging_root=sys.argv[3],
+             chunk_pause_always=True, sleep_fn=lambda _: os._exit(72))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, source, destination, staging],
+        cwd=Path(archive_worker.__file__).parents[1], timeout=10,
+    )
+    assert result.returncode == 72
+    assert source.read_bytes() == expected
+    assert destination.read_bytes() == b"previous"
+    assert archive_worker._preserve_partial_copies(str(archive)) == 1
+    saved, = (staging / "recovered").rglob("*.partial")
+    assert saved.read_bytes() == expected[:262144]
+    archive_worker._atomic_copy(str(source), str(destination), 65536, staging_root=str(staging))
+    assert destination.read_bytes() == expected
+    assert archive_worker._preserve_partial_copies(str(archive)) == 1
+
+
+def test_copy_refuses_redirected_staging(tmp_path):
+    source = tmp_path / "source.mp4"
+    _write_valid_mp4(str(source))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    staging = tmp_path / ".staging"
+    staging.symlink_to(outside)
+    with pytest.raises(OSError):
+        archive_worker._atomic_copy(
+            str(source), str(tmp_path / "clip.mp4"), 64, staging_root=str(staging),
+        )
+    assert not (tmp_path / "clip.mp4").exists()

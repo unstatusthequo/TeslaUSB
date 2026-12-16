@@ -24,7 +24,8 @@ Drains the ``archive_queue`` table one file at a time. For each row:
    ``indexing_queue_service.enqueue_for_indexing`` so the indexer
    picks it up next.
 7. Failure handling:
-   * A missing source becomes ``source_gone``. A copy that yields
+   * A missing drive defers the claim. A missing clip on an available
+     drive becomes ``source_gone``. A copy that yields
      returns to ``pending`` without penalty. If the checkpoint is
      missing or stale, the next copy starts at byte zero.
    * Any other ``OSError`` / ``shutil.Error`` / ``sqlite3.Error`` →
@@ -66,11 +67,14 @@ import hashlib
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Container, Deque, Dict, NamedTuple, Optional, Tuple
 
 from services import archive_queue
@@ -199,6 +203,7 @@ _DRAIN_RATE_ETA_CAP_SECONDS = 24 * 3600
 _state_lock = threading.Lock()
 _worker_thread: Optional[threading.Thread] = None
 _worker_id: Optional[str] = None
+_shutting_down = False
 _stop_event = threading.Event()
 _pause_event = threading.Event()
 _idle_event = threading.Event()
@@ -377,6 +382,8 @@ def start_worker(db_path: str, archive_root: str, *,
     """
     global _worker_thread, _worker_id, _db_path, _archive_root, _teslacam_root
     with _state_lock:
+        if _shutting_down:
+            return False
         if _worker_thread is not None and _worker_thread.is_alive():
             logger.warning(
                 "archive_worker.start_worker: refusing — existing thread "
@@ -391,6 +398,8 @@ def start_worker(db_path: str, archive_root: str, *,
         _pause_event.clear()
         _wake_event.clear()
         _idle_event.set()
+        _state['recovery'] = {'status': 'pending'}
+        _state['source_unavailable'] = False
         _state['files_done_session'] = 0
         _state['last_drained_at'] = None
         _state['last_error'] = None
@@ -418,20 +427,23 @@ def start_worker(db_path: str, archive_root: str, *,
             daemon=True,
         )
         _worker_thread = thread
-    thread.start()
+        thread.start()
     logger.info("Archive worker started (id=%s)", _worker_id)
     return True
 
 
-def stop_worker(timeout: float = _DEFAULT_STOP_TIMEOUT) -> bool:
+def stop_worker(timeout: float = _DEFAULT_STOP_TIMEOUT, *, shutdown: bool = False) -> bool:
     """Signal the worker to stop and wait for it to exit.
 
     Like the indexer's stop_worker: on join timeout we leave
     ``_worker_thread`` in place to block restart — racing two threads
     over the same archive_queue claim rows would be worse than waiting.
     """
-    global _worker_thread
+    global _worker_thread, _shutting_down
     with _state_lock:
+        if shutdown:
+            # An outstanding mode switch can request a restart as Waitress drains.
+            _shutting_down = True
         thread = _worker_thread
     if thread is None:
         return True
@@ -540,6 +552,8 @@ def get_status() -> Dict[str, Any]:
                 _worker_thread is not None and _worker_thread.is_alive()
             ),
             'worker_id': _worker_id,
+            'recovery': _state.get('recovery'),
+            'source_unavailable': _state.get('source_unavailable', False),
             'paused': _pause_event.is_set(),
             'idle': _idle_event.is_set(),
             'active_file': _state['active_file'],
@@ -587,6 +601,10 @@ def get_status() -> Dict[str, Any]:
 # Helpers (pure / easy to test)
 # ---------------------------------------------------------------------------
 
+def _recording_root(source_path):
+    return next((p for p in Path(source_path).parents if p.name == 'TeslaCam'), None)
+
+
 def compute_dest_path(source_path: str, archive_root: str,
                       teslacam_root: Optional[str]) -> str:
     """Map ``source_path`` under ``teslacam_root`` to its archive home.
@@ -610,6 +628,7 @@ def compute_dest_path(source_path: str, archive_root: str,
         raise ValueError("source_path required")
     archive_root = os.path.abspath(archive_root)
     src_abs = os.path.abspath(source_path)
+    teslacam_root = _recording_root(src_abs) or teslacam_root
     if teslacam_root:
         tc_abs = os.path.abspath(teslacam_root).rstrip(os.sep) + os.sep
         if src_abs.startswith(tc_abs):
@@ -626,15 +645,8 @@ def _safe_stat(path: str):
         return None
 
 
-# Issue #184 Wave 3 — Phase H. Staging directory for atomic copies.
-# All ``.partial`` files now live here, never inside the destination
-# tree, so:
-#   * directory traversals (indexer, retention prune, file watcher)
-#     never see in-flight bytes;
-#   * orphan cleanup at startup is a single ``os.scandir`` of one
-#     directory, not a recursive walk of the whole archive.
-# The staging dir lives on the SAME filesystem as the archive root
-# so ``os.replace`` is atomic.
+# Keep partials on the archive filesystem for atomic renames and
+# outside the directories that retention and indexing scan.
 _STAGING_DIRNAME = '.staging'
 
 
@@ -647,7 +659,7 @@ def _staging_root(archive_root: str) -> str:
     return os.path.join(archive_root, _STAGING_DIRNAME)
 
 
-def _staging_partial_path(archive_root: str, dest_path: str) -> str:
+def _staging_partial_path(staging_root: str, dest_path: str) -> str:
     """Compute a unique ``.partial`` path inside the staging dir.
 
     The basename includes a stable hash of the absolute destination
@@ -662,98 +674,64 @@ def _staging_partial_path(archive_root: str, dest_path: str) -> str:
     ).hexdigest()[:10]
     base = os.path.basename(dest_path)
     return os.path.join(
-        _staging_root(archive_root), f"{digest}-{base}.partial",
+        staging_root, f"{digest}-{base}.partial",
     )
 
 
-def _sweep_partial_orphans(archive_root: str) -> int:
-    """Remove orphan ``*.partial`` files from the staging directory.
+@contextmanager
+def _recovery_dir(parent: int, name: str, *, exclusive: bool = False):
+    try:
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+    except FileExistsError:
+        if exclusive:
+            raise
+    os.fsync(parent)
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
-    Phase H rewrite (issue #184 Wave 3): partials live in
-    ``<archive_root>/.staging/`` rather than scattered across the
-    archive tree, so this is a single ``os.scandir`` instead of a
-    full ``os.walk``. The legacy archive-tree walk is preserved as
-    a fallback for one-time migration of any leftovers from before
-    this PR landed (e.g., the May 11 SDIO-watchdog reboots).
 
-    Returns the number of orphans removed (0 on a clean tree).
-    Best-effort: per-file failures log a warning and continue.
+def _partial_files(root: int):
+    def scan_error(error):
+        raise error
 
-    Safety: only one archive worker exists at a time (enforced by
-    ``start_worker``), and the worker doesn't begin claiming rows
-    until this sweep completes — so we cannot delete a ``.partial``
-    that another writer is currently producing.
-    """
-    if not archive_root or not os.path.isdir(archive_root):
+    for directory, dirs, files, fd in os.fwalk('.', dir_fd=root, onerror=scan_error):
+        if '.dead_letter' in dirs:
+            dirs.remove('.dead_letter')
+        if directory == os.path.join('.', _STAGING_DIRNAME) and 'recovered' in dirs:
+            dirs.remove('recovered')
+        for name in files:
+            if name.endswith('.partial'):
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    yield fd, name
+
+
+def _preserve_partial_copies(archive_root: str) -> int:
+    if not archive_root:
         return 0
-    removed = 0
-    staging = _staging_root(archive_root)
-    if os.path.isdir(staging):
-        try:
-            with os.scandir(staging) as it:
-                for entry in it:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    if not entry.name.endswith('.partial'):
-                        continue
+    try:
+        root = os.open(os.path.realpath(archive_root), os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 0
+    try:
+        with _recovery_dir(root, _STAGING_DIRNAME) as staging, \
+                _recovery_dir(staging, 'recovered') as recovered:
+            for fd, name in _partial_files(root):
+                bucket = uuid.uuid4().hex
+                with _recovery_dir(recovered, bucket, exclusive=True) as target:
                     try:
-                        size = entry.stat().st_size
+                        os.rename(name, name, src_dir_fd=fd, dst_dir_fd=target)
                     except OSError:
-                        size = 0
-                    try:
-                        os.remove(entry.path)
-                        removed += 1
-                        logger.info(
-                            "archive_worker: removed staged orphan "
-                            "partial %s (%d bytes)",
-                            entry.path, size,
-                        )
-                    except OSError as e:
-                        logger.warning(
-                            "archive_worker: failed to remove staged "
-                            "orphan partial %s: %s", entry.path, e,
-                        )
-        except OSError as e:
-            logger.warning(
-                "archive_worker: failed to scan staging dir %s: %s",
-                staging, e,
-            )
-
-    # One-time migration fallback: clean up any pre-Wave-3 partials
-    # still scattered across the archive tree. Once everyone has
-    # rebooted on Wave 3 there will be none, and this becomes a
-    # zero-cost scandir of an empty match set.
-    legacy_removed = 0
-    for dirpath, dirnames, filenames in os.walk(
-        archive_root, followlinks=False,
-    ):
-        # Don't descend into .dead_letter or .staging — sidecar .txt
-        # files only, but keep the policy symmetric with the
-        # watchdog's prune. .staging was already swept above.
-        dirnames[:] = [
-            d for d in dirnames if d not in ('.dead_letter', _STAGING_DIRNAME)
-        ]
-        for fn in filenames:
-            if not fn.endswith('.partial'):
-                continue
-            full = os.path.join(dirpath, fn)
-            try:
-                size = os.path.getsize(full)
-            except OSError:
-                size = 0
-            try:
-                os.remove(full)
-                legacy_removed += 1
-                logger.info(
-                    "archive_worker: removed legacy in-tree partial "
-                    "%s (%d bytes)", full, size,
-                )
-            except OSError as e:
-                logger.warning(
-                    "archive_worker: failed to remove legacy in-tree "
-                    "partial %s: %s", full, e,
-                )
-    return removed + legacy_removed
+                        os.rmdir(bucket, dir_fd=recovered)
+                        raise
+                    os.fsync(target)
+                    os.fsync(fd)
+            return sum(1 for _ in _partial_files(recovered))
+    finally:
+        os.close(root)
 
 
 class _CopyDeferred(OSError):
@@ -1097,14 +1075,9 @@ def _atomic_copy(source_path: str, dest_path: str,
         # ``os.replace`` to be atomic; ``staging_root`` is always a
         # subdir of the archive root so this holds.
         os.makedirs(staging_root, exist_ok=True)
-        abs_dest = os.path.abspath(dest_path)
-        digest = hashlib.sha1(
-            abs_dest.encode('utf-8', errors='replace'),
-        ).hexdigest()[:10]
-        partial = os.path.join(
-            staging_root,
-            f"{digest}-{os.path.basename(dest_path)}.partial",
-        )
+        if not stat.S_ISDIR(os.lstat(staging_root).st_mode):
+            raise NotADirectoryError(staging_root)
+        partial = _staging_partial_path(staging_root, dest_path)
     else:
         partial = dest_path + '.partial'
     if resume:
@@ -1114,11 +1087,12 @@ def _atomic_copy(source_path: str, dest_path: str,
         written = resume.staged.size
     else:
         written = 0
-        _remove_partial(partial)
+    owned = resume is not None
     try:
         with open(source_path, 'rb', opener=_open_nofollow) as src, open(
             partial, 'r+b' if resume else 'wb', opener=_open_nofollow,
         ) as dst:
+            owned = True
             source = _stamp(os.fstat(src.fileno()))
             expected = source.size
             if resume:
@@ -1213,7 +1187,7 @@ def _atomic_copy(source_path: str, dest_path: str,
         os.replace(partial, dest_path)
         return written
     except Exception:
-        if not (state and state.checkpoint and state.checkpoint.partial == partial):
+        if owned and not (state and state.checkpoint and state.checkpoint.partial == partial):
             _remove_partial(partial)
         raise
 
@@ -2054,6 +2028,30 @@ def _read_config_or_defaults():
 # Per-row processing (testable without a thread)
 # ---------------------------------------------------------------------------
 
+def _drive_unavailable(source_path):
+    drive = _recording_root(source_path)
+    if drive is None:
+        return False
+    from config import MNT_DIR
+    if drive.parent in (Path(MNT_DIR) / 'part1-ro', Path(MNT_DIR) / 'part1'):
+        return not os.path.ismount(drive.parent)
+    return not drive.is_dir()
+
+
+def _check_recording_source(row_id, source_path, db_path, state, *, missing):
+    if _drive_unavailable(source_path):
+        archive_queue.release_claim(row_id, db_path=db_path)
+        if state:
+            state.deferred[source_path] = None
+        _set_state(source_unavailable=True)
+        return 'pending'
+    _set_state(source_unavailable=False)
+    if missing:
+        archive_queue.mark_source_gone(row_id, db_path=db_path)
+        return 'source_gone'
+    return None
+
+
 def process_one_claim(row: Dict[str, Any], db_path: str,
                       archive_root: str,
                       teslacam_root: Optional[str], *,
@@ -2106,9 +2104,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         return archive_queue.mark_failed(
             row_id, f"stat: {e!r}", max_attempts=max_attempts, db_path=db_path,
         )
-    if st is None:
-        archive_queue.mark_source_gone(row_id, db_path=db_path)
-        return 'source_gone'
+    outcome = _check_recording_source(row_id, source_path, db_path, state, missing=st is None)
+    if outcome:
+        return outcome
     age = now_fn() - st.st_mtime
     expected_size = row.get('expected_size')
     expected_mtime = row.get('expected_mtime')
@@ -2261,8 +2259,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             return 'pending'
         # Tesla rotated the source between stat() and open() — normal,
         # not retryable.
-        archive_queue.mark_source_gone(row_id, db_path=db_path)
-        return 'source_gone'
+        return _check_recording_source(row_id, source_path, db_path, state, missing=True)
     except _CopyDeferred as e:
         logger.debug(
             "archive_worker: deferring %s until the next retry round (%s)",
@@ -2333,8 +2330,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         st = _safe_stat(source_path)
         if st is None:
             _reset_moov_defer_count(source_path)
-            archive_queue.mark_source_gone(row_id, db_path=db_path)
-            return 'source_gone'
+            return _check_recording_source(row_id, source_path, db_path, state, missing=True)
         archive_queue.release_claim(
             row_id,
             expected_size=st.st_size,
@@ -2727,7 +2723,7 @@ def _claim_via_pipeline_reader(
         )
         return None
     legacy_row = archive_queue.claim_specific_pending(
-        int(legacy_id), worker_id, db_path=db_path,
+        int(legacy_id), worker_id, source_path=pipeline_row['source_path'], db_path=db_path,
     )
     if legacy_row is None:
         # Wave 4 PR-F1 review fix #2 (PR #198): legacy row missing
@@ -2800,69 +2796,26 @@ def _run_worker_loop(db_path: str, archive_root: str,
                      teslacam_root: Optional[str],
                      worker_id: str) -> None:
     """The thread target. One file at a time, until stop is signaled."""
+    from services.mapping_migrations import _init_db
+
     _apply_low_priority()
-    try:
-        # Phase 5.9 (#102): pull the stale-claim age from config so
-        # users can tune via Settings → Advanced.
+    while True:
         try:
-            from config import ARCHIVE_QUEUE_STALE_CLAIM_MAX_AGE_SECONDS
-            _stale_age = float(ARCHIVE_QUEUE_STALE_CLAIM_MAX_AGE_SECONDS)
-        except Exception:  # noqa: BLE001
-            _stale_age = 600.0
-        released = archive_queue.recover_stale_claims(
-            db_path=db_path,
-            max_age_seconds=_stale_age,
-        )
-        if released:
-            logger.info(
-                "Archive worker %s released %d stale claims at startup",
-                worker_id, released,
-            )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("recover_stale_claims failed at startup: %s", e)
+            # Indexing can be disabled or still waiting for the recording drive.
+            _init_db(db_path).close()
+            preserved = _preserve_partial_copies(archive_root)
+            actions = archive_queue.recover_archive_claims(db_path)
+            _set_state(recovery=dict(status='complete', partials=preserved, **actions),
+                       last_error=None)
+            break
+        except (OSError, sqlite3.Error) as error:
+            logger.warning("Archive recovery paused: %s", error)
+            cause = errno.errorcode.get(getattr(error, 'errno', None), 'storage')
+            _set_state(recovery=dict(status='blocked', cause=cause), last_error=str(error))
+            if _stop_event.wait(timeout=30):
+                return
 
-    # Wave 4 PR-E (issue #184 / #193): also recover stale claims in
-    # the unified ``pipeline_queue``. Idempotent — returns 0 when
-    # nothing to do (the common case during the dual-write window
-    # because the pipeline_queue claim path isn't wired in production
-    # yet). NEVER raises. Decoupled from the legacy recovery above so
-    # one failing doesn't suppress the other.
-    try:
-        from services import pipeline_queue_service as pqs
-        pq_released = pqs.recover_stale_claims_pipeline()
-        if pq_released:
-            logger.info(
-                "Archive worker %s released %d stale pipeline_queue claims at startup",
-                worker_id, pq_released,
-            )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "recover_stale_claims_pipeline failed at startup: %s", e,
-        )
-
-    # Sweep .partial orphans left behind by a prior crash. Runs once
-    # at worker startup, before the loop begins claiming rows; safe
-    # because only one worker exists at a time. See
-    # ``_sweep_partial_orphans`` docstring for the safety argument.
-    try:
-        orphans = _sweep_partial_orphans(archive_root)
-        if orphans:
-            logger.info(
-                "Archive worker %s removed %d orphan .partial file(s) "
-                "at startup",
-                worker_id, orphans,
-            )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "Archive worker %s: orphan .partial sweep failed: %s",
-            worker_id, e,
-        )
-
-    state = _CopyState()
-    try:
-        _drain_queue(db_path, archive_root, teslacam_root, worker_id, state)
-    finally:
-        state.discard()
+    _drain_queue(db_path, archive_root, teslacam_root, worker_id, _CopyState())
 
 
 def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],

@@ -676,9 +676,6 @@ disable_install_swap() {
 stop_nonessential_services() {
   # Stop heavy memory users during package install (keep WiFi up)
   echo "Stopping memory-intensive services..."
-  systemctl is-active gadget_web.service >/dev/null 2>&1 && systemctl stop gadget_web.service 2>/dev/null || true
-  systemctl is-active chime_scheduler.service >/dev/null 2>&1 && systemctl stop chime_scheduler.service 2>/dev/null || true
-  systemctl is-active chime_scheduler.timer >/dev/null 2>&1 && systemctl stop chime_scheduler.timer 2>/dev/null || true
   systemctl is-active smbd >/dev/null 2>&1 && systemctl stop smbd 2>/dev/null || true
   systemctl is-active nmbd >/dev/null 2>&1 && systemctl stop nmbd 2>/dev/null || true
   systemctl is-active cups.service >/dev/null 2>&1 && systemctl stop cups.service 2>/dev/null || true
@@ -693,8 +690,6 @@ start_nonessential_services() {
   echo "Restarting services..."
   systemctl is-enabled smbd >/dev/null 2>&1 && systemctl start smbd 2>/dev/null || true
   systemctl is-enabled nmbd >/dev/null 2>&1 && systemctl start nmbd 2>/dev/null || true
-  systemctl is-enabled chime_scheduler.timer >/dev/null 2>&1 && systemctl start chime_scheduler.timer 2>/dev/null || true
-  systemctl is-enabled gadget_web.service >/dev/null 2>&1 && systemctl start gadget_web.service 2>/dev/null || true
   # Only restart if enabled (don't re-enable lightdm if we just disabled it)
   systemctl is-enabled lightdm.service >/dev/null 2>&1 && systemctl start lightdm.service 2>/dev/null || true
   systemctl is-enabled cups.service >/dev/null 2>&1 && systemctl start cups.service 2>/dev/null || true
@@ -801,6 +796,13 @@ cleanup_old_services
 
 # Optimize memory before package installation (critical for Pi Zero/2W)
 optimize_memory_for_setup
+
+# Legacy units can run the updated scripts before the session unit exists.
+for unit in chime_scheduler.timer chime_scheduler.service gadget_web.service; do
+  if systemctl is-active --quiet "$unit"; then
+    systemctl stop "$unit"
+  fi
+done
 
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -1488,6 +1490,8 @@ configure_service "$TEMPLATES_DIR/gadget_web.service" "$SERVICE_FILE"
 AUTO_SERVICE="/etc/systemd/system/present_usb_on_boot.service"
 configure_service "$TEMPLATES_DIR/present_usb_on_boot.service" "$AUTO_SERVICE"
 
+configure_service "$TEMPLATES_DIR/teslausb-session.service" "/etc/systemd/system/teslausb-session.service"
+
 # Safe-mode boot detection service
 SAFE_MODE_SERVICE="/etc/systemd/system/teslausb-safe-mode.service"
 configure_service "$TEMPLATES_DIR/teslausb-safe-mode.service" "$SAFE_MODE_SERVICE"
@@ -1551,6 +1555,7 @@ fi
 
 # Reload systemd and enable services
 systemctl daemon-reload
+systemctl enable --now teslausb-session.service
 systemctl enable --now gadget_web.service || systemctl restart gadget_web.service
 
 systemctl daemon-reload
@@ -1578,9 +1583,6 @@ systemctl enable --now wifi-monitor.service || systemctl restart wifi-monitor.se
 
 # Enable network optimizations service (applies runtime settings at each boot)
 systemctl enable network-optimizations.service || true
-
-# Ensure the web service picks up the latest code changes
-systemctl restart gadget_web.service || true
 
 # Create tmpfs directory for temporary rclone config (never persisted to SD card)
 mkdir -p /run/teslausb

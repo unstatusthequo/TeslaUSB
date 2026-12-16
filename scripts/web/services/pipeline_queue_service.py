@@ -1191,6 +1191,7 @@ def recover_stale_claims_pipeline(
     db_path: Optional[str] = None,
     max_age_seconds: float = _PIPELINE_STALE_CLAIM_SECONDS,
     now: Optional[float] = None,
+    exclude_stage: Optional[str] = None,
 ) -> int:
     """Release ``in_progress`` rows whose ``claimed_at`` is older
     than ``max_age_seconds``, recycling them back to ``status='pending'``.
@@ -1230,6 +1231,7 @@ def recover_stale_claims_pipeline(
         max_age_seconds: Claims older than this are released.
             Default ``_PIPELINE_STALE_CLAIM_SECONDS`` (1800 s = 30 min).
         now: Override "current time" (test injection only).
+        exclude_stage: Leave a stage to its own transactional recovery.
 
     Returns:
         The count of rows released. Returns 0 on missing DB / sqlite
@@ -1271,8 +1273,9 @@ def recover_stale_claims_pipeline(
                       claimed_at = NULL
                 WHERE status = 'in_progress'
                   AND claimed_at IS NOT NULL
-                  AND claimed_at < ?""",
-            (cutoff,),
+                  AND claimed_at < ?
+                  AND (? IS NULL OR stage != ?)""",
+            (cutoff, exclude_stage, exclude_stage),
         )
         released = cur.rowcount or 0
         conn.commit()

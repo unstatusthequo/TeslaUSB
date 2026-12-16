@@ -4,6 +4,14 @@ set -euo pipefail
 # present_usb.sh - Present USB gadget with dual-LUN configuration
 # This script unmounts local mounts, presents the USB gadget with optimized read-only settings on LUN 1
 
+# Manual calls run outside systemd ordering. Keep finish from racing a late bind.
+exec {session_fd}</var/lib/teslausb
+flock --shared "$session_fd"
+if ! systemctl is-active --quiet teslausb-session.service; then
+  echo "No active TeslaUSB session. Check teslausb-session.service before presenting USB." >&2
+  exit 1
+fi
+
 # Performance tracking
 SCRIPT_START=$(date +%s%3N)
 log_timing() {

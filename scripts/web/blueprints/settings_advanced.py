@@ -202,20 +202,6 @@ def _build_tunables() -> List[Dict[str, Any]]:
             'cast': _bounded_float(60.0, 3600.0),
         },
         {
-            'key': 'archive_queue.stale_claim_max_age_seconds',
-            'form_name': 'archive_stale_claim_max_age_seconds',
-            'label': 'Archive: stale-claim max age',
-            'description': (
-                'Reset claimed rows older than this back to pending '
-                'on worker startup. Recovers from crashed/OOMed claims.'
-            ),
-            'current': float(config.ARCHIVE_QUEUE_STALE_CLAIM_MAX_AGE_SECONDS),
-            'default': 600.0,
-            'unit': 'seconds',
-            'min': 60.0, 'max': 3600.0, 'step': 30.0,
-            'cast': _bounded_float(60.0, 3600.0),
-        },
-        {
             'key': 'mapping.index_too_new_seconds',
             'form_name': 'mapping_index_too_new_seconds',
             'label': 'Indexer: too-new threshold',

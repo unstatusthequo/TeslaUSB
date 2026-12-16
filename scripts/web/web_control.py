@@ -7,6 +7,7 @@ Organized using blueprints for better maintainability.
 """
 
 import logging
+import signal
 import sys
 
 from flask import Flask
@@ -120,6 +121,15 @@ def wildcard_redirect(path):
     abort(404)
 
 
+def _stop_web(signum, frame):
+    from services import archive_worker
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if not archive_worker.stop_worker(timeout=7, shutdown=True):
+        # Waitress catches SystemExit and would report a successful shutdown.
+        os._exit(1)
+    sys.exit(0)
+
+
 if __name__ == "__main__":
     print(f"Starting Tesla USB Gadget Web Control")
     print(f"Gadget directory: {GADGET_DIR}")
@@ -145,6 +155,11 @@ if __name__ == "__main__":
     # the queue one file at a time. Both are started below, after the
     # file watcher is wired so the worker's `wake()` from the producer
     # callback path lands cleanly.
+
+    from services import pipeline_queue_service
+    pipeline_queue_service.recover_stale_claims_pipeline(
+        exclude_stage=pipeline_queue_service.STAGE_ARCHIVE_PENDING,
+    )
 
     # Start file watcher for new video detection. The callback enqueues
     # individual paths into the indexing_queue table; the indexing
@@ -346,21 +361,14 @@ if __name__ == "__main__":
             ARCHIVE_QUEUE_BOOT_SCAN_DEFER_SECONDS,
             MAPPING_DB_PATH as _ARCHIVE_QUEUE_DB,
         )
-        from services.video_service import get_teslacam_path
         from services import archive_producer
-        tc = get_teslacam_path()
-        if tc:
-            archive_producer.start_producer(
-                tc,
-                db_path=_ARCHIVE_QUEUE_DB,
-                rescan_interval_seconds=(
-                    ARCHIVE_QUEUE_RESCAN_INTERVAL_SECONDS
-                ),
-                boot_scan_defer_seconds=(
-                    ARCHIVE_QUEUE_BOOT_SCAN_DEFER_SECONDS
-                ),
-            )
-            print("Archive queue producer started (Phase 2a)")
+        archive_producer.start_producer(
+            teslacam_root=None,
+            db_path=_ARCHIVE_QUEUE_DB,
+            rescan_interval_seconds=ARCHIVE_QUEUE_RESCAN_INTERVAL_SECONDS,
+            boot_scan_defer_seconds=ARCHIVE_QUEUE_BOOT_SCAN_DEFER_SECONDS,
+        )
+        print("Archive queue producer started")
     except Exception as e:
         print(f"Warning: Failed to start archive queue producer: {e}")
 
@@ -503,6 +511,8 @@ if __name__ == "__main__":
         logging.getLogger('teslausb.pipeline_backfill').warning(
             "failed to schedule pipeline_queue backfill: %s", e,
         )
+
+    signal.signal(signal.SIGTERM, _stop_web)
 
     # Try to use Waitress if available, otherwise fall back to Flask dev server
     try:
