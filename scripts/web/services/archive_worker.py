@@ -74,7 +74,7 @@ import sys
 import threading
 import time
 import uuid
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Deque, Dict, Optional, Tuple
 
 from services import archive_queue
 from services import task_coordinator
@@ -1974,6 +1974,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                       load_pause_threshold: float = 0.0,
                       chunk_pause_seconds: float = 0.25,
                       time_budget_seconds: float = 0.0,
+                      deferred: Optional[set[str]] = None,
                       now_fn: Callable[[], float] = time.time) -> str:
     """Process a single claimed row. Returns the new status string.
 
@@ -2002,6 +2003,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     :func:`_adaptive_chunk_pause` so the throttling becomes more
     aggressive as the SD card fills (less load tolerance, longer
     always-applied chunk pauses at 80%+ fullness).
+
+    If supplied, ``deferred`` collects paths that cannot meet the copy
+    budget so the worker can try other files before retrying them.
 
     Pure dispatch logic kept separate from the loop so tests can drive
     it directly without a thread or task_coordinator.
@@ -2137,6 +2141,14 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         _adaptive_pause, _pause_always = _adaptive_chunk_pause(
             chunk_pause_seconds, _fullness,
         )
+        if (_pause_always and time_budget_seconds > 0
+                and chunk_size > 0 and st.st_size > 0):
+            pauses_before_last_chunk = (st.st_size - 1) // chunk_size
+            if pauses_before_last_chunk * _adaptive_pause >= time_budget_seconds:
+                raise _CopyTimeBudgetExceeded(
+                    f"{pauses_before_last_chunk} mandatory pauses of {_adaptive_pause}s "
+                    f"exhaust the {time_budget_seconds}s copy budget"
+                )
         _atomic_copy(
             source_path, dest_path, chunk_size,
             load_pause_threshold=_adaptive_load,
@@ -2151,18 +2163,13 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         archive_queue.mark_source_gone(row_id, db_path=db_path)
         return 'source_gone'
     except _CopyTimeBudgetExceeded as e:
-        # Issue #104 mitigation B: per-file time budget is a "system
-        # overloaded; back off and retry" signal, not an I/O failure.
-        # Release back to pending WITHOUT bumping attempts so the row
-        # can never reach dead_letter from load alone. The next
-        # iteration's between-files load-pause guard will fire and
-        # give the SDIO bus + watchdog daemon a clear runway.
         logger.warning(
-            "archive_worker: copy of %s aborted to relieve SDIO "
-            "contention (%s); releasing back to pending",
+            "archive_worker: deferring %s until the next retry round (%s)",
             source_path, e,
         )
         archive_queue.release_claim(row_id, db_path=db_path)
+        if deferred is not None:
+            deferred.add(source_path)
         return 'pending'
     except _CopyMoovIncomplete as e:
         # Tesla writes RecentClips in ~60-second segments and only
@@ -2536,6 +2543,8 @@ def _adapt_pipeline_row_to_legacy_shape(
 def _claim_via_pipeline_reader(
     worker_id: str,
     db_path: str,
+    *,
+    exclude: Optional[AbstractSet[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Claim the next ``archive_pending`` row via ``pipeline_queue``,
     mirror to ``archive_queue``, and return a legacy-shaped row dict.
@@ -2577,6 +2586,7 @@ def _claim_via_pipeline_reader(
     pipeline_row = pqs.claim_next_for_stage(
         stage='archive_pending',
         claimed_by=worker_id,
+        exclude=exclude,
         db_path=db_path,
     )
     if pipeline_row is None:
@@ -2756,6 +2766,8 @@ def _run_worker_loop(db_path: str, archive_root: str,
         load_pause_threshold, load_pause_seconds, \
         chunk_pause_seconds, time_budget_seconds = _read_config_or_defaults()
 
+    deferred: set[str] = set()
+    retry_at: Optional[float] = None
     while not _stop_event.is_set():
         # Honor pause requests at the iteration boundary.
         if _pause_event.is_set():
@@ -2885,7 +2897,9 @@ def _run_worker_loop(db_path: str, archive_root: str,
             # via the relevant sub-PR (see issue body's Wave 4 plan).
             if _use_pipeline_reader_enabled():
                 try:
-                    row = _claim_via_pipeline_reader(worker_id, db_path)
+                    row = _claim_via_pipeline_reader(
+                        worker_id, db_path, exclude=deferred,
+                    )
                 except Exception as e:  # noqa: BLE001
                     logger.warning(
                         "_claim_via_pipeline_reader raised: %s", e,
@@ -2893,8 +2907,6 @@ def _run_worker_loop(db_path: str, archive_root: str,
                     _set_state(last_error=f'claim (pipeline): {e!r}')
                     claim_failed = True
                     row = None
-                if row is None and not claim_failed:
-                    _set_state(last_drained_at=time.time())
             else:
                 # Wave 4 PR-E (issue #184): shadow-mode peek at
                 # ``pipeline_queue`` BEFORE the legacy claim so we can
@@ -2918,6 +2930,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
                         shadow_candidates = pqs.peek_top_n_paths_for_stage(
                             stage='archive_pending',
                             limit=_SHADOW_PEEK_CANDIDATE_COUNT,
+                            db_path=db_path, exclude=deferred,
                         )
                     except Exception as e:  # noqa: BLE001
                         # Shadow path must NEVER affect the worker. Log
@@ -2930,16 +2943,13 @@ def _run_worker_loop(db_path: str, archive_root: str,
 
                 try:
                     row = archive_queue.claim_next_for_worker(
-                        worker_id, db_path=db_path,
+                        worker_id, db_path=db_path, exclude=deferred,
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("claim_next_for_worker raised: %s", e)
                     _set_state(last_error=f'claim: {e!r}')
                     claim_failed = True
                     row = None
-
-                if row is None and not claim_failed:
-                    _set_state(last_drained_at=time.time())
 
                 # Wave 4 PR-E: compare the legacy pick against the
                 # pipeline_queue top-N. Agreement = legacy_path appears
@@ -2971,6 +2981,7 @@ def _run_worker_loop(db_path: str, archive_root: str,
                             load_pause_threshold=load_pause_threshold,
                             chunk_pause_seconds=chunk_pause_seconds,
                             time_budget_seconds=time_budget_seconds,
+                            deferred=deferred,
                         )
                         if new_status == 'copied':
                             with _state_lock:
@@ -3002,11 +3013,16 @@ def _run_worker_loop(db_path: str, archive_root: str,
             else:
                 _record_idle()
 
+        if deferred and retry_at is None:
+            retry_at = time.monotonic() + load_pause_seconds
+
         # All sleeps happen AFTER the lock is released. Wake events
         # let producers shorten the idle wait without spinning.
         if claim_failed:
             _wait_with_wake(_BACKOFF_SLEEP_SECONDS)
         elif row is None:
+            if not deferred:
+                _set_state(last_drained_at=time.time())
             _wait_with_wake(idle_sleep)
         else:
             # Inter-file pause. Don't honor wake() here — we just
@@ -3014,6 +3030,12 @@ def _run_worker_loop(db_path: str, archive_root: str,
             # next read-heavy copy.
             if _stop_event.wait(timeout=inter_file_sleep):
                 break
+
+        if retry_at is not None and not claim_failed:
+            another_timeout = row is not None and row['source_path'] in deferred
+            if not another_timeout and time.monotonic() >= retry_at:
+                deferred.clear()
+                retry_at = None
 
 
 def _wait_with_wake(seconds: float) -> None:

@@ -77,7 +77,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -829,12 +829,22 @@ def release_pipeline_claim_by_source_path(
 # the world can be observed for one release before any worker depends
 # on it.
 
+def _deferred_path_filter(conn: sqlite3.Connection,
+                          exclude: Optional[AbstractSet[str]]) -> str:
+    if not exclude:
+        return ""
+    # A round can exceed SQLite's parameter limit for a NOT IN list.
+    conn.create_function("is_deferred", 1, exclude.__contains__)
+    return "AND NOT is_deferred(source_path)"
+
+
 def claim_next_for_stage(
     *,
     stage: str,
     claimed_by: str,
     db_path: Optional[str] = None,
     now: Optional[float] = None,
+    exclude: Optional[AbstractSet[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim the next pending row in ``stage``.
 
@@ -886,6 +896,7 @@ def claim_next_for_stage(
             whose claimer crashed and recycle them back to
             ``status='pending'``.
         db_path: Override the geodata.db path (test injection).
+        exclude: Source paths deferred for this worker round.
         now: Override the "current time" used for ``next_retry_at``
             comparisons AND for the ``claimed_at`` timestamp
             written into the row. **Production code MUST pass
@@ -923,10 +934,11 @@ def claim_next_for_stage(
         conn = _open_pipeline_conn(db_path)
         conn.execute("BEGIN IMMEDIATE")
         sel = conn.execute(
-            """SELECT * FROM pipeline_queue
+            f"""SELECT * FROM pipeline_queue
                 WHERE stage = ?
                   AND status = 'pending'
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                  {_deferred_path_filter(conn, exclude)}
                 ORDER BY priority ASC, enqueued_at ASC, id ASC
                 LIMIT 1""",
             (stage, now),
@@ -1093,6 +1105,7 @@ def peek_top_n_paths_for_stage(
     limit: int,
     db_path: Optional[str] = None,
     now: Optional[float] = None,
+    exclude: Optional[AbstractSet[str]] = None,
 ) -> Tuple[str, ...]:
     """Return up to ``limit`` ``source_path`` candidates in pick order.
 
@@ -1120,6 +1133,7 @@ def peek_top_n_paths_for_stage(
             larger windows and we don't want a buggy caller to
             sweep the whole queue.
         db_path: Override the geodata.db path (test injection).
+        exclude: Source paths deferred for this worker round.
         now: Override "current time" for ``next_retry_at``
             comparisons (test injection only).
 
@@ -1146,10 +1160,11 @@ def peek_top_n_paths_for_stage(
     try:
         conn = _open_pipeline_conn(db_path)
         rows = conn.execute(
-            """SELECT source_path FROM pipeline_queue
+            f"""SELECT source_path FROM pipeline_queue
                 WHERE stage = ?
                   AND status = 'pending'
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                  {_deferred_path_filter(conn, exclude)}
                 ORDER BY priority ASC, enqueued_at ASC, id ASC
                 LIMIT ?""",
             (stage, now, clamped_limit),

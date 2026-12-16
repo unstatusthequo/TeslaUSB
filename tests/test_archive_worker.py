@@ -2494,7 +2494,7 @@ def test_large_clips_yield_to_small_clip_then_retry(
     def wait(timeout):
         nonlocal turns
         turns += 1
-        advance(60 if turns == 3 else timeout)
+        advance(1 if turns == 3 else timeout)
         if turns >= 8 or len(copied) == 3:
             stop.set()
         return stop.is_set()
@@ -2505,7 +2505,7 @@ def test_large_clips_yield_to_small_clip_then_retry(
     monkeypatch.setattr(archive_worker, "_apply_low_priority", lambda: None)
     monkeypatch.setattr(archive_worker, "_use_pipeline_reader_enabled", lambda: pipeline)
     monkeypatch.setattr(archive_worker, "_read_config_or_defaults",
-                        lambda: (128, 3, 1, 0.1, 0, 30, 0.25, 1))
+                        lambda: (128, 3, 1, 0.1, 0, 1, 0.25, 1))
     monkeypatch.setattr(archive_worker, "_disk_fullness_pct",
                         lambda _: 95 if pressure == "mandatory_pauses" and turns < 3 else 40)
     monkeypatch.setattr(archive_worker, "_atomic_copy", timed_copy)
@@ -4104,9 +4104,9 @@ class TestRunWorkerLoopReaderSwitch:
         real_pipeline_claim = archive_worker._claim_via_pipeline_reader
         real_legacy_claim = archive_queue.claim_next_for_worker
 
-        def _pipeline_spy(worker_id, db_path):
+        def _pipeline_spy(worker_id, db_path, *, exclude=None):
             pipeline_calls.append(worker_id)
-            return real_pipeline_claim(worker_id, db_path)
+            return real_pipeline_claim(worker_id, db_path, exclude=exclude)
 
         def _legacy_spy(*args, **kwargs):
             legacy_calls.append('called')
@@ -4201,9 +4201,9 @@ class TestRunWorkerLoopReaderSwitch:
         real_legacy_claim = archive_queue.claim_next_for_worker
         real_shadow_compare = archive_worker._shadow_compare_picks
 
-        def _pipeline_spy(worker_id, db_path):
+        def _pipeline_spy(worker_id, db_path, *, exclude=None):
             pipeline_calls.append(worker_id)
-            return real_pipeline_claim(worker_id, db_path)
+            return real_pipeline_claim(worker_id, db_path, exclude=exclude)
 
         def _legacy_spy(*args, **kwargs):
             legacy_calls.append('called')

@@ -219,7 +219,7 @@ sequenceDiagram
     loop Every cycle
         W->>TC: acquire_task('archive', wait=60)
         TC-->>W: lock acquired
-        W->>Q: SELECT next pending row (lowest priority)
+        W->>Q: Select eligible clip with highest priority
         W->>Q: UPDATE status='claimed'
         W->>FS: _atomic_copy(src, dest.tmp)
         W->>FS: fsync, rename to dest
@@ -240,32 +240,40 @@ sequenceDiagram
 | `PRIORITY_RECENT_CLIPS`    | 2     | `RecentClips/`                              |
 | `PRIORITY_OTHER`           | 3     | Anything else                               |
 
-Events drain before RecentClips because event clips are
-irreplaceable (a Sentry trigger is a one-time signal); RecentClips
-have continuous coverage so a small prioritization delay is fine.
+The worker prioritizes Sentry and Saved events among eligible clips.
+When it defers an event, a RecentClip can go first.
 
-### `_atomic_copy` guards
+### Copy guards and retries
 
-The copy itself is **heavily throttled** to keep the SDIO bus
-from saturating and starving the watchdog daemon:
+The worker paces writes so the watchdog can run while the archive drains.
 
 | Guard                                | Default | Purpose                                                                  |
 |--------------------------------------|---------|--------------------------------------------------------------------------|
 | `inter_file_sleep_seconds`           | 1.0 s   | Pause between files                                                      |
-| `chunk_pause_seconds`                | 0.25 s  | Pause every chunk **inside** a single copy                                |
-| `per_file_time_budget_seconds`       | 60.0 s  | Hard ceiling on a single copy; raises `_CopyTimeBudgetExceeded`          |
-| `load_pause_threshold`               | 3.5     | If `loadavg[0] >= 3.5` between files, sleep `load_pause_seconds`         |
-| `load_pause_seconds`                 | 30 s    | How long to sleep when load is high                                       |
+| `chunk_pause_seconds`                | 0.25 s  | Pause after a chunk under load or when storage is at least 80% full |
+| `per_file_time_budget_seconds`       | 60.0 s  | Elapsed time limit checked after each chunk, including prior pauses |
+| `load_pause_threshold`               | 3.5     | Pause above this one-minute load average. The threshold falls as storage fills. |
+| `load_pause_seconds`                 | 30 s    | High-load pause and minimum delay before a new retry round |
 | `boot_scan_defer_seconds`            | 30 s    | Don't run boot catch-up scan for the first 30 s after gadget_web start    |
-| `nice` priority                      | -19 (low) | Process scheduled at lowest CPU priority                                |
-| `ionice` class                       | idle    | Block-I/O priority is "idle" — only runs when nothing else needs the disk |
+| CPU scheduling policy                | `SCHED_IDLE` | Request idle CPU scheduling for the worker thread on Linux |
+| `ionice` class                       | idle    | Request idle I/O scheduling for the worker thread on Linux |
 
-The **mid-copy guards** (`chunk_pause_seconds`, `per_file_time_budget_seconds`)
-fire **inside** `_atomic_copy`. If a single copy takes longer than
-60 seconds, `_CopyTimeBudgetExceeded` releases the claim back to
-`pending` *without* bumping `attempts` — the file is fine, the
-system is overloaded, so a row can never reach `dead_letter`
-purely from load.
+At 95% fullness the worker doubles the pause. With the defaults, a
+121 MiB clip needs 120 half-second pauses before its last 1 MiB chunk.
+Those pauses alone consume the 60-second budget. The worker skips the
+write when it can predict this. If a copy times out during I/O,
+`_atomic_copy` removes the partial file.
+
+In both cases the clip stays `pending` without using an archive failure
+attempt. Both queue readers give other clips a turn in their usual
+priority order. The first deferral starts a `load_pause_seconds` timer.
+Once it expires, the worker retries the deferred clips after processing
+a different clip within budget or finding no other eligible work.
+Another timeout alone cannot restart the round.
+
+Restarting the worker clears these temporary exclusions. Retries copy
+from the beginning. A clip that still cannot fit the budget stays
+pending until conditions improve or its source disappears.
 
 ### Status transitions
 
@@ -301,7 +309,7 @@ purely from load.
 | Source file no longer exists when claimed          | `source_gone` (terminal) — Tesla rotated it out before we got to it |
 | Source file is older than retention horizon        | `skipped_stationary` (terminal) — too old to be worth copying        |
 | Copy completes successfully                        | `copied` (terminal) — enqueue for indexing                           |
-| Copy raises `_CopyTimeBudgetExceeded` (≥60 s)      | Release claim back to `pending`, don't increment `attempts`           |
+| Mandatory pauses exhaust the budget or a copy times out | Defer the clip without charging an archive failure attempt         |
 | Copy raises any other exception                    | `error` → retry with backoff                                          |
 | `attempts >= retry_max_attempts`                   | `dead_letter`                                                         |
 | `loadavg[0] >= 3.5` between files                  | Sleep 30 s, then retry from queue                                     |
