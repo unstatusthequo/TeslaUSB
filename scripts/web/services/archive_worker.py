@@ -24,8 +24,9 @@ Drains the ``archive_queue`` table one file at a time. For each row:
    ``indexing_queue_service.enqueue_for_indexing`` so the indexer
    picks it up next.
 7. Failure handling:
-   * A missing source becomes ``source_gone``. A missing checkpoint
-     or a copy that yields goes back to ``pending`` without penalty.
+   * A missing source becomes ``source_gone``. A copy that yields
+     returns to ``pending`` without penalty. If the checkpoint is
+     missing or stale, the next copy starts at byte zero.
    * Any other ``OSError`` / ``shutil.Error`` / ``sqlite3.Error`` →
      bump ``attempts``; at ``attempts >= retry_max_attempts`` the row
      transitions to ``dead_letter`` and a sidecar text file lands at
@@ -760,7 +761,7 @@ class _CopyDeferred(OSError):
 
 
 class _CopyTimeBudgetExceeded(_CopyDeferred):
-    """The current copy cannot finish within its time budget."""
+    """The copy exhausted its budget or yielded early, including on pause or stop."""
 
 
 class _CopyMoovIncomplete(OSError):
@@ -1544,7 +1545,6 @@ def _adaptive_chunk_pause(
 
 
 def _check_disk_space_guard(archive_root: str, remaining: int = 0) -> str:
-    """Check whether the remaining bytes fit above the critical reserve."""
     try:
         usage = shutil.disk_usage(archive_root)
     except OSError:
