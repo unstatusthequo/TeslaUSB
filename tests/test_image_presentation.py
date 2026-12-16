@@ -1,0 +1,229 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).parents[1]
+pytestmark = pytest.mark.skipif(
+    sys.platform != 'linux' or not shutil.which('yq'), reason='requires Debian yq and Linux'
+)
+
+
+def command(path, body):
+    path.write_text('#!/bin/bash\n' + body + '\n')
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def present(tmp_path):
+    scripts = tmp_path / 'scripts'
+    helpers = scripts / 'web/helpers'
+    helpers.mkdir(parents=True)
+    helper = ROOT / 'scripts/web/helpers/image_check.py'
+    if helper.exists():
+        (helpers / helper.name).write_text(
+            helper.read_text().replace('/run/teslausb-', f'{tmp_path}/teslausb-'))
+    shutil.copy(ROOT / 'scripts/config.sh', scripts)
+    script = (ROOT / 'scripts/present_usb.sh').read_text()
+    script = script.replace('/sys/kernel/config', f'{tmp_path}/sys/kernel/config')
+    script = script.replace('/sys/class/udc', f'{tmp_path}/sys/class/udc')
+    script = script.replace('/mnt/gadget', f'{tmp_path}/mnt')
+    script = script.replace('/run/teslausb-', f'{tmp_path}/teslausb-')
+    (scripts / 'present_usb.sh').write_text(script)
+
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text())
+    config['installation'].update(target_user='root', mount_dir=str(tmp_path / 'mnt'))
+    for name in ('cam', 'lightshow', 'music'):
+        filename = f'usb_{name}.img'
+        config['disk_images'][name + '_name'] = filename
+        (tmp_path / filename).write_bytes(bytes(512))
+    udc = tmp_path / 'sys/class/udc'
+    udc.mkdir(parents=True)
+    (udc / 'controller').touch()
+    command(tmp_path / 'sudo', '''
+case "$1" in
+    mkdir) shift; mkdir "$@" || exit 1
+           if [[ "$*" == *mass_storage.usb0 ]]; then mkdir -p functions/mass_storage.usb0/lun.0; fi ;;
+    tee) if [[ "$2" == UDC ]]; then echo bind >> "$TRACE"; fi; shift; tee "$@" ;;
+    ln) shift; ln "$@" ;;
+    losetup|blkid|fsck.*) exec "$@" ;;
+    nsenter) [[ "$*" != *mountpoint* ]] ;;
+    *) exit 0 ;;
+esac''')
+    command(tmp_path / 'mountpoint', '[[ "$*" == */sys/kernel/config ]]')
+    command(tmp_path / 'losetup', 'if [[ "$1" != -j ]]; then echo /dev/null; fi')
+    command(tmp_path / 'blkid', 'echo vfat')
+    for name in ('sync', 'systemctl', 'chown', 'lsmod'):
+        command(tmp_path / name, 'exit 0')
+    command(tmp_path / 'fsck.vfat', 'printf "%s\\n" "$1" >> "$TRACE"; exit 1')
+    trace = tmp_path / 'trace'
+    script_env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", TRACE=str(trace))
+
+    def run(*args, enabled=True, previous=None, music=False, rc=0):
+        config['disk_images'].update(boot_fsck_enabled=enabled, music_enabled=music)
+        if enabled is None:
+            del config['disk_images']['boot_fsck_enabled']
+        (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
+        if previous:
+            (helpers / 'session.py').write_text(
+                f'import sys\nassert sys.argv[1:] == ["previous"]\nprint({previous!r})\n')
+        result = subprocess.run(['bash', scripts / 'present_usb.sh', *args], env=script_env,
+                                cwd=tmp_path, capture_output=True, text=True, timeout=10)
+        assert result.returncode == rc, result.stdout + result.stderr
+        return (trace.read_text().splitlines() if trace.exists() else []), result.stdout + result.stderr
+    return run
+
+
+@pytest.mark.parametrize('args,previous,enabled,music,expected', [
+    (['--boot'], None, True, False, ['-n', '-n', 'bind']),
+    (['--boot'], 'interrupted', True, True, ['-n', '-n', '-n', 'bind']),
+    (['--boot'], 'invalid', None, False, ['-n', '-n', 'bind']),
+    (['--boot'], 'orderly', True, False, ['bind']),
+    (['--boot'], 'interrupted', False, False, ['bind']),
+    ([], None, True, False, ['-n', '-n', 'bind']),
+])
+def test_checks_before_bind(present, tmp_path, args, previous, enabled, music, expected):
+    trace, output = present(*args, previous=previous, enabled=enabled, music=music)
+    assert trace == expected
+    result = report(tmp_path)
+    assert len(result['checks']) == (3 if music else 2)
+    for check in result['checks']:
+        assert check['outcome'] == ('errors' if '-n' in expected else 'skipped')
+        assert check['reason'] and check['elapsed_ms'] >= 0
+        assert str(check['outcome']) in output
+
+
+def report(tmp_path):
+    return json.loads((tmp_path / 'teslausb-image-checks.json').read_text())
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_busy_writer_on_second_image_prevents_bind(present, tmp_path, enabled):
+    with (tmp_path / 'usb_lightshow.img').open('r+b'):
+        trace, output = present('--boot', enabled=enabled, rc=75)
+    assert 'bind' not in trace
+    assert report(tmp_path)['checks'][1]['outcome'] == 'busy'
+    assert 'Refusing concurrent' in output
+    unit = (ROOT / 'templates/present_usb_on_boot.service').read_text()
+    assert 'RestartPreventExitStatus=75' in unit
+
+
+def test_only_one_deadline_and_no_reset_after_mount_failure(present, tmp_path):
+    command(tmp_path / 'fsck.vfat', 'echo start >> "$TRACE"; exec sleep 15')
+    command(tmp_path / 'sudo', (tmp_path / 'sudo').read_text().replace(
+        'nsenter) [[ "$*" != *mountpoint* ]]', 'nsenter) exit 1'))
+    trace, output = present('--boot', music=True)
+    assert trace == ['start', 'bind']
+    assert 'unavailable for local browsing' in output
+    result = report(tmp_path)
+    assert 1800 <= result['elapsed_ms'] < 3000
+    assert [c['outcome'] for c in result['checks']] == ['timeout'] * 3
+    trace, output = present('--boot', music=True)
+    assert trace == ['start', 'bind']
+    assert 'already bound' in output
+
+
+@pytest.mark.parametrize('filesystem,rc,outcome', [
+    ('vfat', 0, 'clean'), ('vfat', 2, 'failed'), ('exfat', 4, 'errors'),
+    ('ext4', 0, 'unsupported'),
+])
+def test_result_semantics(present, tmp_path, filesystem, rc, outcome):
+    command(tmp_path / 'blkid', f'echo {filesystem}')
+    command(tmp_path / f'fsck.{filesystem}', f'echo run >> "$TRACE"; exit {rc}')
+    trace, _ = present('--boot')
+    assert trace == (['bind'] if filesystem == 'ext4' else ['run', 'run', 'bind'])
+    for check in report(tmp_path)['checks']:
+        assert check['outcome'] == outcome
+        assert check['rc'] == (None if filesystem == 'ext4' else rc)
+
+
+def test_real_non_mutating_checks(present, tmp_path):
+    if not all(shutil.which(name) for name in ('mkfs.fat', 'mkfs.exfat', 'fsck.vfat', 'fsck.exfat', 'blkid')):
+        pytest.skip('requires FAT and exFAT tools')
+    (tmp_path / 'blkid').unlink()
+    (tmp_path / 'fsck.vfat').unlink()
+    expected = {}
+    for name, fmt, offset, value in [('cam', 'exfat', 106, 2), ('lightshow', 'fat', 37, 1)]:
+        path = tmp_path / f'usb_{name}.img'
+        with path.open('wb') as image:
+            image.truncate(16 * 1024 * 1024)
+        subprocess.run([f'mkfs.{fmt}', path], check=True)
+        with path.open('r+b') as image:
+            image.seek(offset)
+            image.write(bytes([value]))
+        expected[path] = path.read_bytes()
+    trace, _ = present('--boot')
+    assert trace == ['bind']
+    cam, light = report(tmp_path)['checks']
+    assert cam['outcome'] in ('dirty', 'errors')
+    assert light['outcome'] in ('dirty', 'errors')
+    for path, data in expected.items():
+        assert path.read_bytes() == data
+
+
+def test_slow_session_falls_back_to_unknown(present, tmp_path):
+    session = tmp_path / 'scripts/web/helpers/session.py'
+    session.write_text('import time\ntime.sleep(20)\nprint("orderly")')
+    trace, _ = present('--boot')
+    assert trace == ['-n', '-n', 'bind']
+    assert report(tmp_path)['previous'] == 'unknown'
+
+
+def test_busy_loop_prevents_bind_even_after_orderly_shutdown(present, tmp_path):
+    command(tmp_path / 'losetup', 'echo "/dev/loop7: active"')
+    trace, _ = present('--boot', previous='orderly', rc=75)
+    assert not trace
+    assert {c['outcome'] for c in report(tmp_path)['checks']} == {'busy'}
+
+
+def test_live_quick_cannot_claim_clean_while_open_for_writes(present, tmp_path):
+    command(tmp_path / 'fsck.vfat', '[[ "$1" == -n ]]')
+    image = tmp_path / 'usb_cam.img'
+    with image.open('r+b'):
+        result = subprocess.run(
+            [sys.executable, tmp_path / 'scripts/web/helpers/image_check.py', 'quick', image],
+            env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+            capture_output=True, check=True, timeout=3,
+        )
+    assert json.loads(result.stdout)['outcome'] == 'inconclusive'
+
+
+@pytest.mark.parametrize('probe', ['exit 1', 'exec sleep 15'])
+def test_unknown_ownership_stops_presentation(present, tmp_path, probe):
+    command(tmp_path / 'losetup', probe)
+    with (tmp_path / 'usb_lightshow.img').open('r+b'):
+        trace, _ = present('--boot', enabled=False, rc=75)
+    assert trace == []
+    assert not report(tmp_path)['safe_to_bind']
+
+
+def test_mode_switch_excludes_quick_edits_and_presentation(present, tmp_path, monkeypatch):
+    import fcntl
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts, 'GADGET_DIR', str(tmp_path))
+    monkeypatch.setattr(mounts, 'subprocess', None)
+    fd = os.open(tmp_path, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        trace, _ = present('--boot', rc=75)
+        assert not trace
+        for operation in (mounts.quick_edit_part2, mounts.quick_edit_part3, mounts.rebind_usb_gadget):
+            ok, reason = operation(lambda: pytest.fail("operation ran while switching modes"))
+            assert not ok and 'busy' in reason
+    finally:
+        os.close(fd)
+    trace, _ = present('--boot')
+    assert trace[-1] == 'bind'
+
+
+def test_missing_optional_music_does_not_prevent_recording(present, tmp_path):
+    (tmp_path / 'usb_music.img').unlink()
+    trace, _ = present('--boot', music=True)
+    assert trace == ['-n', '-n', 'bind']
+    assert len(report(tmp_path)['checks']) == 2

@@ -1,0 +1,323 @@
+import json
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from flask import Flask
+
+import config
+from blueprints.fsck import fsck_bp
+from services import analytics_service, fsck_service, mode_service
+
+
+REPAIR_COMMAND = 'python3 scripts/web/helpers/repair_copy.py SOURCE DEST --confirm'
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    app = Flask(__name__)
+    app.register_blueprint(fsck_bp)
+    monkeypatch.setattr(fsck_service, '_pending_history', None)
+    monkeypatch.setattr(fsck_service, '_status', {'running': False})
+    monkeypatch.setattr(fsck_service, 'FSCK_STATUS_FILE', tmp_path / 'status.json')
+    monkeypatch.setattr(fsck_service, 'FSCK_HISTORY_FILE', tmp_path / 'history.json')
+    monkeypatch.setattr(fsck_service, 'PRESENTATION_FILE', tmp_path / 'presentation.json')
+    monkeypatch.setattr(fsck_service, 'IMAGE_CHECK_SCRIPT', tmp_path / 'checker.py')
+    monkeypatch.setattr(analytics_service, 'get_partition_usage', lambda: {})
+    monkeypatch.setattr(analytics_service, 'MUSIC_ENABLED', False)
+    for name in ('CAM', 'LIGHTSHOW', 'MUSIC'):
+        image = tmp_path / f'custom {name}; test.img'
+        image.write_bytes(b'original')
+        monkeypatch.setattr(config, f'IMG_{name}_PATH', str(image))
+    return app.test_client()
+
+
+def test_repair_is_rejected_even_in_edit_mode(client, monkeypatch, tmp_path):
+    mode = tmp_path / 'state.txt'
+    mode.write_text('edit')
+    monkeypatch.setattr(mode_service, 'STATE_FILE', mode)
+    response = client.post('/fsck/api/start', json={'partition': 1, 'mode': 'repair'})
+    assert response.status_code == 400
+    assert REPAIR_COMMAND in response.json['message']
+    assert client.get('/fsck/api/history').json == []
+    assert not client.get('/fsck/api/status').json['running']
+    assert mode.read_text() == 'edit'
+
+
+def test_settings_offers_only_quick_checks_and_offline_recovery():
+    template = Path(__file__).parents[1] / 'scripts/web/templates/index.html'
+    text = template.read_text()
+    assert 'Check & Repair' not in text
+    assert REPAIR_COMMAND in text
+    assert 'startFsckWithModeSwitch' not in text
+    for partition in (1, 2, 3):
+        assert f'btn-fsck-part{partition}-quick' in text
+
+
+def test_status_shows_current_presentation_separately_from_history(client):
+    report = {
+        'context': 'boot', 'previous': 'interrupted',
+        'checks': [{'partition': 'part1', 'outcome': 'errors', 'reason': 'errors found',
+                    'elapsed_ms': 22, 'filesystem': 'vfat', 'rc': 4}],
+    }
+    path = fsck_service.PRESENTATION_FILE
+    path.write_text(json.dumps(report))
+    assert client.get('/fsck/api/status').json.get('presentation') == report
+    assert client.get('/fsck/api/history').json == []
+    path.write_text('{')
+    assert client.get('/fsck/api/status').json['presentation'] is None
+    path.unlink()
+    assert client.get('/fsck/api/status').json['presentation'] is None
+
+
+def manual_results(result, age_hours=1):
+    ts = (datetime.now() - timedelta(hours=age_hours)).isoformat()
+    fsck_service.FSCK_HISTORY_FILE.write_text(json.dumps([
+        {'timestamp': ts, 'partition': part, 'mode': 'quick', 'result': result, 'details': ''}
+        for part in ('part1', 'part2')
+    ]))
+
+
+@pytest.mark.parametrize('outcome', [
+    'failed', 'dirty', 'errors', 'busy', 'inconclusive', 'timeout', 'unsupported',
+    'skipped', 'unknown', 'recording', 'repaired', 'cancelled',
+])
+def test_recent_unresolved_check_is_not_healthy(client, outcome):
+    manual_results(outcome)
+    health = analytics_service.get_storage_health()
+    assert health['status'] == 'warning'
+    assert health['alerts']
+    assert health['fsck_status']['part1']['result'] == outcome
+
+
+def wait_until(predicate):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.01)
+    pytest.fail('Timed out waiting for the checker')
+
+
+def finished(client):
+    def poll():
+        status = client.get('/fsck/api/status').json
+        return status if not status['running'] and status.get('result') else None
+    return wait_until(poll)
+
+
+@pytest.mark.parametrize(('partition', 'image_name', 'outcome', 'rc'), [
+    (1, 'CAM', 'errors', 1),
+    (2, 'LIGHTSHOW', 'inconclusive', 0),
+    (3, 'MUSIC', 'clean', 0),
+])
+def test_only_quick_checker_runs_on_configured_file(
+    client, monkeypatch, partition, image_name, outcome, rc,
+):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(config, 'MUSIC_ENABLED', True)
+    image = getattr(config, f'IMG_{image_name}_PATH')
+    report = {'outcome': outcome, 'filesystem': 'exfat', 'rc': rc}
+    script = fsck_service.IMAGE_CHECK_SCRIPT
+    script.write_text(f'print({json.dumps(report)!r})')
+    commands = []
+    real_popen = subprocess.Popen
+
+    def record(command, **kwargs):
+        commands.append([str(arg) for arg in command])
+        assert not kwargs.get('shell')
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', record)
+    response = client.post('/fsck/api/start', json={'partition': partition})
+    assert response.json['success']
+    status = finished(client)
+    assert commands == [[sys.executable, str(script), 'quick', image]]
+    assert (status['result'], status['mode']) == (outcome, 'quick')
+    assert client.get(f'/fsck/api/last-check/{partition}').json['result'] == outcome
+    assert client.get('/fsck/api/history').json[-1]['result'] == outcome
+    assert Path(image).read_bytes() == b'original'
+
+
+@pytest.mark.parametrize(('report', 'exit_code'), [
+    ('no json', 0),
+    ({'outcome': 'clean', 'filesystem': 'vfat', 'rc': 0}, 1),
+    ({'outcome': 'clean', 'filesystem': 'exfat', 'rc': 4}, 0),
+    ({'outcome': 'clean', 'filesystem': 'unknown', 'rc': 0}, 0),
+    ({'outcome': 'clean'}, 0),
+    ({'outcome': 'repaired', 'filesystem': 'vfat', 'rc': 1}, 0),
+])
+def test_invalid_checker_response_fails_closed(client, report, exit_code):
+    stdout = report if isinstance(report, str) else json.dumps(report)
+    fsck_service.IMAGE_CHECK_SCRIPT.write_text(f'print({stdout!r})\nraise SystemExit({exit_code})')
+    assert client.post('/fsck/api/start', json={'partition': 1}).json['success']
+    assert finished(client)['result'] == 'failed'
+    assert client.get('/fsck/api/history').json[-1]['result'] == 'failed'
+
+
+def test_cancel_stops_checker_and_its_child_and_releases_slot(client, tmp_path):
+    import fcntl
+
+    marker = tmp_path / 'child'
+    child = f"""
+import fcntl, time
+with open({str(marker)!r}, 'w') as marker:
+    fcntl.flock(marker, fcntl.LOCK_EX)
+    marker.write('ready')
+    marker.flush()
+    time.sleep(10)
+"""
+    script = fsck_service.IMAGE_CHECK_SCRIPT
+    script.write_text(f"""
+import subprocess, sys
+subprocess.run([sys.executable, '-c', {child!r}])
+""")
+    assert client.post('/fsck/api/start', json={'partition': 1}).json['success']
+    wait_until(lambda: marker.exists() and marker.read_text() == 'ready')
+    assert client.get('/fsck/api/status').json['running']
+    assert client.post('/fsck/api/start', json={'partition': 2}).status_code == 400
+    assert client.post('/fsck/api/cancel').json['success']
+    assert finished(client)['result'] == 'cancelled'
+    with marker.open() as fp:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert client.post('/fsck/api/cancel').status_code == 400
+    script.write_text('print(\'{"outcome":"busy","filesystem":"unknown","rc":null}\')')
+    assert client.post('/fsck/api/start', json={'partition': 2}).json['success']
+    assert finished(client)['result'] == 'busy'
+
+
+def test_runaway_checker_times_out(client, monkeypatch):
+    monkeypatch.setattr(fsck_service, 'CHECK_TIMEOUT', 0.1)
+    fsck_service.IMAGE_CHECK_SCRIPT.write_text('import time; time.sleep(10)')
+    assert client.post('/fsck/api/start', json={'partition': 1}).json['success']
+    assert finished(client)['result'] == 'timeout'
+
+
+@pytest.mark.parametrize('payload', [
+    {'partition': 0}, {'partition': True}, {'partition': 1.0}, {'partition': 3},
+    {'partition': 1, 'mode': 'fix'}, {'partition': 1, 'mode': None}, [],
+])
+def test_rejects_invalid_input_and_disabled_music(client, monkeypatch, payload):
+    monkeypatch.setattr(config, 'MUSIC_ENABLED', False)
+    assert client.post('/fsck/api/start', json=payload).status_code == 400
+    assert client.get('/fsck/api/history').json == []
+
+
+def test_analytics_needs_recent_clean_evidence(client):
+    assert analytics_service.get_storage_health()['status'] == 'warning'
+    manual_results('clean')
+    assert analytics_service.get_storage_health()['status'] == 'healthy'
+    for age in (-1, 721):
+        manual_results('clean', age)
+        assert analytics_service.get_storage_health()['status'] == 'warning'
+
+
+@pytest.mark.parametrize(('automatic', 'manual', 'age_hours', 'expected'), [
+    ('failed', 'clean', 2, 'warning'),
+    ('skipped', 'clean', 2, 'warning'),
+    ('clean', 'failed', 0.5, 'warning'),
+    ('clean', 'failed', 2, 'healthy'),
+])
+def test_analytics_compares_manual_and_presentation_checks(client, automatic, manual, age_hours, expected):
+    manual_results(manual, age_hours)
+    fsck_service.PRESENTATION_FILE.write_text(json.dumps({
+        'context': 'transition', 'previous': 'orderly', 'timestamp': time.time() - 3600,
+        'checks': [
+            {'partition': part, 'outcome': automatic, 'reason': 'test', 'elapsed_ms': 50,
+             'filesystem': 'vfat', 'rc': 0 if automatic == 'clean' else None}
+            for part in ('part1', 'part2')
+        ]
+    }))
+    assert analytics_service.get_storage_health()['status'] == expected
+
+
+@pytest.mark.parametrize('state_path', ['FSCK_STATUS_FILE', 'FSCK_HISTORY_FILE'])
+def test_state_writes_cannot_replace_a_configured_image(client, state_path, monkeypatch):
+    image = getattr(fsck_service, state_path)
+    image.write_bytes(b'original image')
+    monkeypatch.setattr(config, 'IMG_CAM_PATH', str(image))
+    fsck_service.IMAGE_CHECK_SCRIPT.write_text('raise SystemExit(1)')
+    response = client.post('/fsck/api/start', json={'partition': 1})
+    if response.json['success']:
+        assert finished(client)['result'] == 'failed'
+    assert image.read_bytes() == b'original image'
+
+
+def test_failed_history_write_does_not_reveal_an_older_clean_check(client, monkeypatch):
+    import os
+
+    manual_results('clean')
+    replace = os.replace
+
+    def full_disk(source, destination):
+        if destination == fsck_service.FSCK_HISTORY_FILE:
+            raise OSError('No space left on device')
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'replace', full_disk)
+        fsck_service.IMAGE_CHECK_SCRIPT.write_text('raise SystemExit(1)')
+        assert client.post('/fsck/api/start', json={'partition': 1}).json['success']
+        assert finished(client)['result'] == 'failed'
+        assert client.get('/fsck/api/last-check/1').json['result'] == 'failed'
+        assert analytics_service.get_storage_health()['status'] == 'warning'
+
+    assert client.post('/fsck/api/start', json={'partition': 2}).json['success']
+    assert finished(client)['result'] == 'failed'
+    saved = json.loads(fsck_service.FSCK_HISTORY_FILE.read_text())
+    assert [entry['result'] for entry in saved[-2:]] == ['failed', 'failed']
+
+
+def test_repeated_service_start_records_interrupted_check_once(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    status = tmp_path / 'fsck_status.json'
+    status.write_text(json.dumps({'running': True, 'partition': 'part1', 'mode': 'quick'}))
+    for _ in range(2):
+        subprocess.run(
+            [sys.executable, '-c', 'import config; config.GADGET_DIR = "."; from services import fsck_service'],
+            env={**os.environ, 'PYTHONPATH': str(Path(config.__file__).parent)}, cwd=tmp_path, check=True,
+        )
+        assert not json.loads(status.read_text())['running']
+    history = json.loads((tmp_path / 'fsck_history.json').read_text())
+    assert [entry['result'] for entry in history] == ['failed']
+
+
+def test_malformed_clean_cannot_reach_settings_or_analytics(client):
+    fsck_service.PRESENTATION_FILE.write_text(json.dumps({
+        'context': 'boot', 'previous': 'unknown', 'timestamp': time.time(),
+        'checks': [dict(partition='part1', outcome='clean', filesystem='exfat', rc=4)],
+    }))
+    assert client.get('/fsck/api/status').json['presentation']['checks'][0]['outcome'] == 'failed'
+    assert analytics_service.get_storage_health()['fsck_status']['part1']['result'] == 'failed'
+
+
+@pytest.mark.parametrize('failure', ['history', 'status'])
+def test_restart_after_one_failed_write_preserves_latest_result(client, monkeypatch, failure):
+    manual_results('clean')
+    save = fsck_service._save_json
+
+    def selective_failure(path, obj):
+        if failure == 'history' and path == fsck_service.FSCK_HISTORY_FILE:
+            return False
+        if failure == 'status' and path == fsck_service.FSCK_STATUS_FILE and not obj['running']:
+            return False
+        return save(path, obj)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fsck_service, '_save_json', selective_failure)
+        fsck_service.IMAGE_CHECK_SCRIPT.write_text('raise SystemExit(1)')
+        assert client.post('/fsck/api/start', json={'partition': 1}).json['success']
+        assert finished(client)['result'] == 'failed'
+    for _ in range(2):
+        fsck_service._pending_history = None
+        fsck_service._restore_status()
+        assert fsck_service.get_last_check(1)['result'] == 'failed'
+        assert len(fsck_service.get_history()) == 3
+        assert analytics_service.get_storage_health()['status'] == 'warning'
