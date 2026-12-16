@@ -18,10 +18,12 @@ real loop.
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import List
 from unittest.mock import patch
 
@@ -1560,6 +1562,32 @@ class TestArchiveWorkerDiskSpaceGuard:
         monkeypatch.setattr(archive_worker.shutil, 'disk_usage',
                             lambda _path: usage)
 
+    def test_clip_larger_than_available_space_does_not_pause_other_copies(
+        self, db, archive_root, teslacam_root, make_clip, monkeypatch,
+    ):
+        monkeypatch.setattr(archive_worker, "_stop_event", threading.Event())
+        monkeypatch.setattr(archive_worker, "_pause_event", threading.Event())
+        self._set_thresholds(monkeypatch, warning_mb=500, critical_mb=100)
+        self._fake_disk_usage(monkeypatch, free_mb=101, total_mb=200)
+        large = make_clip("SavedClips/large.mp4", _build_minimal_mp4(bytes(1024**2)))
+        small = make_clip("RecentClips/small.mp4")
+        assert enqueue_for_archive(large, db_path=db)
+        assert enqueue_for_archive(small, db_path=db)
+        state = archive_worker._CopyState()
+
+        with patch.object(archive_worker, "_maybe_trigger_critical_cleanup") as prune:
+            for expected in ("pending", "copied"):
+                row = claim_next_for_worker("test", exclude=state.deferred, db_path=db)
+                assert archive_worker.process_one_claim(
+                    row, db, archive_root, teslacam_root, state=state,
+                    chunk_size=4096, max_attempts=3,
+                ) == expected
+            prune.assert_not_called()
+        assert not archive_worker.get_disk_pause_state()["is_paused_now"]
+        dest = Path(archive_root) / "RecentClips/small.mp4"
+        assert dest.read_bytes() == Path(small).read_bytes()
+        assert not list(Path(archive_root).rglob("*.partial"))
+
     def test_critical_free_refuses_copy_and_releases_claim(
         self, db, archive_root, teslacam_root, make_clip, monkeypatch, caplog,
     ):
@@ -2454,6 +2482,173 @@ class TestAtomicCopySdioSafeguards:
         # body — first chunk crosses the deadline, abort raises with
         # zero sleep_fn invocations.
         assert sleep_calls == []
+
+
+@pytest.mark.parametrize("change", ["replace_source", "tamper", "unlink", "symlink"])
+def test_resume_rejects_changed_files(
+    db, archive_root, teslacam_root, make_clip, monkeypatch, change,
+):
+    src = Path(make_clip("SavedClips/event.mp4", _build_minimal_mp4(bytes(range(256)))))
+    dest = Path(archive_root) / "SavedClips/event.mp4"
+    dest.parent.mkdir()
+    dest.write_bytes(b"previous archive")
+    assert enqueue_for_archive(str(src), db_path=db)
+    state = archive_worker._CopyState()
+    pause = threading.Event()
+    monkeypatch.setattr(archive_worker, "_pause_event", pause)
+    monkeypatch.setattr(archive_worker, "_stop_event", threading.Event())
+    monkeypatch.setattr(archive_worker, "_disk_fullness_pct", lambda _: 40)
+
+    def turn():
+        row = claim_next_for_worker("test", db_path=db)
+        return archive_worker.process_one_claim(
+            row, db, archive_root, teslacam_root, state=state,
+            chunk_size=128, max_attempts=3, time_budget_seconds=60,
+        )
+
+    pause.set()
+    assert turn() == "pending"
+    assert dest.read_bytes() == b"previous archive"
+    partial, = Path(archive_root).rglob("*.partial")
+    assert 0 < partial.stat().st_size < src.stat().st_size
+    expected = src.read_bytes()
+    if change == "replace_source":
+        expected = _build_minimal_mp4(b"z" * 256)
+        replacement = src.with_suffix(".new")
+        replacement.write_bytes(expected)
+        os.utime(replacement, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+        replacement.replace(src)
+    elif change == "tamper":
+        partial.write_bytes(b"!" * partial.stat().st_size)
+    else:
+        partial.unlink()
+        if change == "symlink":
+            partial.symlink_to(src)
+
+    pause.clear()
+    assert turn() == "copied"
+    assert src.read_bytes() == dest.read_bytes() == expected
+    assert not partial.exists()
+    assert list_queue(db_path=db)[0]["attempts"] == 0
+
+
+def test_final_chunk_can_yield_before_validation(tmp_path):
+    src = tmp_path / "src.mp4"
+    src.write_bytes(_build_minimal_mp4())
+    dest = tmp_path / "dest.mp4"
+    state = archive_worker._CopyState()
+    with pytest.raises(archive_worker._CopyTimeBudgetExceeded):
+        archive_worker._atomic_copy(
+            str(src), str(dest), 128, state=state, row_id=1,
+            time_budget_seconds=1, chunk_pause_seconds=1, chunk_pause_always=True,
+            now_fn=lambda: 0, sleep_fn=lambda _: pytest.fail("slept through deadline"),
+        )
+    assert state.pause_due == 1
+    assert not dest.exists()
+    saved = state.resume(1, str(src), str(dest), src.stat())
+    assert saved.staged.size == src.stat().st_size
+    with patch.object(archive_worker, "_verify_destination_complete", return_value=False):
+        with pytest.raises(archive_worker._CopyMoovIncomplete):
+            archive_worker._atomic_copy(
+                str(src), str(dest), 128, state=state, row_id=1, resume=saved,
+            )
+    assert not dest.exists()
+    assert not list(tmp_path.rglob("*.partial"))
+
+
+def test_failed_sync_preserves_previous_archive(tmp_path):
+    src = tmp_path / "src.mp4"
+    src.write_bytes(_build_minimal_mp4())
+    dest = tmp_path / "dest.mp4"
+    dest.write_bytes(b"previous archive")
+    error = OSError(errno.ENOSPC, "no space left")
+    with patch.object(os, "fsync", side_effect=error), pytest.raises(OSError) as failed:
+        archive_worker._atomic_copy(str(src), str(dest), 128)
+    assert failed.value.errno == errno.ENOSPC
+    assert dest.read_bytes() == b"previous archive"
+    assert not list(tmp_path.rglob("*.partial"))
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("pressure", ["mandatory_pauses", "slow_io", "sustained"])
+def test_large_clips_yield_to_small_clip_then_retry(
+    db, archive_root, teslacam_root, make_clip, monkeypatch, pipeline, pressure,
+):
+    large = _build_minimal_mp4(bytes(range(256)))
+    clips = [
+        make_clip("SavedClips/first.mp4", large, mtime=1000),
+        make_clip("SavedClips/second.mp4", large, mtime=2000),
+        make_clip("RecentClips/small.mp4", mtime=3000),
+    ]
+    for clip in clips:
+        assert enqueue_for_archive(clip, db_path=db)
+
+    now = 0.0
+    turns = 0
+    copied = []
+    started = []
+    partial_sizes = []
+    pauses = []
+    atomic_copy = archive_worker._atomic_copy
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def timed_copy(src, *args, **kwargs):
+        started.append(src)
+
+        def clock():
+            if pressure == "slow_io" and turns < 3:
+                advance(0.6)
+            return now
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            advance(seconds)
+
+        return atomic_copy(src, *args, now_fn=clock, sleep_fn=sleep, **kwargs)
+
+    def wait(timeout):
+        nonlocal turns
+        turns += 1
+        partial_sizes.extend(p.stat().st_size for p in Path(archive_root).rglob("*.partial"))
+        advance(1 if turns == 3 else timeout)
+        if turns >= 40 or len(copied) == 3:
+            stop.set()
+        return stop.is_set()
+
+    def fullness(_):
+        crowded = pressure == "sustained" or (pressure == "mandatory_pauses" and turns < 3)
+        return 95 if crowded else 40
+
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(archive_worker, "_stop_event", stop)
+    monkeypatch.setattr(archive_worker, "_pause_event", threading.Event())
+    monkeypatch.setattr(archive_worker, "_apply_low_priority", lambda: None)
+    monkeypatch.setattr(archive_worker, "_use_pipeline_reader_enabled", lambda: pipeline)
+    monkeypatch.setattr(archive_worker, "_read_config_or_defaults",
+                        lambda: (128, 3, 1, 0.1, 0, 1, 0.25, 1))
+    monkeypatch.setattr(archive_worker, "_disk_fullness_pct", fullness)
+    monkeypatch.setattr(archive_worker, "_atomic_copy", timed_copy)
+    monkeypatch.setattr(archive_worker, "_enqueue_indexed",
+                        lambda dest, _: copied.append(Path(dest)))
+    with patch.object(archive_worker, "time", wraps=time) as timer:
+        timer.monotonic.side_effect = lambda: now
+        archive_worker._run_worker_loop(db, archive_root, teslacam_root, "test")
+
+    assert [dest.name for dest in copied] == ["small.mp4", "first.mp4", "second.mp4"]
+    if pressure == "mandatory_pauses":
+        assert started == [clips[2], clips[0], clips[1]]
+    if pressure == "sustained":
+        assert any(0 < size < len(large) for size in partial_sizes)
+        assert pauses == [0.5] * 7
+    for dest, src in zip(copied, [clips[2], clips[0], clips[1]]):
+        assert dest.read_bytes() == Path(src).read_bytes()
+    assert not list(Path(archive_root).rglob("*.partial"))
+    rows = list_queue(db_path=db)
+    assert [(row["status"], row["attempts"]) for row in rows] == [("copied", 0)] * 3
 
 
 # ---------------------------------------------------------------------------
@@ -4035,9 +4230,9 @@ class TestRunWorkerLoopReaderSwitch:
         real_pipeline_claim = archive_worker._claim_via_pipeline_reader
         real_legacy_claim = archive_queue.claim_next_for_worker
 
-        def _pipeline_spy(worker_id, db_path):
+        def _pipeline_spy(worker_id, db_path, *, exclude=None):
             pipeline_calls.append(worker_id)
-            return real_pipeline_claim(worker_id, db_path)
+            return real_pipeline_claim(worker_id, db_path, exclude=exclude)
 
         def _legacy_spy(*args, **kwargs):
             legacy_calls.append('called')
@@ -4132,9 +4327,9 @@ class TestRunWorkerLoopReaderSwitch:
         real_legacy_claim = archive_queue.claim_next_for_worker
         real_shadow_compare = archive_worker._shadow_compare_picks
 
-        def _pipeline_spy(worker_id, db_path):
+        def _pipeline_spy(worker_id, db_path, *, exclude=None):
             pipeline_calls.append(worker_id)
-            return real_pipeline_claim(worker_id, db_path)
+            return real_pipeline_claim(worker_id, db_path, exclude=exclude)
 
         def _legacy_spy(*args, **kwargs):
             legacy_calls.append('called')

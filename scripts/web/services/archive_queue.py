@@ -83,7 +83,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Dict, Iterable, Iterator, List, Optional
+from typing import Container, Dict, Iterable, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -1237,6 +1237,7 @@ def delete_dead_letter(row_id: Optional[int] = None,
 
 
 def claim_next_for_worker(claimed_by: str, *,
+                          exclude: Optional[Container[str]] = None,
                           db_path: Optional[str] = None) -> Optional[Dict]:
     """Atomically claim the next ready row for the worker.
 
@@ -1259,6 +1260,7 @@ def claim_next_for_worker(claimed_by: str, *,
     Args:
         claimed_by: Stamped into ``claimed_by`` for diagnostics
             (typically a thread-name + PID string).
+        exclude: Source paths deferred for this worker round.
         db_path: Override the default ``geodata.db`` path.
     """
     db_path = _resolve_db_path(db_path)
@@ -1271,16 +1273,20 @@ def claim_next_for_worker(claimed_by: str, *,
     claimed: Optional[Dict] = None
     try:
         with _atomic_archive_op(db_path) as conn:
+            path_filter = ""
+            if exclude:
+                conn.create_function("is_deferred", 1, exclude.__contains__)
+                path_filter = "AND NOT is_deferred(source_path)"
             try:
                 cur = conn.execute(
-                    """
+                    f"""
                     UPDATE archive_queue
                        SET status = 'claimed',
                            claimed_at = ?,
                            claimed_by = ?
                      WHERE id = (
                         SELECT id FROM archive_queue
-                         WHERE status = 'pending'
+                         WHERE status = 'pending' {path_filter}
                          ORDER BY priority ASC,
                                   expected_mtime IS NULL,
                                   expected_mtime ASC,
@@ -1301,9 +1307,9 @@ def claim_next_for_worker(claimed_by: str, *,
                 # plus the conditional WHERE keeps the claim atomic
                 # even if another worker raced us.
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM archive_queue
-                     WHERE status = 'pending'
+                     WHERE status = 'pending' {path_filter}
                      ORDER BY priority ASC,
                               expected_mtime IS NULL,
                               expected_mtime ASC,
@@ -1794,14 +1800,18 @@ def release_claim(row_id: int, *,
             )
         ok = cur.rowcount == 1
         if ok:
-            # Wave 4 PR-B: release back to 'pending' on the
-            # pipeline_queue side too, so a re-claim later picks the
-            # row up correctly.
-            _dual_write_pipeline_archive_state_by_id(
-                int(row_id),
-                status='pending',
-                db_path=db_path,
-            )
+            try:
+                from services import pipeline_queue_service as pqs
+                pqs.release_pipeline_claim(
+                    legacy_table=pqs.LEGACY_TABLE_ARCHIVE,
+                    legacy_id=int(row_id),
+                    db_path=db_path,
+                )
+            except Exception:
+                logger.debug(
+                    "pipeline_queue release skipped for legacy_id=%s",
+                    row_id, exc_info=True,
+                )
         return ok
     except sqlite3.Error as e:
         logger.warning("release_claim failed for id=%s: %s", row_id, e)
