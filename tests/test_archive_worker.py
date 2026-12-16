@@ -1562,6 +1562,32 @@ class TestArchiveWorkerDiskSpaceGuard:
         monkeypatch.setattr(archive_worker.shutil, 'disk_usage',
                             lambda _path: usage)
 
+    def test_clip_larger_than_available_space_does_not_pause_other_copies(
+        self, db, archive_root, teslacam_root, make_clip, monkeypatch,
+    ):
+        monkeypatch.setattr(archive_worker, "_stop_event", threading.Event())
+        monkeypatch.setattr(archive_worker, "_pause_event", threading.Event())
+        self._set_thresholds(monkeypatch, warning_mb=500, critical_mb=100)
+        self._fake_disk_usage(monkeypatch, free_mb=101, total_mb=200)
+        large = make_clip("SavedClips/large.mp4", _build_minimal_mp4(bytes(1024**2)))
+        small = make_clip("RecentClips/small.mp4")
+        assert enqueue_for_archive(large, db_path=db)
+        assert enqueue_for_archive(small, db_path=db)
+        state = archive_worker._CopyState()
+
+        with patch.object(archive_worker, "_maybe_trigger_critical_cleanup") as prune:
+            for expected in ("pending", "copied"):
+                row = claim_next_for_worker("test", exclude=state.deferred, db_path=db)
+                assert archive_worker.process_one_claim(
+                    row, db, archive_root, teslacam_root, state=state,
+                    chunk_size=4096, max_attempts=3,
+                ) == expected
+            prune.assert_not_called()
+        assert not archive_worker.get_disk_pause_state()["is_paused_now"]
+        dest = Path(archive_root) / "RecentClips/small.mp4"
+        assert dest.read_bytes() == Path(small).read_bytes()
+        assert not list(Path(archive_root).rglob("*.partial"))
+
     def test_critical_free_refuses_copy_and_releases_claim(
         self, db, archive_root, teslacam_root, make_clip, monkeypatch, caplog,
     ):
@@ -2506,6 +2532,30 @@ def test_resume_rejects_changed_files(
     assert list_queue(db_path=db)[0]["attempts"] == 0
 
 
+def test_final_chunk_can_yield_before_validation(tmp_path):
+    src = tmp_path / "src.mp4"
+    src.write_bytes(_build_minimal_mp4())
+    dest = tmp_path / "dest.mp4"
+    state = archive_worker._CopyState()
+    with pytest.raises(archive_worker._CopyTimeBudgetExceeded):
+        archive_worker._atomic_copy(
+            str(src), str(dest), 128, state=state, row_id=1,
+            time_budget_seconds=1, chunk_pause_seconds=1, chunk_pause_always=True,
+            now_fn=lambda: 0, sleep_fn=lambda _: pytest.fail("slept through deadline"),
+        )
+    assert state.pause_due == 1
+    assert not dest.exists()
+    saved = state.resume(1, str(src), str(dest), src.stat())
+    assert saved.staged.size == src.stat().st_size
+    with patch.object(archive_worker, "_verify_destination_complete", return_value=False):
+        with pytest.raises(archive_worker._CopyMoovIncomplete):
+            archive_worker._atomic_copy(
+                str(src), str(dest), 128, state=state, row_id=1, resume=saved,
+            )
+    assert not dest.exists()
+    assert not list(tmp_path.rglob("*.partial"))
+
+
 def test_failed_sync_preserves_previous_archive(tmp_path):
     src = tmp_path / "src.mp4"
     src.write_bytes(_build_minimal_mp4())
@@ -2575,6 +2625,7 @@ def test_large_clips_yield_to_small_clip_then_retry(
     stop = threading.Event()
     monkeypatch.setattr(stop, "wait", wait)
     monkeypatch.setattr(archive_worker, "_stop_event", stop)
+    monkeypatch.setattr(archive_worker, "_pause_event", threading.Event())
     monkeypatch.setattr(archive_worker, "_apply_low_priority", lambda: None)
     monkeypatch.setattr(archive_worker, "_use_pipeline_reader_enabled", lambda: pipeline)
     monkeypatch.setattr(archive_worker, "_read_config_or_defaults",
