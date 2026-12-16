@@ -1,114 +1,105 @@
 #!/usr/bin/env python3
-"""TeslaUSB Safe Mode — boot counter and safe-mode detection.
+"""Enter recovery on the third unresolved boot in ten minutes.
 
-Tracks rapid reboots to detect boot loops. If the device reboots 3+ times
-within 10 minutes, subsequent boots enter "safe mode": only SSH and the
-fallback AP start; all TeslaUSB services are skipped.
-
-State file: /var/lib/teslausb/boot_count
-Touch file: /run/teslausb-safe-mode  (signals safe-mode to other services)
-
-Called by teslausb-safe-mode.service at early boot (Before= all TeslaUSB units).
+The post-USB and fallback timers mark a boot stable for the next startup.
+Only a reboot clears the live recovery flag in /run.
 """
 
+import fcntl
 import json
 import os
 import sys
 import time
+from uuid import UUID
 
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 STATE_DIR = "/var/lib/teslausb"
 STATE_FILE = os.path.join(STATE_DIR, "boot_count")
 SAFE_MODE_FLAG = "/run/teslausb-safe-mode"
 
 MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
-CLEAR_DELAY = WINDOW_SECONDS  # how long to wait before clearing the counter
+
+
+def _boot_id():
+    with open(BOOT_ID_FILE) as f:
+        return f.read().strip()
 
 
 def _read_state():
-    """Read the boot counter state file. Returns (count, first_boot_ts)."""
     try:
-        with open(STATE_FILE, "r") as f:
+        with open(STATE_FILE) as f:
             data = json.load(f)
-        return int(data.get("count", 0)), float(data.get("first_ts", 0))
-    except (FileNotFoundError, json.JSONDecodeError, ValueError, KeyError):
-        return 0, 0.0
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("boot_id"), str)
+            and str(UUID(data["boot_id"])) == data["boot_id"]
+            and type(data.get("count")) is int
+            and 1 <= data["count"] <= MAX_BOOTS
+            and type(data.get("first_ts")) in (int, float)
+            and 0 <= data["first_ts"] < float("inf")
+            and isinstance(data.get("stable"), bool)
+        ):
+            return data
+    except (FileNotFoundError, ValueError):
+        pass
+    return None
 
 
-def _write_state(count, first_ts):
-    """Atomically write the boot counter state."""
+def _write_state(state):
     os.makedirs(STATE_DIR, exist_ok=True)
+    directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
     tmp = STATE_FILE + ".tmp"
-    data = json.dumps({"count": count, "first_ts": first_ts})
-    with open(tmp, "w") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, STATE_FILE)
-
-
-def _clear_state():
-    """Remove the boot counter (system is stable)."""
     try:
-        os.remove(STATE_FILE)
-    except FileNotFoundError:
-        pass
-    # Also remove the safe-mode flag if present
-    try:
-        os.remove(SAFE_MODE_FLAG)
-    except FileNotFoundError:
-        pass
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def check_and_increment():
-    """Increment boot counter and check for safe mode.
+    """Return the same recovery decision for every check of one Linux boot."""
+    boot_id = _boot_id()
+    state = _read_state()
+    if state and state["boot_id"] == boot_id:
+        return state["count"] >= MAX_BOOTS
 
-    Returns True if safe mode should be activated.
-    """
     now = time.time()
-    count, first_ts = _read_state()
+    count, first_ts = 1, now
+    if state and not state["stable"] and now <= state["first_ts"] + WINDOW_SECONDS:
+        count = min(state["count"] + 1, MAX_BOOTS)
+        # A Pi without an RTC may lose wall time on each power cut.
+        first_ts = min(state["first_ts"], now)
 
-    # If the window has expired, reset the counter
-    if first_ts > 0 and (now - first_ts) > WINDOW_SECONDS:
-        count = 0
-        first_ts = 0
+    _write_state(dict(boot_id=boot_id, count=count, first_ts=first_ts, stable=False))
+    return count >= MAX_BOOTS
 
-    # First boot in this window
-    if count == 0:
-        first_ts = now
 
-    count += 1
-    _write_state(count, first_ts)
-
-    if count >= MAX_BOOTS:
-        return True
-    return False
+def mark_stable():
+    state = _read_state()
+    if state and state["boot_id"] == _boot_id() and not state["stable"]:
+        state["stable"] = True
+        _write_state(state)
 
 
 def enter_safe_mode():
     """Create the safe-mode flag file so other services know to skip."""
     with open(SAFE_MODE_FLAG, "w") as f:
         f.write(f"Safe mode activated at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"Reason: {MAX_BOOTS}+ reboots within {WINDOW_SECONDS}s\n")
+        f.write(f"Reason: {MAX_BOOTS} unresolved boots within {WINDOW_SECONDS}s\n")
         f.write("SSH and AP are available. TeslaUSB services skipped.\n")
         f.flush()
         os.fsync(f.fileno())
 
 
-def wait_and_clear():
-    """Wait for the stability window, then clear the counter.
-
-    This runs in the background (forked by systemd via Type=oneshot).
-    After CLEAR_DELAY seconds of uptime, the counter resets — proving
-    the system is stable.
-    """
-    time.sleep(CLEAR_DELAY)
-    _clear_state()
-
-
 def main():
     if len(sys.argv) < 2:
-        print("Usage: safe_mode.py [check|clear]", file=sys.stderr)
+        print("Usage: safe_mode.py [check|stable|clear]", file=sys.stderr)
         return 1
 
     action = sys.argv[1]
@@ -116,19 +107,20 @@ def main():
     if action == "check":
         if check_and_increment():
             enter_safe_mode()
-            print(f"SAFE MODE: {MAX_BOOTS}+ reboots in {WINDOW_SECONDS}s — "
+            print(f"SAFE MODE: {MAX_BOOTS} unresolved boots in {WINDOW_SECONDS}s, "
                   "skipping TeslaUSB services. SSH and AP remain available.",
                   file=sys.stderr)
             return 2  # Exit code 2 = safe mode activated
         return 0  # Normal boot
 
-    elif action == "clear":
-        wait_and_clear()
+    if action in ("stable", "clear"):
+        if action == "clear":
+            time.sleep(WINDOW_SECONDS)
+        mark_stable()
         return 0
 
-    else:
-        print(f"Unknown action: {action}", file=sys.stderr)
-        return 1
+    print(f"Unknown action: {action}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

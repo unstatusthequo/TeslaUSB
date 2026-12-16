@@ -10,8 +10,7 @@ StartLimitIntervalSec=600
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py check
-# After successful boot check, start the stability timer in the background
-ExecStartPost=-/bin/sh -c '/usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py clear &'
+ExecStartPost=-/usr/bin/systemd-run --no-block --on-active=600s --timer-property=AccuracySec=1s /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py stable
 
 # If safe_mode.py check returns exit code 2, safe mode is active.
 # SuccessExitStatus makes systemd treat exit code 2 as success (service starts)

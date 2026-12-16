@@ -6,7 +6,6 @@ Description=Present USB gadget at boot
 After=teslausb-safe-mode.service
 Wants=teslausb-safe-mode.service
 Before=multi-user.target
-# Skip in safe mode (3+ reboots in 10 min)
 ConditionPathExists=!/run/teslausb-safe-mode
 
 # Restart policy (StartLimit* live in [Unit] in modern systemd)
@@ -17,6 +16,8 @@ StartLimitIntervalSec=600
 Type=oneshot
 # Present USB FIRST — no cleanup wrapper. Deferred tasks run separately.
 ExecStart=/bin/bash __GADGET_DIR__/scripts/present_usb.sh --boot
+# Let the 90 s watchdog catch a hang just after USB presentation.
+ExecStartPost=-/usr/bin/systemd-run --no-block --on-active=95s --timer-property=AccuracySec=1s /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py stable
 RemainAfterExit=yes
 User=root
 
