@@ -15,6 +15,10 @@
 - [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) adds **Previous Session** to System Health. TeslaUSB records shutdown separately from startup stability. Install the updated service units with the scripts. USB presentation and the web app require a durable session record.
 - The local archive worker recovers unfinished claims on restart regardless of their age. It keeps incomplete copies in `.staging/recovered/` and waits for unavailable drives. The old stale-claim age setting no longer applies. See [Check the previous session](readme.md#check-the-previous-session).
 
+### Map event counts
+
+[#35](https://github.com/unstatusthequo/TeslaUSB/issues/35) fixes inflated clip counts for Saved and Sentry events. The map counts a timestamp only when at least one camera has a supported video file. It ignores timestamped sidecars, directories, and unknown camera names. The grid video stays separate.
+
 ### Event downloads
 
 - [#6](https://github.com/unstatusthequo/TeslaUSB/issues/6) fixes incomplete SavedClips and SentryClips downloads. **Download ZIP** now includes every supported video in the event folder. The old export kept one file per camera and omitted 12 of 18 files in a three-minute, six-camera test.

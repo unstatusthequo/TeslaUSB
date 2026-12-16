@@ -20,6 +20,7 @@ from config import (
     MNT_DIR,
     RO_MNT_DIR,
     VIDEO_EXTENSIONS,
+    CAMERA_ANGLES,
     empty_camera_videos,
     empty_encrypted_flags,
 )
@@ -265,12 +266,23 @@ def _parse_event_folder_lightweight(event_path, event_name):
         return None
 
 
+def _iter_event_videos(event_path):
+    with os.scandir(event_path) as entries:
+        for entry in entries:
+            name = entry.name.lower()
+            if not name.endswith(VIDEO_EXTENSIONS) or not entry.is_file(follow_symlinks=False):
+                continue
+
+            session = parse_session_from_filename(name)
+            camera = session['camera'] if session else os.path.splitext(name)[0]
+            if camera not in CAMERA_ANGLES:
+                camera = None
+            yield entry, camera, session['session'] if session else None
+
+
 def _parse_clips_from_event(event_path):
     """
-    Parse all video clips from a SavedClips event folder and group by timestamp.
-
-    SavedClips events contain multiple 1-minute clips over time, each with all camera angles.
-    For example: 2025-12-23_18-15-46-front.mp4, 2025-12-23_18-15-46-back.mp4, etc.
+    Group available camera angles by recording timestamp in a Saved or Sentry event.
 
     Args:
         event_path: Full path to the event folder
@@ -286,49 +298,31 @@ def _parse_clips_from_event(event_path):
     clips_by_timestamp = {}
 
     try:
-        with os.scandir(event_path) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.lower().endswith(VIDEO_EXTENSIONS):
-                    # Skip event.mp4 grid view
-                    if entry.name.lower() == 'event.mp4':
-                        continue
+        for entry, camera, timestamp_str in _iter_event_videos(event_path):
+            if not camera or not timestamp_str:
+                continue
 
-                # Parse filename: YYYY-MM-DD_HH-MM-SS-camera.mp4
-                parts = entry.name.rsplit('-', 1)  # Split from right to get camera
-                if len(parts) != 2:
+            if timestamp_str not in clips_by_timestamp:
+                try:
+                    dt = datetime.strptime(timestamp_str, '%Y-%m-%d_%H-%M-%S')
+                    timestamp = dt.timestamp()
+                except ValueError:
                     continue
+                clips_by_timestamp[timestamp_str] = {
+                    'timestamp_str': timestamp_str,
+                    'timestamp': timestamp,
+                    'camera_videos': empty_camera_videos(),
+                    'encrypted_videos': empty_encrypted_flags(),
+                }
 
-                timestamp_str = parts[0]  # "2025-12-23_18-15-46"
-                camera_with_ext = parts[1]  # "front.mp4"
-                camera = camera_with_ext.rsplit('.', 1)[0]  # "front"
-
-                # Create clip entry if not exists
-                if timestamp_str not in clips_by_timestamp:
-                    # Parse timestamp to datetime for sorting
-                    try:
-                        dt = datetime.strptime(timestamp_str, '%Y-%m-%d_%H-%M-%S')
-                        clips_by_timestamp[timestamp_str] = {
-                            'timestamp_str': timestamp_str,
-                            'timestamp': dt.timestamp(),
-                            'camera_videos': empty_camera_videos(),
-                            'encrypted_videos': empty_encrypted_flags(),
-                        }
-                    except ValueError:
-                        continue
-
-                # Add camera video to clip and check if encrypted
-                if camera in clips_by_timestamp[timestamp_str]['camera_videos']:
-                    clips_by_timestamp[timestamp_str]['camera_videos'][camera] = entry.name
-                    # Check if video has valid MP4 headers
-                    if not is_valid_mp4(entry.path):
-                        clips_by_timestamp[timestamp_str]['encrypted_videos'][camera] = True
-
+            clip = clips_by_timestamp[timestamp_str]
+            clip['camera_videos'][camera] = entry.name
+            if not is_valid_mp4(entry.path):
+                clip['encrypted_videos'][camera] = True
     except OSError:
         return []
 
-    # Convert to sorted list (oldest to newest)
-    clips_list = sorted(clips_by_timestamp.values(), key=lambda x: x['timestamp'])
-    return clips_list
+    return sorted(clips_by_timestamp.values(), key=lambda clip: clip['timestamp'])
 
 
 def _parse_event_folder(event_path, event_name):
@@ -368,43 +362,26 @@ def _parse_event_folder(event_path, event_name):
         total_size = 0
         latest_timestamp = 0
 
-        with os.scandir(event_path) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.lower().endswith(VIDEO_EXTENSIONS):
-                    try:
-                        stat_info = entry.stat()
-                        total_size += stat_info.st_size
-                        latest_timestamp = max(latest_timestamp, stat_info.st_mtime)
+        valid_timestamps = {clip['timestamp_str'] for clip in clips}
+        for entry, camera, timestamp_str in _iter_event_videos(event_path):
+            try:
+                stat_info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            total_size += stat_info.st_size
+            latest_timestamp = max(latest_timestamp, stat_info.st_mtime)
 
-                        # Categorize video by camera angle (use first found for compatibility)
-                        name_lower = entry.name.lower()
-                        camera_key = None
-                        if name_lower == 'event.mp4':
-                            camera_videos['event'] = entry.name
-                        elif 'front' in name_lower and camera_videos['front'] is None:
-                            camera_videos['front'] = entry.name
-                            camera_key = 'front'
-                        elif 'back' in name_lower and camera_videos['back'] is None:
-                            camera_videos['back'] = entry.name
-                            camera_key = 'back'
-                        elif 'left_repeater' in name_lower and camera_videos['left_repeater'] is None:
-                            camera_videos['left_repeater'] = entry.name
-                            camera_key = 'left_repeater'
-                        elif 'right_repeater' in name_lower and camera_videos['right_repeater'] is None:
-                            camera_videos['right_repeater'] = entry.name
-                            camera_key = 'right_repeater'
-                        elif 'left_pillar' in name_lower and camera_videos['left_pillar'] is None:
-                            camera_videos['left_pillar'] = entry.name
-                            camera_key = 'left_pillar'
-                        elif 'right_pillar' in name_lower and camera_videos['right_pillar'] is None:
-                            camera_videos['right_pillar'] = entry.name
-                            camera_key = 'right_pillar'
+            if entry.name.lower() == 'event.mp4':
+                camera_videos['event'] = entry.name
+                continue
+            if not camera or camera_videos[camera] is not None:
+                continue
+            if timestamp_str and timestamp_str not in valid_timestamps:
+                continue
 
-                        # Check if video has valid MP4 headers
-                        if camera_key and not is_valid_mp4(entry.path):
-                            encrypted_videos[camera_key] = True
-                    except OSError:
-                        continue
+            camera_videos[camera] = entry.name
+            if not is_valid_mp4(entry.path):
+                encrypted_videos[camera] = True
 
         # If no videos found, not a valid event
         if not any(camera_videos.values()) and not clips:

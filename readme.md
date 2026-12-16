@@ -14,6 +14,8 @@ If your checkout uses port 5000 and has no `config.yaml`, use the [guide for the
 
 ![Map with a trip route and an event preview](docs/screenshots/map-event-popup.png)
 
+On the map, each Saved or Sentry event shows one clip per recording timestamp. Camera angles with the same timestamp count together, even if some angles are missing. The grid video (`event.mp4`) and metadata files add no clips.
+
 ## Download an event
 
 On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.
