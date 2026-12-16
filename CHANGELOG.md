@@ -33,6 +33,10 @@ To rerun the archive regressions in a Linux test environment with the project de
 python -m pytest -q tests/test_archive_worker.py tests/test_pipeline_queue_dualwrite.py
 ```
 
+### Boot recovery
+
+[#37](https://github.com/unstatusthequo/TeslaUSB/issues/37) keeps USB available across short sessions that reach the 95-second stability mark after presentation. Restarting a service within one Linux boot no longer adds an attempt. Three unresolved starts in ten minutes still trigger recovery. The [boot tests](tests/test_safe_mode.py) cover both paths, clock changes and recovery on the next boot.
+
 ### Before a release
 
 - Verify the rights to distribute the inherited code and assets. See the [third-party notices](THIRD_PARTY_NOTICES.md).

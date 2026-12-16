@@ -2,7 +2,6 @@
 Description=USB Gadget Web Control Interface
 After=network.target teslausb-safe-mode.service
 Wants=network.target
-# Skip in safe mode (3+ reboots in 10 min)
 ConditionPathExists=!/run/teslausb-safe-mode
 StartLimitBurst=5
 StartLimitIntervalSec=300

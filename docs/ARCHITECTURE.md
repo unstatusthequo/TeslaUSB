@@ -166,7 +166,11 @@ The Pi-side services that drive everything:
 | `watchdog.service`                   | Userspace ping for the hardware watchdog (90 s timeout)            |
 | `network-optimizations.service`      | Power-save off for WiFi (roaming responsiveness)                   |
 | `teslausb-deferred-tasks.service`    | Post-boot cleanup + random chime selection (runs after gadget bind) |
-| `teslausb-safe-mode.service`         | Detects 3+ reboots in 10 minutes; skips TeslaUSB services if so    |
+| `teslausb-safe-mode.service`         | Gates USB and the web app on the third unresolved boot in ten minutes |
+
+The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID in `/var/lib/teslausb/boot_count`. It discards legacy counters that also counted successful sessions. A successful USB start schedules a stability mark 95 seconds later. This covers the configured 90-second watchdog interval without delaying USB. A second timer marks the boot stable after ten minutes even in recovery. Both marks apply to the next boot. The current recovery flag lives in `/run`.
+
+Power loss before the first mark can resemble a failed startup. A reset after that mark can resemble a normal power cycle. Neither timer records shutdown cause or verifies camera activity.
 
 Notice that **`gadget_web.service` owns every background worker**.
 The archive worker, indexing worker, cloud-archive worker, file
