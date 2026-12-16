@@ -189,7 +189,7 @@ def _parse_event_folder_lightweight(event_path, event_name):
 
     Skips expensive operations like:
     - is_valid_mp4() checks (encryption detection)
-    - Full clip parsing (_parse_clips_from_event)
+    - Full clip parsing
 
     These are only needed when viewing the actual event, not listing.
 
@@ -280,49 +280,13 @@ def _iter_event_videos(event_path):
             yield entry, camera, session['session'] if session else None
 
 
-def _parse_clips_from_event(event_path):
-    """
-    Group available camera angles by recording timestamp in a Saved or Sentry event.
-
-    Args:
-        event_path: Full path to the event folder
-
-    Returns:
-        list: Sorted list of clip dictionaries (oldest to newest), each containing:
-              - timestamp_str: Clip timestamp (e.g., "2025-12-23_18-15-46")
-              - timestamp: Unix timestamp
-              - camera_videos: Dict mapping camera angles to filenames
-              - encrypted_videos: Dict mapping camera angles to True if encrypted
-              Empty list if no clips found.
-    """
-    clips_by_timestamp = {}
-
-    try:
-        for entry, camera, timestamp_str in _iter_event_videos(event_path):
-            if not camera or not timestamp_str:
-                continue
-
-            if timestamp_str not in clips_by_timestamp:
-                try:
-                    dt = datetime.strptime(timestamp_str, '%Y-%m-%d_%H-%M-%S')
-                    timestamp = dt.timestamp()
-                except ValueError:
-                    continue
-                clips_by_timestamp[timestamp_str] = {
-                    'timestamp_str': timestamp_str,
-                    'timestamp': timestamp,
-                    'camera_videos': empty_camera_videos(),
-                    'encrypted_videos': empty_encrypted_flags(),
-                }
-
-            clip = clips_by_timestamp[timestamp_str]
-            clip['camera_videos'][camera] = entry.name
-            if not is_valid_mp4(entry.path):
-                clip['encrypted_videos'][camera] = True
-    except OSError:
-        return []
-
-    return sorted(clips_by_timestamp.values(), key=lambda clip: clip['timestamp'])
+def _new_event_clip(timestamp_str):
+    return {
+        'timestamp_str': timestamp_str,
+        'timestamp': datetime.strptime(timestamp_str, '%Y-%m-%d_%H-%M-%S').timestamp(),
+        'camera_videos': empty_camera_videos(),
+        'encrypted_videos': empty_encrypted_flags(),
+    }
 
 
 def _parse_event_folder(event_path, event_name):
@@ -348,21 +312,13 @@ def _parse_event_folder(event_path, event_name):
             except (OSError, json.JSONDecodeError):
                 pass
 
-        # Parse clips from event folder (for SavedClips with multiple timestamps)
-        clips = _parse_clips_from_event(event_path)
-
-        # Scan for video files and categorize by camera angle
-        # For backward compatibility, also get first/default clip videos
+        clips_by_timestamp = {}
         camera_videos = empty_camera_videos()
-        camera_videos['event'] = None  # Grid view video (extra key for events)
-
-        # Track encrypted/invalid videos (Tesla encrypts some camera angles)
+        camera_videos['event'] = None
         encrypted_videos = empty_encrypted_flags()
-
         total_size = 0
         latest_timestamp = 0
 
-        valid_timestamps = {clip['timestamp_str'] for clip in clips}
         for entry, camera, timestamp_str in _iter_event_videos(event_path):
             try:
                 stat_info = entry.stat(follow_symlinks=False)
@@ -374,18 +330,29 @@ def _parse_event_folder(event_path, event_name):
             if entry.name.lower() == 'event.mp4':
                 camera_videos['event'] = entry.name
                 continue
-            if not camera or camera_videos[camera] is not None:
-                continue
-            if timestamp_str and timestamp_str not in valid_timestamps:
+            if not camera:
                 continue
 
-            camera_videos[camera] = entry.name
-            if not is_valid_mp4(entry.path):
-                encrypted_videos[camera] = True
+            clip = None
+            if timestamp_str:
+                if timestamp_str not in clips_by_timestamp:
+                    try:
+                        clips_by_timestamp[timestamp_str] = _new_event_clip(timestamp_str)
+                    except ValueError:
+                        continue
+                clip = clips_by_timestamp[timestamp_str]
 
-        # If no videos found, not a valid event
-        if not any(camera_videos.values()) and not clips:
+            encrypted = not is_valid_mp4(entry.path)
+            if camera_videos[camera] is None:
+                camera_videos[camera] = entry.name
+                encrypted_videos[camera] = encrypted
+            if clip is not None:
+                clip['camera_videos'][camera] = entry.name
+                clip['encrypted_videos'][camera] = encrypted
+
+        if not any(camera_videos.values()):
             return None
+        clips = sorted(clips_by_timestamp.values(), key=lambda item: item['timestamp'])
 
         # Parse timestamp from event name (format: YYYY-MM-DD_HH-MM-SS)
         event_timestamp = None
