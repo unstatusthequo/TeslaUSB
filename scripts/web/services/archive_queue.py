@@ -567,13 +567,14 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
                 placeholders = ','.join('?' for _ in paths)
                 cur = conn.execute(
                     f"SELECT id, source_path FROM archive_queue "
-                    f"WHERE source_path IN ({placeholders})",
+                    f"WHERE status='pending' AND source_path IN ({placeholders})",
                     paths,
                 )
                 for row in cur.fetchall():
                     legacy_id_map[row['source_path']] = int(row['id'])
         if inserted_count:
-            _dual_write_pipeline_archive_many(db_path, rows, legacy_id_map)
+            pending = [row for row in rows if row[0] in legacy_id_map]
+            _dual_write_pipeline_archive_many(db_path, pending, legacy_id_map)
         return inserted_count
     except sqlite3.Error as e:
         logger.warning("enqueue_many_for_archive failed: %s", e)
@@ -1350,6 +1351,7 @@ def claim_next_for_worker(claimed_by: str, *,
 
 
 def claim_specific_pending(row_id: int, claimed_by: str, *,
+                           source_path: Optional[str] = None,
                            db_path: Optional[str] = None
                            ) -> Optional[Dict]:
     """Claim a SPECIFIC pending row by primary key, if it is pending.
@@ -1381,6 +1383,7 @@ def claim_specific_pending(row_id: int, claimed_by: str, *,
     Args:
         row_id: ``archive_queue.id`` to claim.
         claimed_by: Stamped into ``claimed_by`` for diagnostics.
+        source_path: Require this path when claiming through a pipeline mirror.
         db_path: Override the default ``geodata.db`` path.
 
     Returns:
@@ -1404,9 +1407,10 @@ def claim_specific_pending(row_id: int, claimed_by: str, *,
                            claimed_at = ?,
                            claimed_by = ?
                      WHERE id = ? AND status = 'pending'
+                       AND (? IS NULL OR source_path = ?)
                     RETURNING *
                     """,
-                    (claimed_at, claimed_by, int(row_id)),
+                    (claimed_at, claimed_by, int(row_id), source_path, source_path),
                 )
                 row = cur.fetchone()
                 if row is not None:
@@ -1418,7 +1422,8 @@ def claim_specific_pending(row_id: int, claimed_by: str, *,
                     "SELECT * FROM archive_queue WHERE id = ?",
                     (int(row_id),),
                 ).fetchone()
-                if row is None or row['status'] != 'pending':
+                if (row is None or row['status'] != 'pending'
+                        or (source_path is not None and row['source_path'] != source_path)):
                     return None
                 cur = conn.execute(
                     """
@@ -1984,42 +1989,62 @@ def get_last_copied_at(db_path: Optional[str] = None) -> Optional[str]:
                 pass
 
 
-def recover_stale_claims(*,
-                         max_age_seconds: float = 600.0,
-                         db_path: Optional[str] = None) -> int:
-    """Reset ``claimed`` rows older than ``max_age_seconds`` to pending.
-
-    Run once on worker start so a hard crash mid-copy (gadget_web killed
-    during a quick_edit, OOM, power cut) doesn't leave rows stuck in
-    ``claimed`` forever. Returns the count of rows recovered.
-    """
-    db_path = _resolve_db_path(db_path)
-    conn = None
-    try:
-        conn = _open_archive_conn(db_path)
-        # Compare ISO-8601 strings lexicographically — works
-        # because they're all UTC and same format.
-        cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
-        cutoff_iso = datetime.fromtimestamp(
-            cutoff, tz=timezone.utc).isoformat()
-        cur = conn.execute(
-            """
+def recover_archive_claims(db_path: str) -> Dict[str, int]:
+    """Reconcile both readers before the sole archive worker takes a claim."""
+    with _atomic_archive_op(db_path) as conn:
+        requeued = conn.execute("""
             UPDATE archive_queue
-               SET status = 'pending',
-                   claimed_at = NULL,
-                   claimed_by = NULL
-             WHERE status = 'claimed'
-               AND (claimed_at IS NULL OR claimed_at < ?)
-            """,
-            (cutoff_iso,),
-        )
-        return cur.rowcount or 0
-    except sqlite3.Error as e:
-        logger.warning("recover_stale_claims failed: %s", e)
-        return 0
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+               SET status='pending', claimed_by=NULL, claimed_at=NULL
+             WHERE status='claimed'
+        """).rowcount
+        # A cleared archive row can leave a mirror behind. SQLite can
+        # reuse its ID for a different clip, and retries reuse the path.
+        obsolete = conn.execute("""
+            DELETE FROM pipeline_queue AS p
+             WHERE p.legacy_table='archive_queue'
+               AND p.stage IN ('archive_pending', 'archive_done')
+               AND NOT EXISTS (
+                   SELECT 1 FROM archive_queue AS a
+                    WHERE a.id=p.legacy_id AND a.source_path=p.source_path
+                      AND (p.stage='archive_pending' OR a.status!='pending')
+               )
+        """).rowcount
+        # A mixed rescan could leave both stages for one clip. The
+        # terminal archive row is authoritative for the unique done slot.
+        completed = conn.execute("""
+            UPDATE OR REPLACE pipeline_queue AS p
+               SET stage='archive_done',
+                   status=CASE a.status WHEN 'copied' THEN 'done' ELSE a.status END,
+                   dest_path=a.dest_path, last_error=a.last_error,
+                   completed_at=strftime('%s', COALESCE(a.copied_at, a.claimed_at)) + 0,
+                   claimed_by=NULL, claimed_at=NULL
+              FROM archive_queue AS a
+             WHERE p.stage='archive_pending' AND p.legacy_table='archive_queue'
+               AND p.legacy_id=a.id AND p.source_path=a.source_path
+               AND a.status IN ('copied', 'source_gone', 'skipped_stationary', 'dead_letter')
+        """).rowcount
+        released = conn.execute("""
+            UPDATE pipeline_queue AS p
+               SET status='pending', claimed_by=NULL, claimed_at=NULL
+              FROM archive_queue AS a
+             WHERE p.stage='archive_pending' AND p.legacy_table='archive_queue'
+               AND a.id=p.legacy_id AND a.status='pending'
+               AND (p.status!='pending' OR p.claimed_by IS NOT NULL OR p.claimed_at IS NOT NULL)
+        """).rowcount
+        restored = conn.execute("""
+            INSERT INTO pipeline_queue
+                (source_path, stage, priority, attempts, last_error, enqueued_at,
+                 payload_json, legacy_id, legacy_table)
+            SELECT source_path, 'archive_pending', priority, attempts, last_error,
+                   COALESCE(strftime('%s', enqueued_at) + 0, 0),
+                   json_object('expected_size', expected_size, 'expected_mtime', expected_mtime),
+                   id, 'archive_queue'
+              FROM archive_queue AS a
+             WHERE status='pending' AND NOT EXISTS (
+                 SELECT 1 FROM pipeline_queue AS p
+                  WHERE p.source_path=a.source_path AND p.stage='archive_pending'
+                    AND p.legacy_table='archive_queue'
+             )
+        """).rowcount
+    return dict(requeued=requeued, mirrors_completed=completed,
+                mirrors_released=released, mirrors_restored=restored, mirrors_removed=obsolete)

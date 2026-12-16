@@ -268,7 +268,6 @@ class TestTunableSchema:
         keys = {t['key'] for t in _build_tunables()}
         required_keys = {
             'archive_queue.stable_write_age_seconds',
-            'archive_queue.stale_claim_max_age_seconds',
             'archive_queue.inter_file_sleep_seconds',
             'archive_queue.load_pause_threshold',
             'archive_queue.load_pause_seconds',
@@ -277,6 +276,7 @@ class TestTunableSchema:
             'mapping.index_too_new_seconds',
             'mapping.event_detection.speed_limit_mps',
         }
+        assert 'archive_queue.stale_claim_max_age_seconds' not in keys
         missing = required_keys - keys
         assert not missing, f"Phase 5.9 spec violation: missing {missing}"
 

@@ -2163,6 +2163,7 @@ if (document.getElementById('fsck-status-container')) {
     var SUBSYSTEMS = [
         { key: 'indexer',         label: 'Video Indexer' },
         { key: 'archive',         label: 'Local Archive' },
+        { key: 'session',         label: 'Previous Session' },
         { key: 'cloud',           label: 'Cloud Sync' },
         { key: 'disk',            label: 'SD Card' },
         { key: 'wifi',            label: 'WiFi' },
@@ -2203,7 +2204,8 @@ if (document.getElementById('fsck-status-container')) {
                     escapeText(sub.label) + '</div>';
             html += '<div style="color:var(--text-secondary); ' +
                     'overflow:hidden; text-overflow:ellipsis; ' +
-                    'white-space:nowrap;">' + msg + '</div>';
+                    (sub.key === 'session' ? 'white-space:normal;">' : 'white-space:nowrap;">') +
+                    msg + '</div>';
         }
         rowsBox.innerHTML = html;
     }

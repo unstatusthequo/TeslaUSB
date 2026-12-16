@@ -676,9 +676,6 @@ disable_install_swap() {
 stop_nonessential_services() {
   # Stop heavy memory users during package install (keep WiFi up)
   echo "Stopping memory-intensive services..."
-  systemctl is-active gadget_web.service >/dev/null 2>&1 && systemctl stop gadget_web.service 2>/dev/null || true
-  systemctl is-active chime_scheduler.service >/dev/null 2>&1 && systemctl stop chime_scheduler.service 2>/dev/null || true
-  systemctl is-active chime_scheduler.timer >/dev/null 2>&1 && systemctl stop chime_scheduler.timer 2>/dev/null || true
   systemctl is-active smbd >/dev/null 2>&1 && systemctl stop smbd 2>/dev/null || true
   systemctl is-active nmbd >/dev/null 2>&1 && systemctl stop nmbd 2>/dev/null || true
   systemctl is-active cups.service >/dev/null 2>&1 && systemctl stop cups.service 2>/dev/null || true
@@ -693,8 +690,6 @@ start_nonessential_services() {
   echo "Restarting services..."
   systemctl is-enabled smbd >/dev/null 2>&1 && systemctl start smbd 2>/dev/null || true
   systemctl is-enabled nmbd >/dev/null 2>&1 && systemctl start nmbd 2>/dev/null || true
-  systemctl is-enabled chime_scheduler.timer >/dev/null 2>&1 && systemctl start chime_scheduler.timer 2>/dev/null || true
-  systemctl is-enabled gadget_web.service >/dev/null 2>&1 && systemctl start gadget_web.service 2>/dev/null || true
   # Only restart if enabled (don't re-enable lightdm if we just disabled it)
   systemctl is-enabled lightdm.service >/dev/null 2>&1 && systemctl start lightdm.service 2>/dev/null || true
   systemctl is-enabled cups.service >/dev/null 2>&1 && systemctl start cups.service 2>/dev/null || true
@@ -801,6 +796,33 @@ cleanup_old_services
 
 # Optimize memory before package installation (critical for Pi Zero/2W)
 optimize_memory_for_setup
+
+# Legacy units can run the updated scripts before the session unit exists.
+for unit in chime_scheduler.timer chime_scheduler.service gadget_web.service; do
+  if systemctl is-active --quiet "$unit"; then
+    systemctl stop "$unit"
+  fi
+done
+
+# Install the session dependencies together so an interrupted package
+# upgrade can still boot with the updated presentation script.
+TEMPLATES_DIR="$SCRIPT_DIR/templates"
+
+configure_service() {
+  local template_file="$1"
+  local output_file="$2"
+
+  sed -e "s|__GADGET_DIR__|$GADGET_DIR|g" \
+      -e "s|__MNT_DIR__|$MNT_DIR|g" \
+      -e "s|__TARGET_USER__|$TARGET_USER|g" \
+      "$template_file" > "$output_file"
+}
+
+for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler; do
+  configure_service "$TEMPLATES_DIR/$unit.service" "/etc/systemd/system/$unit.service"
+done
+systemctl daemon-reload
+systemctl enable --now teslausb-session.service
 
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -1348,7 +1370,6 @@ fi
 
 # ===== Configure scripts (no copying - run in place) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TEMPLATES_DIR="$SCRIPT_DIR/templates"
 SCRIPTS_DIR="$SCRIPT_DIR/scripts"
 
 echo "Verifying scripts directory structure..."
@@ -1466,25 +1487,6 @@ fi
 # ===== Systemd services =====
 echo "Installing systemd services..."
 
-# Helper function to process systemd service templates
-configure_service() {
-  local template_file="$1"
-  local output_file="$2"
-
-  sed -e "s|__GADGET_DIR__|$GADGET_DIR|g" \
-      -e "s|__MNT_DIR__|$MNT_DIR|g" \
-      -e "s|__TARGET_USER__|$TARGET_USER|g" \
-      "$template_file" > "$output_file"
-}
-
-# Web UI service
-SERVICE_FILE="/etc/systemd/system/gadget_web.service"
-configure_service "$TEMPLATES_DIR/gadget_web.service" "$SERVICE_FILE"
-
-# Auto-present service
-AUTO_SERVICE="/etc/systemd/system/present_usb_on_boot.service"
-configure_service "$TEMPLATES_DIR/present_usb_on_boot.service" "$AUTO_SERVICE"
-
 # Safe-mode boot detection service
 SAFE_MODE_SERVICE="/etc/systemd/system/teslausb-safe-mode.service"
 configure_service "$TEMPLATES_DIR/teslausb-safe-mode.service" "$SAFE_MODE_SERVICE"
@@ -1502,10 +1504,6 @@ for sshd_name in ssh sshd; do
     echo "  Installed SSH protection drop-in for ${sshd_name}.service"
   fi
 done
-
-# Chime scheduler service
-CHIME_SCHEDULER_SERVICE="/etc/systemd/system/chime_scheduler.service"
-configure_service "$TEMPLATES_DIR/chime_scheduler.service" "$CHIME_SCHEDULER_SERVICE"
 
 # Chime scheduler timer
 CHIME_SCHEDULER_TIMER="/etc/systemd/system/chime_scheduler.timer"
@@ -1575,9 +1573,6 @@ systemctl enable --now wifi-monitor.service || systemctl restart wifi-monitor.se
 
 # Enable network optimizations service (applies runtime settings at each boot)
 systemctl enable network-optimizations.service || true
-
-# Ensure the web service picks up the latest code changes
-systemctl restart gadget_web.service || true
 
 # Create tmpfs directory for temporary rclone config (never persisted to SD card)
 mkdir -p /run/teslausb

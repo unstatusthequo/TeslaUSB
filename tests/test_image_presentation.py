@@ -30,6 +30,8 @@ def present(tmp_path):
             helper.read_text().replace('/run/teslausb-', f'{tmp_path}/teslausb-'))
     shutil.copy(ROOT / 'scripts/config.sh', scripts)
     script = (ROOT / 'scripts/present_usb.sh').read_text()
+    (tmp_path / 'session').mkdir()
+    script = script.replace('/var/lib/teslausb', str(tmp_path / 'session'))
     script = script.replace('/sys/kernel/config', f'{tmp_path}/sys/kernel/config')
     script = script.replace('/sys/class/udc', f'{tmp_path}/sys/class/udc')
     script = script.replace('/mnt/gadget', f'{tmp_path}/mnt')
@@ -227,3 +229,43 @@ def test_missing_optional_music_does_not_prevent_recording(present, tmp_path):
     trace, _ = present('--boot', music=True)
     assert trace == ['-n', '-n', 'bind']
     assert len(report(tmp_path)['checks']) == 2
+
+
+@pytest.mark.parametrize('prior,expected', [
+    ('orderly', 'orderly'), ('active', 'interrupted'), ('missing', 'unknown'),
+    ('invalid', 'unknown'), ('foreign', 'unknown'),
+])
+def test_session_decision_at_presentation(present, tmp_path, prior, expected):
+    helpers = tmp_path / 'scripts/web/helpers'
+    session = helpers / 'session.py'
+    state = tmp_path / 'session'
+    record = state / 'session.json'
+    source = (ROOT / 'scripts/web/helpers/session.py').read_text()
+    session.write_text(source.replace('/var/lib/teslausb', str(state)))
+    if prior in ('active', 'orderly', 'foreign'):
+        record.write_text(json.dumps(dict(
+            version=1, boot_id='00000000-0000-0000-0000-000000000001',
+            previous='orderly', phase='active' if prior == 'foreign' else prior,
+            observed_at=1, time_confidence='unverified',
+        )))
+    if prior != 'foreign':
+        subprocess.run([sys.executable, session, 'begin'], check=True, timeout=5)
+    if prior == 'invalid':
+        record.write_text('{')
+    before = record.read_bytes()
+    trace, _ = present('--boot')
+    assert record.read_bytes() == before
+    result = report(tmp_path)
+    assert result['previous'] == expected
+    assert trace == (['bind'] if expected == 'orderly' else ['-n', '-n', 'bind'])
+    assert all(c['reason'] == expected for c in result['checks'])
+    assert all(c['outcome'] == ('skipped' if expected == 'orderly' else 'errors')
+               for c in result['checks'])
+
+
+def test_inactive_session_stops_before_validation_and_bind(present, tmp_path):
+    command(tmp_path / 'systemctl', 'exit 3')
+    trace, output = present('--boot', rc=1)
+    assert 'No active TeslaUSB session' in output
+    assert not trace
+    assert not (tmp_path / 'teslausb-image-checks.json').exists()

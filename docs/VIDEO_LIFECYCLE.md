@@ -202,7 +202,7 @@ runs only against files in `~/ArchivedClips/`.
 
 | Trigger                         | When                                               |
 |----------------------------------|---------------------------------------------------|
-| Boot catch-up scan              | Once at gadget_web start                           |
+| Periodic scan | At startup and every rescan interval on the read-only recording path, even if the drive appears late |
 | File watcher callback            | Every new `.mp4` on the RO USB mount               |
 | Manual trigger                   | UI "Archive Now" button                            |
 
@@ -285,9 +285,12 @@ the indexer.
 
 - **Pause and resume** keeps progress while the same worker runs.
 - **Changed or missing partial** causes a fresh copy. A changed source
-  invalidates the saved prefix. A missing source becomes `source_gone`.
+  invalidates the saved prefix. A missing source becomes `source_gone`
+  only when the recording drive is available.
 - **Worker stop or restart** loses the in-memory checkpoint. Startup
-  removes orphan partials. Pending work starts over from the source.
+  moves unfinished copies to separate directories under
+  `.staging/recovered/`. The worker reconciles local claims in both
+  queues before it copies again. Pending work starts over from the source.
 - **Low space** defers a clip if its remaining bytes would consume the
   critical reserve. Smaller clips can still run. If free space itself
   falls below the reserve, the worker discards the checkpoint and
@@ -324,7 +327,8 @@ the indexer.
 
 | Condition                                          | Outcome                                                              |
 |----------------------------------------------------|----------------------------------------------------------------------|
-| Source file no longer exists when claimed          | `source_gone` (terminal) — Tesla rotated it out before we got to it |
+| Recording drive unavailable | Release the claim and retry later |
+| Source missing on the mounted drive | Mark the clip `source_gone` and report it in System Health |
 | RecentClip classified as stationary                | `skipped_stationary` (terminal)        |
 | Copy completes successfully                        | `copied` (terminal) — enqueue for indexing                           |
 | Copy yields or the clip cannot fit above the reserve | Defer the clip without charging an archive failure attempt         |
