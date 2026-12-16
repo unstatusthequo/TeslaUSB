@@ -2,7 +2,6 @@
 
 from flask import Blueprint, jsonify, request
 
-from services.mode_service import current_mode
 from services import fsck_service
 
 fsck_bp = Blueprint('fsck', __name__, url_prefix='/fsck')
@@ -10,46 +9,12 @@ fsck_bp = Blueprint('fsck', __name__, url_prefix='/fsck')
 
 @fsck_bp.route("/api/start", methods=['POST'])
 def start_check():
-    """
-    Start filesystem check on a partition.
-
-    POST body:
-    {
-        "partition": 1, 2, or 3,
-        "mode": "quick" or "repair"
-    }
-    """
-    try:
-        data = request.get_json()
-        partition = data.get('partition')
-        mode = data.get('mode', 'quick')
-
-        # Validate partition
-        if partition not in [1, 2, 3]:
-            return jsonify({
-                'success': False,
-                'message': 'Invalid partition. Must be 1, 2, or 3'
-            }), 400
-
-        # Start fsck
-        success, message = fsck_service.start_fsck(partition, mode)
-
-        if success:
-            return jsonify({
-                'success': True,
-                'message': message
-            })
-        else:
-            return jsonify({
-                'success': False,
-                'message': message
-            }), 400
-
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'message': f'Error starting filesystem check: {str(e)}'
-        }), 500
+    """Start a read-only check on a configured image."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='Expected a JSON object.'), 400
+    success, message = fsck_service.start_fsck(data.get('partition'), data.get('mode', 'quick'))
+    return jsonify(success=success, message=message), 200 if success else 400
 
 
 @fsck_bp.route("/api/status")
@@ -102,7 +67,7 @@ def get_history():
 
 @fsck_bp.route("/api/last-check/<int:partition>")
 def get_last_check(partition):
-    """Get last successful check for a partition."""
+    """Get last manual check for a partition."""
     try:
         if partition not in [1, 2, 3]:
             return jsonify({

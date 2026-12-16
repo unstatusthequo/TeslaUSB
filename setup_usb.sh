@@ -1408,7 +1408,6 @@ cat > "$SUDOERS_ENTRY" <<EOF
 $TARGET_USER ALL=(ALL) NOPASSWD: $GADGET_DIR/scripts/present_usb.sh
 $TARGET_USER ALL=(ALL) NOPASSWD: $GADGET_DIR/scripts/edit_usb.sh
 $TARGET_USER ALL=(ALL) NOPASSWD: $GADGET_DIR/scripts/ap_control.sh
-$TARGET_USER ALL=(ALL) NOPASSWD: $GADGET_DIR/scripts/fsck_with_swap.sh
 
 # Allow bash invocation of scripts (fallback when execute bit is missing)
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/bash $GADGET_DIR/scripts/*.sh
@@ -1425,8 +1424,6 @@ $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/fuser
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/mkdir
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/chown
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/rm
-$TARGET_USER ALL=(ALL) NOPASSWD: /usr/sbin/fsck.vfat
-$TARGET_USER ALL=(ALL) NOPASSWD: /usr/sbin/fsck.exfat
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/sbin/blkid
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/tee
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/lsof
