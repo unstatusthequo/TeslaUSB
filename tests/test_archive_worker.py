@@ -18,6 +18,7 @@ real loop.
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import threading
@@ -2455,6 +2456,67 @@ class TestAtomicCopySdioSafeguards:
         # body — first chunk crosses the deadline, abort raises with
         # zero sleep_fn invocations.
         assert sleep_calls == []
+
+
+@pytest.mark.parametrize("change", ["replace_source", "tamper", "unlink", "symlink"])
+def test_resume_rejects_changed_files(
+    db, archive_root, teslacam_root, make_clip, monkeypatch, change,
+):
+    src = Path(make_clip("SavedClips/event.mp4", _build_minimal_mp4(bytes(range(256)))))
+    dest = Path(archive_root) / "SavedClips/event.mp4"
+    dest.parent.mkdir()
+    dest.write_bytes(b"previous archive")
+    assert enqueue_for_archive(str(src), db_path=db)
+    state = archive_worker._CopyState()
+    pause = threading.Event()
+    monkeypatch.setattr(archive_worker, "_pause_event", pause)
+    monkeypatch.setattr(archive_worker, "_stop_event", threading.Event())
+    monkeypatch.setattr(archive_worker, "_disk_fullness_pct", lambda _: 40)
+
+    def turn():
+        row = claim_next_for_worker("test", db_path=db)
+        return archive_worker.process_one_claim(
+            row, db, archive_root, teslacam_root, state=state,
+            chunk_size=128, max_attempts=3, time_budget_seconds=60,
+        )
+
+    pause.set()
+    assert turn() == "pending"
+    assert dest.read_bytes() == b"previous archive"
+    partial, = Path(archive_root).rglob("*.partial")
+    assert 0 < partial.stat().st_size < src.stat().st_size
+    expected = src.read_bytes()
+    if change == "replace_source":
+        expected = _build_minimal_mp4(b"z" * 256)
+        replacement = src.with_suffix(".new")
+        replacement.write_bytes(expected)
+        os.utime(replacement, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+        replacement.replace(src)
+    elif change == "tamper":
+        partial.write_bytes(b"!" * partial.stat().st_size)
+    else:
+        partial.unlink()
+        if change == "symlink":
+            partial.symlink_to(src)
+
+    pause.clear()
+    assert turn() == "copied"
+    assert src.read_bytes() == dest.read_bytes() == expected
+    assert not partial.exists()
+    assert list_queue(db_path=db)[0]["attempts"] == 0
+
+
+def test_failed_sync_preserves_previous_archive(tmp_path):
+    src = tmp_path / "src.mp4"
+    src.write_bytes(_build_minimal_mp4())
+    dest = tmp_path / "dest.mp4"
+    dest.write_bytes(b"previous archive")
+    error = OSError(errno.ENOSPC, "no space left")
+    with patch.object(os, "fsync", side_effect=error), pytest.raises(OSError) as failed:
+        archive_worker._atomic_copy(str(src), str(dest), 128)
+    assert failed.value.errno == errno.ENOSPC
+    assert dest.read_bytes() == b"previous archive"
+    assert not list(tmp_path.rglob("*.partial"))
 
 
 @pytest.mark.parametrize("pipeline", [False, True])
