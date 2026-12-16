@@ -3599,7 +3599,10 @@ function startLazyEventDetails(container) {
                 const clips = data.clip_count != null ? data.clip_count : '?';
                 const cams = data.camera_count != null ? data.camera_count : '?';
                 const sizePart = data.size_mb ? Math.round(data.size_mb) + ' MB' : '';
-                const parts = [clips + ' clips', cams + ' cameras'];
+                const parts = [
+                    `${clips} clip${clips === 1 ? '' : 's'}`,
+                    `${cams} camera${cams === 1 ? '' : 's'}`,
+                ];
                 if (sizePart) parts.push(sizePart);
                 metaEl.textContent = parts.join(' \u00b7 ');
                 metaEl.removeAttribute('data-lazy-meta');
