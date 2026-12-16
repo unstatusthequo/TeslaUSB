@@ -325,6 +325,28 @@ def test_settled_clip_is_preserved_when_both_queued_versions_differ(historical_p
     assert _statuses(pair) == [('pending', 0), ('pending', 0)]
 
 
+def test_settled_clip_that_changes_during_validation_is_not_published(historical_pair, monkeypatch):
+    pair = historical_pair
+    pair.paths[1].write_bytes(_build_minimal_mp4(b'a newer version'))
+    os.utime(pair.paths[1], (1100, 1100))
+    verify = archive_worker._verify_destination_complete
+
+    def replace_while_verifying(path):
+        assert verify(path)
+        pair.paths[1].write_bytes(_build_minimal_mp4(b'changed version'))
+        os.utime(pair.paths[1], (1100, 1100))
+        return True
+
+    def unexpected_index(*args):
+        pytest.fail('published a clip that changed during validation')
+
+    monkeypatch.setattr(archive_worker, '_verify_destination_complete', replace_while_verifying)
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', unexpected_index)
+    assert pair.process() == 'pending'
+    assert not pair.dest.exists()
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
 @pytest.mark.parametrize('missing', [False, True])
 def test_mount_conflict_survives_recovery_with_one_alias(historical_pair, monkeypatch, missing):
     pair = historical_pair

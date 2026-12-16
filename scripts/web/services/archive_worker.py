@@ -1161,7 +1161,7 @@ def _atomic_copy(source_path: str, dest_path: str,
                 try:
                     os.fsync(dst.fileno())
                 except OSError as e:
-                    if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    if verified_source is not None or e.errno not in (errno.EINVAL, errno.ENOTSUP):
                         raise
             staged = _stamp(os.fstat(dst.fileno()))
             if staged.size != written or _stamp(os.fstat(src.fileno())) != source:
