@@ -588,7 +588,7 @@ def run_boot_catchup_once(teslacam_root: str,
 # Lifecycle
 # ---------------------------------------------------------------------------
 
-def start_producer(teslacam_root: str,
+def start_producer(teslacam_root: Optional[str],
                    db_path: Optional[str] = None,
                    *,
                    rescan_interval_seconds: float = _DEFAULT_RESCAN_INTERVAL,
@@ -600,8 +600,8 @@ def start_producer(teslacam_root: str,
     running.
 
     Args:
-        teslacam_root: Absolute path to the TeslaCam RO mount root
-            (typically ``/mnt/gadget/part1-ro/TeslaCam``).
+        teslacam_root: Scan this directory or use the configured
+            read-only recording path, even if it mounts after startup.
         db_path: Override for the queue DB path. ``None`` resolves
             via :data:`config.MAPPING_DB_PATH` inside the queue module.
         rescan_interval_seconds: Seconds between successive scans.
@@ -619,6 +619,9 @@ def start_producer(teslacam_root: str,
             initialization storm that previously triggered hardware
             watchdog reboots on the Pi Zero 2 W.
     """
+    if teslacam_root is None:
+        from config import RO_MNT_DIR
+        teslacam_root = os.path.join(RO_MNT_DIR, 'part1-ro', 'TeslaCam')
     global _thread
     with _state_lock:
         if _thread is not None and _thread.is_alive():

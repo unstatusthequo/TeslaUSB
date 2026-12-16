@@ -1,0 +1,15 @@
+[Unit]
+Description=Track TeslaUSB session shutdown
+After=local-fs.target
+Before=present_usb_on_boot.service gadget_web.service teslausb-deferred-tasks.service chime_scheduler.service smbd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/session.py begin
+ExecStop=/usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/session.py finish
+TimeoutStartSec=30
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

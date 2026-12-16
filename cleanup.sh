@@ -338,6 +338,8 @@ main() {
   cleanup_service "wifi-powersave-off.service" "/etc/systemd/system/wifi-powersave-off.service"
   cleanup_service "wifi-monitor.service" "/etc/systemd/system/wifi-monitor.service"
 
+  cleanup_service "teslausb-session.service" "/etc/systemd/system/teslausb-session.service"
+
   # Stop hostapd and dnsmasq if running
   echo "  Stopping hostapd and dnsmasq..."
   systemctl stop hostapd 2>/dev/null || true

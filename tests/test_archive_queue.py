@@ -814,7 +814,7 @@ class TestDefaultDbPath:
 #
 # These cover the state-transition helpers consumed by ``archive_worker``:
 # claim_next_for_worker, mark_copied, mark_source_gone, release_claim,
-# mark_failed, recover_stale_claims. The worker's own loop is exercised
+# mark_failed, recover_archive_claims. The worker's own loop is exercised
 # in ``test_archive_worker.py``; here we pin the SQL semantics in
 # isolation so a regression in the queue layer surfaces immediately.
 
@@ -825,7 +825,7 @@ from services.archive_queue import (  # noqa: E402
     mark_failed,
     mark_skipped_stationary,
     mark_source_gone,
-    recover_stale_claims,
+    recover_archive_claims,
     release_claim,
 )
 
@@ -1496,46 +1496,18 @@ class TestMarkFailed:
         assert mark_failed(0, 'x', db_path=db) == 'error'
 
 
-class TestRecoverStaleClaims:
-    def test_resets_old_claimed_rows(self, db, sample_file):
-        from datetime import datetime, timedelta, timezone
+class TestRecoverArchiveClaims:
+    @pytest.mark.parametrize('claimed_at', [None, '2000-01-01', '2099-01-01'])
+    def test_restart_releases_claim_once_regardless_of_clock(self, db, sample_file, claimed_at):
         enqueue_for_archive(sample_file, db_path=db)
-        # Hand-roll a stale claim by writing an old timestamp.
-        old_ts = (
-            datetime.now(timezone.utc) - timedelta(seconds=3600)
-        ).isoformat()
-        with sqlite3.connect(db) as c:
-            c.execute(
-                """UPDATE archive_queue
-                      SET status='claimed', claimed_at=?, claimed_by='zombie'""",
-                (old_ts,),
-            )
-        recovered = recover_stale_claims(max_age_seconds=600.0, db_path=db)
-        assert recovered == 1
-        rows = list_queue(db_path=db)
-        assert rows[0]['status'] == 'pending'
-        assert rows[0]['claimed_at'] is None
-
-    def test_leaves_recent_claims_alone(self, db, sample_file):
-        enqueue_for_archive(sample_file, db_path=db)
-        # Fresh claim — within the 600s window.
         claim_next_for_worker('w1', db_path=db)
-        recovered = recover_stale_claims(max_age_seconds=600.0, db_path=db)
-        assert recovered == 0
-        rows = list_queue(db_path=db)
-        assert rows[0]['status'] == 'claimed'
-
-    def test_recovers_null_claimed_at(self, db, sample_file):
-        # Defensive: a row stuck in claimed with NULL claimed_at also
-        # gets recovered (treated as infinitely old).
-        enqueue_for_archive(sample_file, db_path=db)
         with sqlite3.connect(db) as c:
-            c.execute(
-                """UPDATE archive_queue
-                      SET status='claimed', claimed_at=NULL, claimed_by='x'"""
-            )
-        recovered = recover_stale_claims(max_age_seconds=60.0, db_path=db)
-        assert recovered == 1
+            c.execute("UPDATE archive_queue SET claimed_at=?", (claimed_at,))
+        assert recover_archive_claims(db)['requeued'] == 1
+        assert recover_archive_claims(db)['requeued'] == 0
+        row, = list_queue(db_path=db)
+        assert row['status'] == 'pending'
+        assert row['claimed_at'] is row['claimed_by'] is None
 
 
 # ---------------------------------------------------------------------------
@@ -1931,9 +1903,9 @@ class TestOpenFailureCaught:
     def test_mark_failed_returns_error(self, db, patched_open_raises):
         assert mark_failed(1, 'oops', db_path=db) == 'error'
 
-    def test_recover_stale_claims_returns_zero(self, db,
-                                               patched_open_raises):
-        assert recover_stale_claims(db_path=db) == 0
+    def test_recovery_propagates_errors_to_pause_worker(self, db, patched_open_raises):
+        with pytest.raises(sqlite3.OperationalError, match='simulated open failure'):
+            recover_archive_claims(db_path=db)
 
     def test_get_pending_counts_returns_zeros(self, db,
                                               patched_open_raises):

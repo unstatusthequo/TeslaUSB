@@ -1,4 +1,5 @@
 [Unit]
+Requires=teslausb-session.service
 Description=TeslaUSB Chime Scheduler Check
 After=present_usb_on_boot.service teslausb-safe-mode.service
 ConditionPathExists=!/run/teslausb-safe-mode

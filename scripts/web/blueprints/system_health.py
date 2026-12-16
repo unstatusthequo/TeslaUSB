@@ -345,12 +345,22 @@ def _archive_block() -> Dict[str, Any]:
     if dead > 0:
         dead_tail = f' \u00b7 {dead} failed'
 
-    if not running:
+    recovery = worker.get('recovery') or {}
+    if recovery.get('status') == 'blocked':
+        sev = SEV_ERROR
+        if recovery.get('cause') == 'EXDEV':
+            msg = 'Archive recovery blocked. A partial is on another filesystem.'
+        else:
+            msg = 'Archive recovery blocked. Check storage and service logs.'
+    elif not running:
         sev = SEV_ERROR
         msg = 'Worker not running' + queue_tail + dead_tail
     elif wd_sev == SEV_ERROR:
         sev = SEV_ERROR
         msg = (watchdog.get('message') or 'Watchdog error')[:160] + dead_tail
+    elif worker.get('source_unavailable'):
+        sev = SEV_WARN
+        msg = 'TeslaCam unavailable. Waiting to retry queued clips.'
     elif lost_24h > 0:
         # Lost-files dominates dead-letters because lost footage is
         # unrecoverable, whereas a dead-letter row still has the source
@@ -364,6 +374,9 @@ def _archive_block() -> Dict[str, Any]:
         sev = SEV_WARN
         msg = (f'{dead} job{"s" if dead != 1 else ""} need attention '
                '— open Failed Jobs') + queue_tail
+    elif recovery.get('partials'):
+        sev = SEV_WARN
+        msg = f"Incomplete archive copies saved for review ({recovery['partials']})" + queue_tail
     elif paused_effective:
         sev = SEV_WARN
         # Phase 4.5 — render the actual reason instead of an opaque
@@ -395,6 +408,8 @@ def _archive_block() -> Dict[str, Any]:
 
     return {
         'severity': sev,
+        'recovery': recovery,
+        'source_unavailable': worker.get('source_unavailable', False),
         'message': msg,
         'enabled': True,
         'worker_running': running,
@@ -648,6 +663,11 @@ def _build_health() -> Dict[str, Any]:
             worst_msg = block.get('message', '')
             worst_subsystem = name
 
+    from helpers import session
+    previous = session.status()
+    severity = {'interrupted': SEV_WARN, 'orderly': SEV_OK, 'unknown': SEV_UNKNOWN}
+    payload['session'] = dict(previous, severity=severity[previous['result']],
+                              message=previous['reason'])
     payload['overall'] = {
         'severity': worst,
         'message': (

@@ -309,10 +309,13 @@ logs a critical error and refuses to start. Recovery:
 
 ### Stale claims from a crashed worker
 
-Boot recovery resets every claim with `claimed_at` older than the
-stale threshold. `archive_queue.recover_stale_claims()` and
-`indexing_queue_service.recover_stale_claims()` run automatically
-at worker startup. No data loss.
+At startup the local archive worker saves incomplete copies under
+`.staging/recovered/`. Then `archive_queue.recover_archive_claims()`
+returns all unfinished claims to `pending` and repairs their pipeline
+entries in one transaction. A restart leaves retry counts unchanged.
+
+The indexer still uses `indexing_queue_service.recover_stale_claims()`
+to release claims older than its configured threshold.
 
 ### Mid-write power loss
 

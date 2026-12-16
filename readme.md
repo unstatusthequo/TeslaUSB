@@ -24,7 +24,7 @@ The Pi needs temporary space for the ZIP. If the card fills up, free space and r
 
 The Pi presents **TeslaCam**, **LightShow**, and an optional **Music** drive to the car. File notifications, a boot scan, and periodic scans feed a local queue. The worker copies eligible clips to `~/ArchivedClips` by default. Saved and Sentry events have priority. The worker can skip RecentClips that lack GPS data.
 
-A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. Only a complete, validated copy replaces the destination. A pause preserves progress in the same worker. Restarting the service discards that progress and the worker must copy the clip again if the source still exists.
+A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. Only a complete, validated copy replaces the destination. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists.
 
 At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.
 
@@ -35,6 +35,18 @@ At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A
 | Older clips disappear | Check **Settings** > **Storage & Retention**. Cleanup can delete clips early to meet the free-space target. The car can also rotate a source out before the worker finishes. |
 
 **The archive shares the card with the recordings.** Copy important footage to another device. For optional uploads, configure a provider and destination under **Cloud**. Select `ArchivedClips` for the local copies of recent footage. The [cloud guide](docs/CLOUD_ARCHIVE.md) covers rclone providers and folder selection.
+
+## Check the previous session
+
+Open **Settings** > **System Health** > **Previous Session**. An interrupted session means TeslaUSB did not confirm a completed shutdown. A failed service can also cause this result. The cause is unknown. Check recent recordings and copy important footage to separate storage. An orderly stop cannot confirm that the car finished writing a clip or that the filesystem is clean.
+
+The [session service](templates/teslausb-session.service) records one active session per Linux boot before USB presentation and archiving. Missing, invalid, and legacy records give `unknown`. Startup stability uses a separate counter. To read the previous result from the installation directory, run `python3 scripts/web/helpers/session.py previous`.
+
+If TeslaUSB cannot save the new session, USB presentation and the web app stay off. Over SSH, check `sudo journalctl -b -u teslausb-session.service` and `df -h /var/lib/teslausb`. Preserve the card before fixing storage errors. Install the updated scripts and units together with [setup_usb.sh](setup_usb.sh) on a spare card.
+
+After a restart, the archive worker requeues unfinished work without counting a failed copy. It waits for an unavailable drive and reports missing clips once the drive is mounted. Look for incomplete copies in `~/ArchivedClips/.staging/recovered/` under the default configuration. You may need `sudo` to inspect them over SSH. These files can be incomplete or unplayable. They stay on disk until you remove them. Back up important files first. Keep the staging directory and archive on the same filesystem. If recovery cannot save a partial or update the queue, the worker pauses and retries.
+
+For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
 
 ## Set up a spare card
 

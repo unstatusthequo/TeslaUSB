@@ -330,9 +330,6 @@ ARCHIVE_QUEUE_RECENT_CLIPS_STABLE_WRITE_AGE_SECONDS = float(
 ARCHIVE_QUEUE_PEEK_GIVE_UP_AGE_SECONDS = float(
     _archive_queue.get('peek_give_up_age_seconds', 300.0)
 )
-ARCHIVE_QUEUE_STALE_CLAIM_MAX_AGE_SECONDS = float(
-    _archive_queue.get('stale_claim_max_age_seconds', 600.0)
-)
 # Wave 4 PR-E (issue #184): shadow-mode validation of pipeline_queue.
 # When True, the archive worker peeks at pipeline_queue before each
 # archive_queue claim and logs WARNING on disagreement. Pure
