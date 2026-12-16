@@ -1,111 +1,154 @@
 """Blueprint for video browsing and management routes."""
 
 import os
-import socket
-from flask import Blueprint, render_template, request, redirect, url_for, flash, send_file, jsonify
+import logging
+import tempfile
+import zipfile
+from flask import Blueprint, request, redirect, url_for, flash, send_file, jsonify, Response, after_this_request
 
-from services.mode_service import mode_display, current_mode
+from config import IMG_CAM_PATH
+from utils import get_base_context
+from services.mode_service import current_mode
 from services.video_service import (
     get_teslacam_path,
-    get_video_files,
     get_session_videos,
     get_teslacam_folders,
+    get_events,
+    get_event_details,
+    group_videos_by_session,
+    is_valid_mp4,
 )
-from services.thumbnail_service import get_thumbnail_path
+
+logger = logging.getLogger(__name__)
 
 videos_bp = Blueprint('videos', __name__, url_prefix='/videos')
 
 
+def _check_archive_fallback(filename: str, folder_hint: str = None):
+    """Check if a video file exists in ArchivedClips on the SD card.
+
+    Returns the archive path if found, None otherwise.
+    If folder_hint is 'ArchivedClips', goes directly to the archive dir.
+    """
+    try:
+        from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+        if ARCHIVE_ENABLED and filename:
+            archive_path = os.path.join(ARCHIVE_DIR, os.path.basename(filename))
+            if os.path.isfile(archive_path):
+                return archive_path
+            else:
+                logger.debug("Archive fallback: %s not found at %s", filename, archive_path)
+        elif not ARCHIVE_ENABLED:
+            logger.debug("Archive fallback skipped: ARCHIVE_ENABLED is False")
+    except ImportError:
+        logger.debug("Archive fallback skipped: config import failed")
+    return None
+
+
+@videos_bp.before_request
+def _require_cam_image():
+    if not os.path.isfile(IMG_CAM_PATH):
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({"error": "Feature unavailable"}), 503
+        flash("This feature is not available because the required disk image has not been created.")
+        return redirect(url_for('mode_control.index'))
+
+
 @videos_bp.route("/")
 def file_browser():
-    """File browser page for TeslaCam videos."""
-    token, label, css_class, share_paths = mode_display()
+    """Video listing API for the map video panel.
+
+    AJAX requests get JSON (used by map's loadVideoList).
+    Browser requests redirect to the map page (videos.html no longer exists).
+    """
+    # Browser requests → redirect to map
+    if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        return redirect(url_for('mapping.map_view'))
+
+    ctx = get_base_context()
     teslacam_path = get_teslacam_path()
-    
+
     if not teslacam_path:
-        return render_template(
-            'videos.html',
-            page='browser',
-            mode_label=label,
-            mode_class=css_class,
-            mode_token=token,
-            teslacam_available=False,
-            folders=[],
-            videos=[],
-            remaining_videos=[],
-            total_video_count=0,
-            current_folder=None,
-            hostname=socket.gethostname(),
-        )
-    
+        return jsonify({'events': [], 'has_next': False, 'folder_structure': 'events'})
+
     folders = get_teslacam_folders()
     current_folder = request.args.get('folder', folders[0]['name'] if folders else None)
-    all_videos = []
-    initial_videos = []
-    remaining_videos = []
-    total_video_count = 0
-    
+
+    try:
+        page_num = int(request.args.get('page', 1))
+    except ValueError:
+        page_num = 1
+    per_page = 12
+
+    events = []
+    total_events = 0
+    folder_structure = 'events'
+
     if current_folder:
-        folder_path = os.path.join(teslacam_path, current_folder)
+        # Handle ArchivedClips (SD card, not on USB image)
+        if current_folder == 'ArchivedClips':
+            try:
+                from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+                if ARCHIVE_ENABLED:
+                    folder_path = ARCHIVE_DIR
+                else:
+                    return jsonify({'events': [], 'has_next': False, 'folder_structure': 'flat'})
+            except ImportError:
+                return jsonify({'events': [], 'has_next': False, 'folder_structure': 'flat'})
+        else:
+            folder_path = os.path.join(teslacam_path, current_folder)
         if os.path.isdir(folder_path):
-            all_videos = get_video_files(folder_path)
-            total_video_count = len(all_videos)
-            # Split into initial load (15) and remaining (for lazy loading)
-            initial_videos = all_videos[:15]
-            remaining_videos = all_videos[15:]
-    
-    return render_template(
-        'videos.html',
-        page='browser',
-        mode_label=label,
-        mode_class=css_class,
-        mode_token=token,
-        teslacam_available=True,
-        folders=folders,
-        videos=initial_videos,
-        remaining_videos=remaining_videos,
-        total_video_count=total_video_count,
-        current_folder=current_folder,
-        hostname=socket.gethostname(),
-    )
+            folder_info = next((f for f in folders if f['name'] == current_folder), None)
+            if current_folder == 'ArchivedClips':
+                folder_structure = 'flat'
+            else:
+                folder_structure = folder_info['structure'] if folder_info else 'events'
 
+            if folder_structure == 'flat':
+                events, total_events = group_videos_by_session(folder_path, page=page_num, per_page=per_page)
+            else:
+                events, total_events = get_events(folder_path, page=page_num, per_page=per_page)
 
-@videos_bp.route("/session/<folder>/<session>")
-def view_session(folder, session):
-    """View all videos from a recording session in synchronized multi-camera view."""
-    token, label, css_class, share_paths = mode_display()
-    teslacam_path = get_teslacam_path()
-    
-    if not teslacam_path:
-        flash("TeslaCam path is not accessible", "error")
-        return redirect(url_for("videos.file_browser"))
-    
-    # Sanitize inputs
-    folder = os.path.basename(folder)
-    folder_path = os.path.join(teslacam_path, folder)
-    
-    if not os.path.isdir(folder_path):
-        flash(f"Folder not found: {folder}", "error")
-        return redirect(url_for("videos.file_browser"))
-    
-    # Get all videos for this session
-    session_videos = get_session_videos(folder_path, session)
-    
-    if not session_videos:
-        flash(f"No videos found for session: {session}", "error")
-        return redirect(url_for("videos.file_browser", folder=folder))
-    
-    return render_template(
-        'session.html',
-        page='session',
-        mode_label=label,
-        mode_class=css_class,
-        mode_token=token,
-        folder=folder,
-        session_id=session,
-        videos=session_videos,
-        hostname=socket.gethostname(),
-    )
+    compact_events = []
+    for event in events:
+        compact_event = {
+            'name': event['name'],
+            'datetime': event['datetime'],
+            'size_mb': event['size_mb'],
+            'camera_videos': {k: v for k, v in event.get('camera_videos', {}).items() if v},
+        }
+        if event.get('city'):
+            compact_event['city'] = event['city']
+        if event.get('reason'):
+            compact_event['reason'] = event['reason']
+        encrypted = {k: v for k, v in event.get('encrypted_videos', {}).items() if v}
+        if encrypted:
+            compact_event['encrypted_videos'] = encrypted
+        compact_events.append(compact_event)
+
+    # Count total video files across all events in this folder
+    total_video_files = 0
+    if current_folder and folder_path and os.path.isdir(folder_path):
+        try:
+            for entry in os.scandir(folder_path):
+                if entry.is_dir(follow_symlinks=False):
+                    for sub in os.scandir(entry.path):
+                        if sub.name.lower().endswith('.mp4'):
+                            total_video_files += 1
+                elif entry.name.lower().endswith('.mp4'):
+                    total_video_files += 1
+        except (PermissionError, OSError):
+            pass
+
+    return jsonify({
+        'events': compact_events,
+        'has_next': (page_num * per_page) < total_events,
+        'next_page': page_num + 1,
+        'total_count': total_events,
+        'total_video_count': total_video_files,
+        'folder_structure': folder_structure
+    })
+
 
 
 def _iter_file_range(path, start, end, chunk_size=256 * 1024):
@@ -121,23 +164,39 @@ def _iter_file_range(path, start, end, chunk_size=256 * 1024):
             yield chunk
 
 
-@videos_bp.route("/stream/<folder>/<filename>")
-def stream_video(folder, filename):
-    """Stream a video file with HTTP Range/206 support."""
+@videos_bp.route("/stream/<path:filepath>")
+def stream_video(filepath):
+    """Stream a video file with HTTP Range/206 support.
+
+    filepath can be:
+    - folder/filename (legacy)
+    - folder/event_name/filename (new event structure)
+    """
     from flask import Response
 
     teslacam_path = get_teslacam_path()
     if not teslacam_path:
         return "TeslaCam not accessible", 404
-    
-    # Sanitize inputs
-    folder = os.path.basename(folder)
-    filename = os.path.basename(filename)
-    
-    video_path = os.path.join(teslacam_path, folder, filename)
-    
-    if not os.path.isfile(video_path):
-        return "Video not found", 404
+
+    # Sanitize and build path
+    parts = filepath.split('/')
+    sanitized_parts = [os.path.basename(p) for p in parts]
+
+    # Direct archive path: if first segment is ArchivedClips, serve from SD card
+    if sanitized_parts and sanitized_parts[0] == 'ArchivedClips':
+        video_path = _check_archive_fallback(sanitized_parts[-1])
+        if not video_path:
+            logger.warning("Archive fallback failed for %s (ArchivedClips path)", sanitized_parts[-1])
+            return "Video not found", 404
+    else:
+        video_path = os.path.join(teslacam_path, *sanitized_parts)
+        if not os.path.isfile(video_path):
+            video_path = _check_archive_fallback(sanitized_parts[-1]) if sanitized_parts else None
+            if video_path:
+                logger.info("Serving archived copy for %s", sanitized_parts[-1])
+            else:
+                logger.info("Video not found (USB or archive): %s", '/'.join(sanitized_parts))
+                return "Video not found", 404
 
     file_size = os.path.getsize(video_path)
     range_header = request.headers.get('Range')
@@ -187,236 +246,310 @@ def stream_video(folder, filename):
     return resp
 
 
-@videos_bp.route("/download/<folder>/<filename>")
-def download_video(folder, filename):
-    """Download a video file."""
+@videos_bp.route("/sei/<path:filepath>")
+def fetch_video_for_sei(filepath):
+    """Fetch complete video file for SEI parsing (no range requests).
+
+    This endpoint serves the entire video file at once for client-side SEI extraction.
+    Unlike /stream/, this does not support HTTP Range requests.
+
+    filepath can be:
+    - folder/filename (legacy)
+    - folder/event_name/filename (new event structure)
+    """
     teslacam_path = get_teslacam_path()
     if not teslacam_path:
         return "TeslaCam not accessible", 404
-    
-    # Sanitize inputs
-    folder = os.path.basename(folder)
-    filename = os.path.basename(filename)
-    
-    video_path = os.path.join(teslacam_path, folder, filename)
-    
-    if not os.path.isfile(video_path):
-        return "Video not found", 404
-    
-    return send_file(video_path, as_attachment=True, download_name=filename)
 
+    # Sanitize and build path
+    parts = filepath.split('/')
+    sanitized_parts = [os.path.basename(p) for p in parts]
 
-@videos_bp.route("/thumbnail/<folder>/<filename>")
-def get_thumbnail(folder, filename):
-    """Get or generate a thumbnail for a video file."""
-    from services.thumbnail_service import generate_thumbnail_sync, queue_thumbnail_generation
-    from flask import Response
-    import base64
-    import logging
-    
-    # Sanitize inputs
-    folder = os.path.basename(folder)
-    filename = os.path.basename(filename)
-    
-    result = get_thumbnail_path(folder, filename)
-    if not result:
-        logging.warning(f"Video not found: {folder}/{filename}")
-        return "Video not found", 404
-    
-    thumbnail_path, video_path = result
-    
-    # Check if thumbnail exists
-    if os.path.isfile(thumbnail_path):
-        response = send_file(thumbnail_path, mimetype='image/jpeg')
-        # Add aggressive caching headers (cache for 7 days)
-        response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-        response.headers['Expires'] = '604800'
-        return response
-    
-    # Try instant generation (PyAV is fast enough for real-time: 1-3s target)
-    instant_mode = request.args.get('instant') == '1'
-    
-    if instant_mode:
-        logging.info(f"Instant generation for {folder}/{filename}")
-        generated_path = generate_thumbnail_sync(folder, filename)
-        if generated_path:
-            response = send_file(generated_path, mimetype='image/jpeg')
-            response.headers['Cache-Control'] = 'public, max-age=604800, immutable'
-            response.headers['Expires'] = '604800'
-            return response
-        else:
-            logging.warning(f"Instant generation failed for {folder}/{filename}")
-    
-    # Queue for background generation
-    queue_thumbnail_generation(folder, filename)
-    
-    # Return a 1x1 transparent placeholder PNG (prevents broken image icon)
-    # This is a tiny base64-encoded transparent PNG
-    placeholder_png = base64.b64decode(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+    if sanitized_parts and sanitized_parts[0] == 'ArchivedClips':
+        video_path = _check_archive_fallback(sanitized_parts[-1])
+        if not video_path:
+            return "Video not found", 404
+    else:
+        video_path = os.path.join(teslacam_path, *sanitized_parts)
+        if not os.path.isfile(video_path):
+            video_path = _check_archive_fallback(sanitized_parts[-1]) if sanitized_parts else None
+            if not video_path:
+                return "Video not found", 404
+
+    # Send complete file with proper headers for in-browser processing
+    response = send_file(
+        video_path,
+        mimetype='video/mp4',
+        as_attachment=False,
+        conditional=False  # Disable conditional requests
     )
-    response = Response(placeholder_png, mimetype='image/png')
-    # NEVER cache placeholder - force browser to retry
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
+    # Allow caching since videos don't change
+    response.headers['Cache-Control'] = 'public, max-age=3600'
     return response
 
 
-@videos_bp.route("/api/generate_thumbnail", methods=["POST"])
-def generate_single_thumbnail():
-    """Generate a single thumbnail (called via AJAX for queue processing)."""
-    from services.thumbnail_service import generate_thumbnail_sync
-    
-    data = request.get_json()
-    if not data:
-        return jsonify({"success": False, "error": "No data provided"}), 400
-    
-    folder = os.path.basename(data.get('folder', ''))
-    filename = os.path.basename(data.get('filename', ''))
-    
-    if not folder or not filename:
-        return jsonify({"success": False, "error": "Missing folder or filename"}), 400
-    
-    # Generate thumbnail synchronously
-    success = generate_thumbnail_sync(folder, filename)
-    
-    return jsonify({
-        "success": success,
-        "folder": folder,
-        "filename": filename
-    })
+@videos_bp.route("/download/<path:filepath>")
+def download_video(filepath):
+    """Download a video file.
 
-
-@videos_bp.route("/api/batch_thumbnails", methods=["POST"])
-def batch_thumbnails():
-    """Generate thumbnails for a batch of videos (called via AJAX)."""
-    from services.thumbnail_service import batch_generate_thumbnails
-    
-    data = request.get_json()
-    if not data or 'videos' not in data:
-        return jsonify({"success": False, "error": "No videos provided"}), 400
-    
-    video_list = []
-    for video in data['videos']:
-        folder = os.path.basename(video.get('folder', ''))
-        filename = os.path.basename(video.get('filename', ''))
-        if folder and filename:
-            video_list.append((folder, filename))
-    
-    # Generate up to 10 thumbnails per request
-    generated = batch_generate_thumbnails(video_list, max_count=10)
-    
-    return jsonify({
-        "success": True,
-        "generated": generated,
-        "requested": len(video_list)
-    })
-
-
-@videos_bp.route("/api/cleanup_thumbnails", methods=["POST"])
-def cleanup_thumbnails():
-    """Cleanup orphaned thumbnails for videos that no longer exist."""
-    from services.thumbnail_service import cleanup_orphaned_thumbnails
-    
-    removed = cleanup_orphaned_thumbnails()
-    return jsonify({
-        "success": True,
-        "removed": removed
-    })
-
-
-@videos_bp.route("/delete/<folder>/<filename>", methods=["POST"])
-def delete_video(folder, filename):
-    """Delete a single video file."""
-    # Only allow deletion in edit mode
-    if current_mode() != "edit":
-        flash("Videos can only be deleted in Edit Mode.", "error")
-        return redirect(url_for("videos.file_browser", folder=folder))
-    
+    filepath can be:
+    - folder/filename (legacy)
+    - folder/event_name/filename (new event structure)
+    """
     teslacam_path = get_teslacam_path()
     if not teslacam_path:
-        flash("TeslaCam not accessible.", "error")
-        return redirect(url_for("videos.file_browser"))
-    
+        return "TeslaCam not accessible", 404
+
+    # Sanitize and build path
+    parts = filepath.split('/')
+    sanitized_parts = [os.path.basename(p) for p in parts]
+    filename = sanitized_parts[-1]
+
+    if sanitized_parts and sanitized_parts[0] == 'ArchivedClips':
+        video_path = _check_archive_fallback(filename)
+        if not video_path:
+            return "Video not found", 404
+    else:
+        video_path = os.path.join(teslacam_path, *sanitized_parts)
+        if not os.path.isfile(video_path):
+            video_path = _check_archive_fallback(filename) if filename else None
+            if not video_path:
+                return "Video not found", 404
+        if not video_path:
+            return "Video not found", 404
+
+    return send_file(video_path, as_attachment=True, download_name=filename)
+
+
+@videos_bp.route("/download_event/<folder>/<event_name>")
+def download_event(folder, event_name):
+    """Download all camera videos for an event as a zip file.
+
+    Works with both event-based (SavedClips/SentryClips) and flat (RecentClips) structures.
+    """
+    teslacam_path = get_teslacam_path()
+    if not teslacam_path:
+        return "TeslaCam not accessible", 404
+
     # Sanitize inputs
     folder = os.path.basename(folder)
-    filename = os.path.basename(filename)
-    
-    video_path = os.path.join(teslacam_path, folder, filename)
-    
-    if not os.path.isfile(video_path):
-        flash("Video not found.", "error")
-        return redirect(url_for("videos.file_browser", folder=folder))
-    
-    try:
-        # Delete the video file
-        os.remove(video_path)
-        
-        # Delete the thumbnail if it exists
-        result = get_thumbnail_path(folder, filename)
-        if result:
-            thumbnail_path, _ = result
-            if os.path.isfile(thumbnail_path):
-                try:
-                    os.remove(thumbnail_path)
-                except OSError:
-                    pass
-        
-        flash(f"Successfully deleted {filename}", "success")
-    except OSError as e:
-        flash(f"Error deleting {filename}: {str(e)}", "error")
-    
-    return redirect(url_for("videos.file_browser", folder=folder))
+
+    # ArchivedClips lives on SD card, not under TeslaCam
+    if folder == 'ArchivedClips':
+        try:
+            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+            if ARCHIVE_ENABLED:
+                folder_path = ARCHIVE_DIR
+            else:
+                return "Archive not enabled", 404
+        except ImportError:
+            return "Archive not configured", 404
+    else:
+        folder_path = os.path.join(teslacam_path, folder)
+
+    if not os.path.isdir(folder_path):
+        return "Folder not found", 404
+
+    # Determine folder structure
+    folders = get_teslacam_folders()
+    folder_info = next((f for f in folders if f['name'] == folder), None)
+    # ArchivedClips is always flat (not in get_teslacam_folders since it's on SD card)
+    if folder == 'ArchivedClips':
+        folder_structure = 'flat'
+    else:
+        folder_structure = folder_info['structure'] if folder_info else 'events'
+
+    # Collect video files
+    video_files = []
+
+    if folder_structure == 'flat':
+        # RecentClips: Get session videos
+        session_videos = get_session_videos(folder_path, event_name)
+        for video in session_videos:
+            video_path = os.path.join(folder_path, video['name'])
+            if os.path.isfile(video_path):
+                video_files.append((video_path, video['name']))
+    else:
+        # SavedClips/SentryClips: Get event folder videos
+        event_path = os.path.join(folder_path, os.path.basename(event_name))
+        if os.path.isdir(event_path):
+            event = get_event_details(folder_path, event_name)
+            if event:
+                for camera_key, filename in event['camera_videos'].items():
+                    if filename:
+                        video_path = os.path.join(event_path, filename)
+                        if os.path.isfile(video_path):
+                            video_files.append((video_path, filename))
+
+    if not video_files:
+        return "No videos found for this event", 404
+
+    # Create zip file on disk (not in /tmp which is RAM-based and too small)
+    # Use GADGET_DIR for temp storage to avoid filling tmpfs
+    from config import GADGET_DIR as _gadget_dir
+    temp_dir = os.path.join(_gadget_dir, '.cache', 'zip_temp')
+    os.makedirs(temp_dir, exist_ok=True)
+
+    temp_fd, temp_path = tempfile.mkstemp(suffix='.zip', dir=temp_dir)
+    os.close(temp_fd)
+
+    with zipfile.ZipFile(temp_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for video_path, filename in video_files:
+            zipf.write(video_path, filename)
+
+    # Register cleanup callback to delete temp file after response is sent
+    @after_this_request
+    def cleanup(response):
+        try:
+            os.unlink(temp_path)
+        except Exception as e:
+            logger.error(f"Failed to cleanup temp zip: {e}")
+        return response
+
+    # Send the zip file
+    return send_file(
+        temp_path,
+        as_attachment=True,
+        download_name=f"{event_name}.zip",
+        mimetype='application/zip'
+    )
 
 
-@videos_bp.route("/delete_all/<folder>", methods=["POST"])
-def delete_all_videos(folder):
-    """Delete all videos in a folder."""
+@videos_bp.route("/delete_event/<folder>/<event_name>", methods=["POST"])
+def delete_event(folder, event_name):
+    """Delete all videos for an event/session.
+
+    For SavedClips/SentryClips (event structure): Deletes the entire event folder.
+    For RecentClips (flat structure): Deletes all camera views for the session.
+    """
     # Only allow deletion in edit mode
     if current_mode() != "edit":
-        flash("Videos can only be deleted in Edit Mode.", "error")
-        return redirect(url_for("videos.file_browser", folder=folder))
-    
+        return jsonify({
+            'success': False,
+            'error': 'Videos can only be deleted in Edit Mode.'
+        }), 403
+
     teslacam_path = get_teslacam_path()
     if not teslacam_path:
-        flash("TeslaCam not accessible.", "error")
-        return redirect(url_for("videos.file_browser"))
-    
-    # Sanitize input
+        return jsonify({
+            'success': False,
+            'error': 'TeslaCam not accessible.'
+        }), 404
+
+    # Sanitize inputs
     folder = os.path.basename(folder)
-    folder_path = os.path.join(teslacam_path, folder)
-    
+    event_name = os.path.basename(event_name)
+
+    # ArchivedClips lives on SD card, not under TeslaCam
+    if folder == 'ArchivedClips':
+        try:
+            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+            if ARCHIVE_ENABLED:
+                folder_path = ARCHIVE_DIR
+            else:
+                return jsonify({'success': False, 'error': 'Archive not enabled'}), 404
+        except ImportError:
+            return jsonify({'success': False, 'error': 'Archive not configured'}), 404
+    else:
+        folder_path = os.path.join(teslacam_path, folder)
+
     if not os.path.isdir(folder_path):
-        flash("Folder not found.", "error")
-        return redirect(url_for("videos.file_browser"))
-    
-    # Get all videos in the folder
-    videos = get_video_files(folder_path)
+        return jsonify({
+            'success': False,
+            'error': f'Folder not found: {folder}'
+        }), 404
+
+    # Determine folder structure
+    folders = get_teslacam_folders()
+    folder_info = next((f for f in folders if f['name'] == folder), None)
+    # ArchivedClips is always flat (not in get_teslacam_folders since it's on SD card)
+    if folder == 'ArchivedClips':
+        folder_structure = 'flat'
+    else:
+        folder_structure = folder_info['structure'] if folder_info else 'events'
+
     deleted_count = 0
     error_count = 0
-    
-    for video in videos:
+    deleted_files = []
+
+    try:
+        if folder_structure == 'flat':
+            # RecentClips / ArchivedClips: delete all videos matching the
+            # session timestamp. ArchivedClips lives on the SD card and IS
+            # an archived video — route through the single Phase 2.1 doorway
+            # so the protected-file guard cannot be bypassed. RecentClips is
+            # on the read-only USB mount in present mode, but we still go
+            # through the helper for uniformity and so the IMG-protection
+            # contract is enforced everywhere.
+            from services.file_safety import (
+                safe_delete_archive_video, DeleteOutcome,
+            )
+            session_videos = get_session_videos(folder_path, event_name)
+            for video in session_videos:
+                result = safe_delete_archive_video(video['path'])
+                if result.outcome is DeleteOutcome.DELETED:
+                    deleted_count += 1
+                    deleted_files.append(video['name'])
+                elif result.outcome is DeleteOutcome.PROTECTED:
+                    # Helper already logged the BLOCKED warning.
+                    error_count += 1
+                else:
+                    logger.error(
+                        "Failed to delete %s: %s",
+                        video['path'], result.outcome.value,
+                    )
+                    error_count += 1
+        else:
+            # SavedClips/SentryClips: Delete the entire event folder
+            import shutil
+            event_path = os.path.join(folder_path, event_name)
+
+            if not os.path.isdir(event_path):
+                return jsonify({
+                    'success': False,
+                    'error': f'Event not found: {event_name}'
+                }), 404
+
+            # Count files before deletion
+            with os.scandir(event_path) as entries:
+                for entry in entries:
+                    if entry.is_file():
+                        deleted_count += 1
+                        deleted_files.append(entry.name)
+
+            # Delete the entire folder (with IMG protection)
+            from services.file_safety import safe_rmtree
+            if not safe_rmtree(event_path):
+                return jsonify({
+                    'success': False,
+                    'error': 'Refused: folder contains protected files'
+                }), 403
+
+    except Exception as e:
+        logger.error(f"Error deleting event {event_name}: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+    # Clean up geodata.db entries for deleted front-camera videos
+    if deleted_files:
         try:
-            # Delete the video file
-            os.remove(video['path'])
-            deleted_count += 1
-            
-            # Delete the thumbnail if it exists
-            result = get_thumbnail_path(folder, video['name'])
-            if result:
-                thumbnail_path, _ = result
-                if os.path.isfile(thumbnail_path):
-                    try:
-                        os.remove(thumbnail_path)
-                    except OSError:
-                        pass
-        except OSError:
-            error_count += 1
-    
-    if deleted_count > 0:
-        flash(f"Successfully deleted {deleted_count} video(s) from {folder}", "success")
-    if error_count > 0:
-        flash(f"Failed to delete {error_count} video(s)", "error")
-    
-    return redirect(url_for("videos.file_browser", folder=folder))
+            from config import MAPPING_ENABLED, MAPPING_DB_PATH
+            if MAPPING_ENABLED:
+                from services.mapping_service import purge_deleted_videos
+                full_paths = [
+                    os.path.join(folder_path, event_name, f) if folder_structure != 'flat'
+                    else os.path.join(folder_path, f)
+                    for f in deleted_files
+                ]
+                purge_deleted_videos(MAPPING_DB_PATH, deleted_paths=full_paths)
+        except Exception as e:
+            logger.warning("Failed to purge geodata for deleted videos: %s", e)
+
+    return jsonify({
+        'success': True,
+        'deleted_count': deleted_count,
+        'deleted_files': deleted_files,
+        'error_count': error_count
+    })

@@ -6,6 +6,7 @@ with proper unmount/remount handling in edit mode.
 """
 
 import os
+import re
 import subprocess
 import time
 import json
@@ -13,9 +14,9 @@ import logging
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, List
 
-from config import GADGET_DIR, MNT_DIR
+from config import GADGET_DIR, MNT_DIR, IMG_MUSIC_NAME
 from .partition_service import iter_all_partitions
 from .mode_service import current_mode
 
@@ -35,6 +36,139 @@ _cancel_requested = False
 class FsckError(Exception):
     """Exception raised when fsck operations fail."""
     pass
+
+
+# Patterns for transient errors (from active Tesla writes)
+# These are expected when Tesla is actively recording and not real corruption
+TRANSIENT_ERROR_PATTERNS = [
+    r'cluster [0-9a-fx]+ is marked as free',  # Bitmap not synced yet
+    r'file size.*does not match.*allocated',   # Size mismatch during write
+]
+
+# Patterns for real corruption that needs repair
+REAL_CORRUPTION_PATTERNS = [
+    r'cross.?linked',                          # Two files claim same cluster
+    r'orphan',                                 # Lost clusters
+    r'directory.*corrupt',                     # Directory structure damage
+    r'invalid.*cluster',                       # Bad cluster chain
+    r'loop.*detected',                         # Circular reference
+    r'boot.*sector',                           # Boot sector issues
+    r'fat.*table',                             # FAT corruption
+]
+
+
+def _classify_fsck_errors(log_path: str) -> Tuple[List[str], List[str], bool]:
+    """
+    Classify errors from fsck log into transient vs real corruption.
+
+    Args:
+        log_path: Path to fsck log file
+
+    Returns:
+        Tuple of (transient_errors, real_errors, only_transient)
+    """
+    transient_errors = []
+    real_errors = []
+
+    try:
+        if not os.path.exists(log_path):
+            return [], [], False
+
+        with open(log_path, 'r') as f:
+            content = f.read()
+
+        # Find all ERROR lines
+        for line in content.split('\n'):
+            if 'ERROR:' not in line and 'error:' not in line.lower():
+                continue
+
+            line_lower = line.lower()
+
+            # Check for real corruption patterns first (higher priority)
+            is_real = False
+            for pattern in REAL_CORRUPTION_PATTERNS:
+                if re.search(pattern, line_lower):
+                    real_errors.append(line.strip())
+                    is_real = True
+                    break
+
+            if is_real:
+                continue
+
+            # Check for transient patterns
+            is_transient = False
+            for pattern in TRANSIENT_ERROR_PATTERNS:
+                if re.search(pattern, line_lower):
+                    transient_errors.append(line.strip())
+                    is_transient = True
+                    break
+
+            # Unknown error type - treat as real corruption to be safe
+            if not is_transient:
+                real_errors.append(line.strip())
+
+    except Exception as e:
+        logger.warning(f"Failed to classify fsck errors: {e}")
+        return [], [], False
+
+    only_transient = len(transient_errors) > 0 and len(real_errors) == 0
+    return transient_errors, real_errors, only_transient
+
+
+def _is_actively_recording(partition_num: int) -> bool:
+    """
+    Check if Tesla is actively recording to this partition.
+
+    Looks for recently modified files in RecentClips (< 2 minutes old).
+    Only applies to TeslaCam partition (part1).
+
+    Args:
+        partition_num: Partition number (1 or 2)
+
+    Returns:
+        True if Tesla appears to be actively recording
+    """
+    # Only TeslaCam (part1) has RecentClips
+    if partition_num != 1:
+        return False
+
+    # Check if in present mode (USB connected to Tesla)
+    if current_mode() != 'present':
+        return False
+
+    try:
+        # Get mount path
+        mount_path = None
+        for part, path in iter_all_partitions():
+            if part == f'part{partition_num}':
+                mount_path = path
+                break
+
+        if not mount_path:
+            return False
+
+        recent_clips = os.path.join(mount_path, 'TeslaCam', 'RecentClips')
+
+        # Use nsenter to check in PID 1 namespace
+        result = subprocess.run(
+            ['sudo', 'nsenter', '--mount=/proc/1/ns/mnt', '--',
+             'find', recent_clips, '-maxdepth', '1', '-type', 'f',
+             '-mmin', '-2', '-name', '*.mp4'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+
+        # If any files found, Tesla is recording
+        recent_files = [f for f in result.stdout.strip().split('\n') if f]
+        if recent_files:
+            logger.info(f"Active recording detected: {len(recent_files)} recent files")
+            return True
+
+    except Exception as e:
+        logger.debug(f"Could not check for active recording: {e}")
+
+    return False
 
 
 def _get_status() -> Dict:
@@ -127,8 +261,11 @@ def _run_fsck_background(partition_num: int, mode: str):
         _save_status(status)
 
         # Construct partition info
-        # Image files: part1 = usb_cam.img, part2 = usb_lightshow.img
-        img_name = 'usb_cam.img' if partition_num == 1 else 'usb_lightshow.img'
+        # Image files: part1 = usb_cam.img, part2 = usb_lightshow.img, part3 = music img
+        img_name_map = {1: 'usb_cam.img', 2: 'usb_lightshow.img', 3: IMG_MUSIC_NAME}
+        img_name = img_name_map.get(partition_num)
+        if not img_name:
+            raise FsckError(f"Unknown partition number: {partition_num}")
         img_path = os.path.join(GADGET_DIR, img_name)
 
         # Verify image exists
@@ -173,18 +310,45 @@ def _run_fsck_background(partition_num: int, mode: str):
         status['progress'] = 'Attaching loop device...'
         _save_status(status)
 
-        # Check for existing loop device
+        # Find loop device for this image
+        # Check ALL loop devices (including those for the same backing file path)
+        # because after git clean + truncate, there may be old devices with real
+        # filesystem data and new ones backed by sparse/empty files.
         losetup_check = subprocess.run(
-            ['losetup', '-j', img_path],
+            ['sudo', 'losetup', '-a'],
             capture_output=True,
-            text=True
+            text=True,
+            timeout=10
         )
 
+        loop_dev = None
+        img_basename = os.path.basename(img_path)
+
         if losetup_check.stdout.strip():
-            # Extract loop device name
-            loop_dev = losetup_check.stdout.split(':')[0].strip()
-            logger.info(f"Using existing loop device: {loop_dev}")
-        else:
+            # Collect all loop devices associated with this image
+            candidates = []
+            for line in losetup_check.stdout.strip().split('\n'):
+                if img_basename in line:
+                    dev = line.split(':')[0].strip()
+                    candidates.append(dev)
+
+            # Pick the candidate that blkid recognizes as having a filesystem
+            for dev in candidates:
+                probe = subprocess.run(
+                    ['sudo', 'blkid', '-o', 'value', '-s', 'TYPE', dev],
+                    capture_output=True, text=True, timeout=5
+                )
+                if probe.stdout.strip():
+                    loop_dev = dev
+                    logger.info(f"Using loop device with valid filesystem: {loop_dev} ({probe.stdout.strip()})")
+                    break
+
+            # Fall back to first candidate if none had a detectable FS
+            if not loop_dev and candidates:
+                loop_dev = candidates[0]
+                logger.info(f"Using first loop device (no FS detected): {loop_dev}")
+
+        if not loop_dev:
             # Create new loop device
             loop_result = subprocess.run(
                 ['sudo', 'losetup', '--show', '-f', img_path],
@@ -202,16 +366,22 @@ def _run_fsck_background(partition_num: int, mode: str):
             text=True
         )
         fs_type = fs_type_result.stdout.strip() or 'unknown'
+        logger.info(f"Detected filesystem type on {loop_dev}: {fs_type}")
 
         if fs_type not in ['vfat', 'exfat']:
-            raise FsckError(f"Unsupported filesystem type: {fs_type}")
+            raise FsckError(
+                f"Unsupported filesystem type: {fs_type} on {loop_dev}. "
+                f"Expected vfat or exfat. Is the disk image valid?"
+            )
 
         # Run fsck
         status['progress'] = f'Running filesystem check ({mode})...'
         _save_status(status)
 
         fsck_script = os.path.join(GADGET_DIR, 'scripts', 'fsck_with_swap.sh')
-        fsck_cmd = ['sudo', fsck_script, loop_dev, fs_type, mode]
+        if not os.path.isfile(fsck_script):
+            raise FsckError(f"fsck script not found: {fsck_script}")
+        fsck_cmd = ['sudo', 'bash', fsck_script, loop_dev, fs_type, mode]
 
         # Set environment variable to enable background mode with extended timeouts
         fsck_env = os.environ.copy()
@@ -243,6 +413,12 @@ def _run_fsck_background(partition_num: int, mode: str):
         finally:
             _fsck_process = None
 
+        logger.info(f"fsck exited with code {fsck_status}, stdout={stdout[:200] if stdout else ''}, stderr={stderr[:200] if stderr else ''}")
+
+        # Detect script execution failures before interpreting fsck exit codes
+        if stderr and ('command not found' in stderr or 'No such file' in stderr):
+            raise FsckError(f"fsck script failed to execute: {stderr.strip()}")
+
         # Check if cancelled
         if _cancel_requested:
             logger.info(f"Fsck cancelled by user for {partition_name}")
@@ -258,8 +434,28 @@ def _run_fsck_background(partition_num: int, mode: str):
             result = 'repaired'
             details = 'Errors corrected - consider rebooting'
         elif fsck_status == 4:
-            result = 'errors'
-            details = 'Errors left uncorrected'
+            # Errors found - check if transient (from active Tesla writes) or real corruption
+            log_path = f"/var/log/teslausb/fsck_{os.path.basename(loop_dev)}.log"
+            transient, real, only_transient = _classify_fsck_errors(log_path)
+
+            if only_transient and _is_actively_recording(partition_num):
+                # Only transient errors and Tesla is recording - this is expected
+                result = 'recording'
+                details = f'Tesla recording in progress ({len(transient)} transient inconsistencies)'
+                logger.info(f"Classified as active recording: {len(transient)} transient errors")
+            elif only_transient and mode == 'quick':
+                # Only transient errors but not actively recording - might have just stopped
+                result = 'recording'
+                details = f'Recent writes detected ({len(transient)} pending sync)'
+                logger.info(f"Transient errors only (no active recording): {len(transient)}")
+            else:
+                # Real corruption found
+                result = 'errors'
+                if real:
+                    details = f'Real corruption detected ({len(real)} issues)'
+                    logger.warning(f"Real corruption found: {real[:3]}...")  # Log first 3
+                else:
+                    details = 'Errors left uncorrected'
         elif fsck_status == 8:
             result = 'failed'
             details = 'Operational error during fsck'
@@ -465,7 +661,7 @@ def get_history() -> list:
 
 def get_last_check(partition_num: int) -> Optional[Dict]:
     """
-    Get the last successful fsck result for a partition.
+    Get the last fsck result for a partition.
 
     Args:
         partition_num: Partition number (1 or 2)
@@ -476,9 +672,9 @@ def get_last_check(partition_num: int) -> Optional[Dict]:
     history = _get_history()
     partition_name = f"part{partition_num}"
 
-    # Find most recent successful check for this partition
+    # Find most recent check for this partition (any result)
     for entry in reversed(history):
-        if entry['partition'] == partition_name and entry['result'] in ['healthy', 'repaired']:
+        if entry['partition'] == partition_name:
             return {
                 'timestamp': entry['timestamp'],
                 'result': entry['result'],

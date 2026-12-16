@@ -1,363 +1,106 @@
 # TeslaUSB
 
-Transform your Raspberry Pi into a smart USB drive for Tesla dashcam recordings with remote access, web-based file management, and automated maintenance.
+TeslaUSB turns a Raspberry Pi into USB storage for dashcam recordings, Sentry events, and media. The web app lets you find clips on a map, play camera views together, and manage the archive over Wi-Fi.
 
-## Overview
+This unofficial community fork builds on Michael Hacker's work as `mphacker`. Thanks to Michael, Joost Buskermolen, Richard Lutkus, and the other contributors. The fork is independent of Tesla and has no official successor status.
 
-TeslaUSB creates a dual-drive USB gadget that appears as **two separate USB drives** to your Tesla:
+## Development status
 
-- **TeslaCam Drive**: Large exFAT partition (400GB+) for dashcam and sentry recordings
-- **LightShow Drive**: Smaller FAT32 partition (20GB) for lock chimes and light shows with read-only optimization
+**Unreleased.** This guide covers the [archive development snapshot](https://github.com/unstatusthequo/TeslaUSB/commit/73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a). The [changelog](CHANGELOG.md) links each change to its pull request and test results. See [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) for live status.
 
-**Key Benefits:**
-- Remote access to dashcam footage without physically removing storage
-- Web interface for browsing videos, managing chimes/light shows, and monitoring storage (with light/dark mode)
-- Automatic cleanup policies to manage disk space
-- Scheduled chime changes for holidays, events, or automatic rotation
-- Offline access point for in-car web access when WiFi is unavailable
+Large clips can now yield to smaller files and resume on a later turn. Both queue readers passed tests at simulated 95% disk usage. Recording, playback, and watchdog behavior still need tests on a Pi and in a vehicle. The original maintainer reported performance problems on the Pi Zero 2 W.
 
-> **⚠️ Personal Project Notice**
-> 
-> This is a personal project built for my own use. You are welcome to fork the code and make your own changes or updates. Please be aware:
-> - The Git repository may update frequently with new features and changes
-> - Bugs may be introduced into the main branch without extensive testing
-> - Bug fixes will be worked on as time permits, but **no timelines or guarantees** are provided
-> - You have access to the source code - if something breaks, you can attempt to fix it yourself
-> - This project is provided as-is with no warranty or support obligations
+If your checkout uses port 5000 and has no `config.yaml`, use the [guide for the earlier fork](docs/operator/LEGACY_SETUP.md). The archive version uses port 80 and a different installer.
 
-## Features
+![Map with a trip route and an event preview](docs/screenshots/map-event-popup.png)
 
-### Core Functionality
-- **Dual-Drive USB Gadget**: Two independent filesystems (TeslaCam + LightShow) with optimized performance
-- **Two Operating Modes**: 
-  - **Present Mode**: Active USB gadget for Tesla recording
-  - **Edit Mode**: Network access via Samba shares for file management
-- **Web Interface**: Browser-based control panel accessible at `http://<pi-ip>:5000`
+## How the archive works
 
-### Video Management
-- Browse all TeslaCam folders (RecentClips, SavedClips, SentryClips)
-- Auto-generated video thumbnails
-- In-browser playback with multi-camera session view (6 cameras synchronized)
-- Download or delete videos individually or in bulk
-- Storage analytics with folder-by-folder breakdown
+The Pi presents **TeslaCam**, **LightShow**, and an optional **Music** drive to the car. File notifications, a boot scan, and periodic scans feed a local queue. The worker copies eligible clips to `~/ArchivedClips` by default. Saved and Sentry events have priority. The worker can skip RecentClips that lack GPS data.
 
-### Lock Chime Management
-- Upload WAV or MP3 files (automatically converted to Tesla-compatible format)
-- Organized chime library with preview and download
-- Volume normalization presets (Broadcast, Streaming, Loud, Maximum)
-- **Chime Groups**: Organize chimes by theme (Holidays, Funny, Seasonal, etc.)
-- **Random Selection on Boot**: Automatically pick a different chime from your selected group each time the device boots
-- Scheduled chime changes:
-  - Weekly schedules (specific days/times)
-  - Date-based schedules
-  - Holiday schedules (Christmas, Easter, Thanksgiving, etc.)
-  - Recurring rotation (every 15min to 12 hours, or on boot)
+A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. Only a complete, validated copy replaces the destination. A pause preserves progress in the same worker. Restarting the service discards that progress and the worker must copy the clip again if the source still exists.
 
-### Light Show Management  
-- Upload FSEQ and MP3/WAV files
-- Grouped display (pairs sequence + audio files)
-- Preview MP3/WAV tracks in browser
-- Delete complete light show sets
+At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.
 
-### Automatic Maintenance
-- **Storage Cleanup**: Age, size, or count-based policies per folder
-- **Boot Cleanup**: Optional automatic cleanup before presenting to Tesla
-- **On-Demand Thumbnails**: Instant generation via PyAV as you browse (cached for 7 days)
-- **Chime Scheduler**: Checks every 60 seconds for scheduled changes
-- **Hardware Watchdog**: Automatic system recovery on hangs or crashes
+| What you see | What to check |
+| --- | --- |
+| Smaller clips finish first | A large clip may need several turns. The [copy lifecycle](docs/VIDEO_LIFECYCLE.md#resuming-a-large-clip) explains retries. |
+| Copies pause | Check `load_pause`, `disk_pause`, and `last_error` at `http://<pi-ip>/api/archive/status`. A file that cannot fit above the reserve waits. Below the reserve, all copies pause. |
+| Older clips disappear | Check **Settings** > **Storage & Retention**. Cleanup can delete clips early to meet the free-space target. The car can also rotate a source out before the worker finishes. |
 
-### Network Features
-- **Samba Shares**: Windows/Mac/Linux file access in Edit mode
-- **Offline Access Point**: Automatic fallback AP when WiFi unavailable (in-car web access)
+**The archive shares the card with the recordings.** Copy important footage to another device. For optional uploads, configure a provider and destination under **Cloud**. Select `ArchivedClips` for the local copies of recent footage. The [cloud guide](docs/CLOUD_ARCHIVE.md) covers rclone providers and folder selection.
 
-## Requirements
+## Set up a spare card
 
-- Raspberry Pi with USB OTG capability (Pi Zero 2 W recommended, Pi 4, Pi 5)
-- 128GB+ microSD card (for OS, dashcam storage, and light shows)
-- Raspberry Pi OS (64-bit) Desktop - Debian "Trixie"
-- Internet connection for initial setup
+Use a dedicated Pi with USB device mode, a USB data cable, and enough space for the OS, disk images, and archive. The reference setup is a Pi Zero 2 W with Raspberry Pi OS Desktop, 64-bit Debian Trixie. Treat other boards and OS images as experimental.
 
-**Note for Pi Zero 2 W users**: Setup automatically optimizes memory by disabling unnecessary desktop services and enabling 1GB swap. This ensures stable operation on the 512MB RAM platform.
+**Flashing erases the selected card.** Back up the card first. Use [Raspberry Pi Imager](https://github.com/raspberrypi/rpi-imager/releases/latest) to set up Wi-Fi, SSH, and a user named `pi`. Leave USB networking off. Disconnect the vehicle during setup.
 
-## Installation
+Sign in as `pi` on a trusted network. The web service runs as root and listens over HTTP on all interfaces. Samba passwords do not protect the web app. Keep the Pi off public networks.
 
-### 1. Prepare Raspberry Pi
-
-1. Flash **Raspberry Pi OS (64-bit) Desktop** using [Raspberry Pi Imager](https://www.raspberrypi.com/software/)
-2. Configure OS customization settings:
-   - Set hostname (e.g., `cybertruckusb`)
-   - Enable SSH with password authentication
-   - Set username/password (default: `pi`)
-   - Configure WiFi credentials
-   - Set timezone and keyboard layout
-3. Insert microSD into Pi and boot (wait 2-3 minutes)
-4. Verify SSH access: `ssh pi@cybertruckusb.local`
-
-### 2. Install TeslaUSB
+Use a fresh checkout. Install Git with `sudo apt install git` if needed. The commands below select the tested code revision. Keep this guide open because the README at that revision predates these instructions.
 
 ```bash
-git clone https://github.com/mphacker/TeslaUSB.git
-cd TeslaUSB
-sudo ./setup_usb.sh
+git clone https://github.com/unstatusthequo/TeslaUSB.git ~/TeslaUSB
+cd ~/TeslaUSB
+git switch --detach 73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a
+git rev-parse HEAD
+df -h .
+swapon --show
+ls -ld /var/swap /var/swap.old /swapfile
 ```
 
-The setup script will:
-- Install required packages (parted, dosfstools, python3-flask, python3-av, samba, hostapd, dnsmasq, ffmpeg)
-- Optimize memory for low-RAM systems (disable desktop services, enable swap)
-- Configure USB gadget kernel modules and hardware watchdog
-- Create dual disk images (427GB TeslaCam + 20GB LightShow)
-- Set up Samba shares and web interface with on-demand thumbnail generation
-- Configure systemd services with auto-restart on failure
-- Create `/Chimes` library and migrate existing lock chimes
+Some swap paths may be absent. **Stop if you need to preserve existing swap files.** Setup may move a regular `/var/swap` file to `/var/swap.old`, remove `/swapfile`, and change boot-time swap management.
 
-### 3. Access Web Interface
+Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings out of commits.
 
-Open `http://<pi-ip-address>:5000` or `http://<hostname>.local:5000` in your browser.
+| Setting | What to do |
+| --- | --- |
+| `network.samba_password`, `offline_ap.passphrase` | Replace both defaults. Set `offline_ap.enabled` to `false` if you do not need the fallback network. |
+| `disk_images.music_enabled` | Set to `false` to omit the Music drive. |
+| `setup.part1_size`, `setup.part2_size`, `setup.part3_size` | Leave blank for interactive sizing of TeslaCam, LightShow, and Music. Review the sizes against free space before you confirm. |
+| `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
+| `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
 
-### 4. Connect to Tesla
-
-Connect the Pi to your Tesla's USB port:
-- **Pi Zero 2 W**: Use USB port labeled "USB" (not "PWR")  
-- **Pi 4/5**: Use USB-C port
-
-Tesla will detect two separate USB drives automatically.
-
-## Usage
-
-### Operating Modes
-
-**Present USB Mode** (default on boot):
-- Pi appears as USB drives to Tesla
-- Partitions mounted read-only locally at `/mnt/gadget/part1-ro`, `/mnt/gadget/part2-ro`
-- Web interface: View/play only (no editing)
-- Samba shares disabled
-
-**Edit USB Mode**:
-- USB gadget disconnected
-- Partitions mounted read-write at `/mnt/gadget/part1`, `/mnt/gadget/part2`
-- Web interface: Full file management (upload, delete, organize)
-- Samba shares active for network access
-
-**Switch modes** via web interface or command line:
-```bash
-sudo /home/pi/TeslaUSB/present_usb.sh  # Activate Present mode
-sudo /home/pi/TeslaUSB/edit_usb.sh     # Activate Edit mode
-```
-
-### Network Access
-
-**Samba Shares** (Edit mode only):
-- `\\<pi-ip-address>\gadget_part1` - TeslaCam partition
-- `\\<pi-ip-address>\gadget_part2` - LightShow partition
-- Default credentials: username = `pi`, password = `tesla`
-
-**Offline Access Point**:
-When WiFi is unavailable, the Pi automatically creates a fallback access point:
-- SSID: `TeslaUSB` (configurable in `scripts/config.sh`)
-- Password: `teslausb1234` (change this!)
-- IP: `192.168.4.1`
-- Access web interface: `http://192.168.4.1:5000`
-- Control from web UI: Force start/stop AP or leave in auto mode
-  - **Start AP Now**: Forces AP on, persists across reboots (AP always on)
-  - **Stop AP**: Returns to auto mode, persists across reboots (AP only starts if WiFi fails)
-- Change credentials in `scripts/config.sh` before first use
-- **Note**: After clicking "Start AP Now" or "Stop AP" buttons, the status may not update immediately. Wait 10-20 seconds and refresh the page to see the current state.
-
-### Web Features
-
-**Settings Tab**:
-- Switch between Present USB and Edit USB modes
-- Configure offline access point (SSID, password, auto/manual mode)
-- View network status and Samba share information
-
-**Videos Tab**:
-- Browse all TeslaCam folders with auto-generated thumbnails
-- Play videos in browser or download to computer
-- Multi-camera session view (6 synchronized cameras)
-- Delete videos individually or in bulk (Edit mode only)
-- Low bandwidth mode for Pi Zero 2 W
-
-**Lock Chimes Tab**:
-- Upload WAV/MP3 files (auto-converted to Tesla format)
-- Preview all chimes with in-browser audio player
-- Set any chime as active `LockChime.wav`
-- Built-in audio editor with waveform visualization:
-  - Trim audio with visual waveform display
-  - Volume normalization presets (Broadcast, Streaming, Loud, Maximum)
-  - Real-time duration and file size preview
-  - Save as new file or replace existing
-- Schedule automatic chime changes (weekly, date, holiday, recurring)
-
-**Light Shows Tab**:
-- Upload and manage FSEQ + MP3/WAV light show files
-- Grouped display for matching files
-- Preview MP3/WAV audio in browser
-- Delete complete light show sets
-
-**Analytics Tab**:
-- Partition usage gauge and folder breakdown
-- Video count and size statistics
-- Configure cleanup policies (age, size, count-based)
-- Preview and execute cleanup operations
-
-## Configuration
-
-### Basic Settings
-
-Edit `setup_usb.sh` before running initial setup:
+**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules, and the watchdog, and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
 
 ```bash
-GADGET_DIR_DEFAULT="/home/pi/TeslaUSB"  # Installation directory
-PART1_SIZE="427G"                        # TeslaCam partition size
-PART2_SIZE="20G"                         # LightShow partition size
-WEB_PORT=5000                            # Web interface port
-SAMBA_PASS="tesla"                       # Samba password (change this!)
+cd ~/TeslaUSB
+sudo bash ./setup_usb.sh
 ```
 
-### Advanced Settings
+Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
 
-Edit `scripts/config.sh` after installation for offline access point:
+## Manage recordings and media
+
+- Open **Map** to browse events, trips, and clips. Available telemetry depends on the recording.
+- Use **Media** for chimes, light shows, wraps, plates, music, and Boombox sounds. Available controls depend on the disk images.
+- To edit files over Samba, stop recording first. Select **Settings** > **Enable Network Sharing**. This disconnects the drives from the car. Use `gadget_part1`, `gadget_part2`, and, if enabled, `gadget_part3`. Close all shares before you select **Reconnect to Tesla**.
+
+## Upgrade or recover
+
+1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
+2. Avoid [upgrade.sh](upgrade.sh) on this branch. It can discard local changes with `git reset --hard origin/main`. Its download fallback points to the original repository.
+3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
+4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
+
+For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
 ```bash
-OFFLINE_AP_ENABLED="true"              # Enable/disable fallback AP
-OFFLINE_AP_SSID="TeslaUSB"             # AP network name (change this!)
-OFFLINE_AP_PASSPHRASE="teslausb1234"   # AP password (change this!)
-OFFLINE_AP_IPV4_CIDR="192.168.4.1/24"  # AP IP address
-OFFLINE_AP_DISCONNECT_GRACE="30"       # Seconds offline before AP starts
-OFFLINE_AP_FORCE_MODE="auto"           # Persistent AP mode: auto, force_on, force_off
-# Note: AP always runs concurrently with WiFi client on a virtual interface
+ls /sys/class/udc
+df -h
+sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
+sudo journalctl -b -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
 ```
 
-Restart WiFi monitor after changes: `sudo systemctl restart wifi-monitor.service`
+## Upstream comparison
 
-## Maintenance
+The [earlier fork](https://github.com/unstatusthequo/TeslaUSB/commit/4effec670835bd76a32c1b6d58a1dc6c350dc4e9) lacks the archive queue. The [last recoverable upstream main](https://github.com/unstatusthequo/TeslaUSB/commit/2857ef00ca00064e63e17a3b3adc3f4b8a76bd0d) provides the installer, map UI, queue, and cloud sync. The original repository was inaccessible during review.
 
-### Upgrade to Latest Version
+This fork implements its own queue and resume changes. It excludes [Michael Hacker's separate throughput changes](https://github.com/pabloromeu/TeslaUSB/commit/02ec02810206c86d63dc1b31598f8958c3b25b04) and the later units switch, Wi-Fi changes, and machine-specific backup scripts in [Pablo Romeu's fork](https://github.com/pabloromeu/TeslaUSB/commit/10d75addbcaea854a68b076da9945b67cf3c0f26).
 
-```bash
-cd /home/pi/TeslaUSB
-./upgrade.sh
-```
+## Third-party licensing
 
-Pulls latest code from GitHub and prompts to run setup. Disk images and configuration are preserved.
+See [third-party notices](THIRD_PARTY_NOTICES.md) for the bundled libraries, fonts, icons, and other assets. The browser fetches lamejs separately.
 
-### Uninstall
-
-```bash
-cd /home/pi/TeslaUSB
-sudo ./cleanup.sh
-```
-
-Removes all files, services, and system configuration.
-
-## Systemd Services
-
-| Service/Timer | Purpose |
-|---------------|---------|  
-| `gadget_web.service` | Web interface (port 5000) |
-| `present_usb_on_boot.service` | Auto-present USB on boot with optional cleanup |
-| `chime_scheduler.timer` | Check scheduled chime changes every 60 seconds |
-| `wifi-monitor.service` | Manage offline access point |
-| `watchdog.service` | Hardware watchdog for system reliability |
-
-**Common Commands:**
-```bash
-# Check service status
-sudo systemctl status gadget_web.service
-
-# View logs
-sudo journalctl -u gadget_web.service -f
-
-# Restart web interface
-sudo systemctl restart gadget_web.service
-
-# Disable auto-present on boot
-sudo systemctl disable present_usb_on_boot.service
-```
-
-## Troubleshooting
-
-### Common Issues
-
-**Web interface not accessible:**
-```bash
-# Check service status and logs
-sudo systemctl status gadget_web.service
-sudo journalctl -u gadget_web.service -f
-```
-
-**Videos not showing:**
-- Verify correct mode (Present or Edit, not Unknown)
-- Check TeslaCam folder exists on partition 1
-- Confirm partition is properly mounted
-
-**Samba shares appear empty:**
-```bash
-# Force Samba refresh
-sudo smbcontrol all close-share gadget_part1
-sudo smbcontrol all close-share gadget_part2
-sudo systemctl restart smbd nmbd
-```
-
-**Tesla not recognizing new lock chime:**
-Try these steps in order:
-1. Power cycle Tesla (close doors, walk away 5+ minutes, wake up)
-2. Switch USB modes (Edit → wait 10s → Present)
-3. Physical reconnect (unplug Pi, wait 10s, plug back in)
-4. Tesla reboot (hold both scroll wheels until screen goes black)
-
-**Operation in Progress banner stuck:**
-```bash
-# Check and remove stale lock file if older than 120 seconds
-ls -lh /home/pi/TeslaUSB/.quick_edit_part2.lock
-rm /home/pi/TeslaUSB/.quick_edit_part2.lock
-```
-
-**iOS file upload not working:**
-- Use **Safari** on iOS (third-party browsers have restricted file access)
-- Desktop browsers work normally regardless of choice
-
-### Logs
-
-```bash
-# Web interface logs
-sudo journalctl -u gadget_web.service -f
-
-# Chime scheduler logs
-sudo journalctl -u chime_scheduler.service -f
-
-# System USB logs
-sudo dmesg | grep -i "mass_storage\|gadget"
-```
-
-## Technical Details
-
-**Dual-Drive Architecture:**
-- Two separate disk images (`usb_cam.img` 427GB exFAT, `usb_lightshow.img` 20GB FAT32)
-- Sparse files (only use space as needed)
-- Presented as dual-LUN USB gadget to Tesla
-
-**USB Gadget Implementation:**
-- Linux `g_mass_storage` kernel module via `libcomposite`
-- LUN 0: Read-write (ro=0) for TeslaCam recordings
-- LUN 1: Read-only (ro=1) for LightShow/Chimes (15-30% performance boost)
-
-**Concurrency Protection:**
-- `.quick_edit_part2.lock` file prevents race conditions
-- 10-second timeout, 120-second stale lock detection
-- All services and scripts respect lock state
-
----
-
-## Screenshots
-
-All screenshots shown in dark mode.
-
-<img src="examples/settings.png" alt="Settings Panel" width="400">
-<img src="examples/analytics.png" alt="Storage Analytics Dashboard" width="400">
-<img src="examples/videos-browser.png" alt="Video Browser" width="400">
-<img src="examples/session-view.png" alt="Multi-Camera Session View" width="400">
-<img src="examples/lock-chimes.png" alt="Lock Chimes Management" width="400">
-<img src="examples/lock-chime-editor-waveform.png" alt="Lock Chime Audio Editor with Waveform" width="400">
-<img src="examples/light-shows.png" alt="Light Shows Management" width="400">
-
+No project-wide license has been verified for the inherited TeslaUSB code. Dependency licenses do not grant redistribution rights for TeslaUSB or its builds.

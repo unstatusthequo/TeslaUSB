@@ -67,21 +67,21 @@
 }
 
 .analytics-card {
-    background: white;
-    border: 1px solid #ddd;
-    border-radius: 8px;
+    background: var(--bg-container, white);
+    border: 1px solid var(--border-color, #ddd);
+    border-radius: var(--radius-lg, 12px);
     padding: 20px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
-    transition: all 0.2s ease;
+    box-shadow: var(--shadow-sm, 0 1px 3px rgba(0,0,0,0.1));
+    transition: all var(--transition-normal, 0.2s ease);
 }
 
 .analytics-card:hover {
-    box-shadow: 0 4px 8px rgba(0,0,0,0.15);
+    box-shadow: var(--shadow-md, 0 4px 8px rgba(0,0,0,0.15));
 }
 
 .analytics-card h3 {
     margin-top: 0;
-    color: #333;
+    color: var(--text-primary, #333);
     font-size: 18px;
 }
 
@@ -879,6 +879,26 @@
     line-height: 1.6;
 }
 
+.last-check-result.status-healthy {
+    color: #2e7d32;
+}
+
+.last-check-result.status-repaired {
+    color: #ed6c02;
+}
+
+.last-check-result.status-recording {
+    color: #1976d2;
+}
+
+.last-check-result.status-errors {
+    color: #d32f2f;
+}
+
+.last-check-result.status-warning {
+    color: #ed6c02;
+}
+
 .last-check-never {
     color: #999;
     font-style: italic;
@@ -892,8 +912,10 @@
 
 .fsck-actions button {
     flex: 1;
-    min-width: 120px;
+    min-width: 100px;
     white-space: nowrap;
+    font-size: 0.85em;
+    padding: 8px 10px;
 }
 
 /* Mobile responsiveness for fsck section */
@@ -1020,6 +1042,26 @@
 
 [data-theme="dark"] .last-check-result {
     color: var(--text-primary);
+}
+
+[data-theme="dark"] .last-check-result.status-healthy {
+    color: #66bb6a;
+}
+
+[data-theme="dark"] .last-check-result.status-repaired {
+    color: #ffa726;
+}
+
+[data-theme="dark"] .last-check-result.status-recording {
+    color: #64b5f6;
+}
+
+[data-theme="dark"] .last-check-result.status-errors {
+    color: #ef5350;
+}
+
+[data-theme="dark"] .last-check-result.status-warning {
+    color: #ffa726;
 }
 
 [data-theme="dark"] .fsck-history-container {

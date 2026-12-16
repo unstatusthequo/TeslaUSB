@@ -1,9 +1,10 @@
 """Blueprint for storage analytics and monitoring."""
 
-import socket
-from flask import Blueprint, render_template, jsonify
+import os
+from flask import Blueprint, render_template, jsonify, request, redirect, url_for, flash
 
-from services.mode_service import mode_display
+from config import IMG_CAM_PATH
+from utils import get_base_context
 from services.partition_mount_service import check_operation_in_progress
 from services.analytics_service import (
     get_complete_analytics,
@@ -15,24 +16,30 @@ from services.analytics_service import (
 analytics_bp = Blueprint('analytics', __name__, url_prefix='/analytics')
 
 
+@analytics_bp.before_request
+def _require_cam_image():
+    if not os.path.isfile(IMG_CAM_PATH):
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({"error": "Feature unavailable"}), 503
+        flash("This feature is not available because the required disk image has not been created.")
+        return redirect(url_for('mode_control.index'))
+
+
 @analytics_bp.route("/")
 def dashboard():
     """Storage analytics dashboard page."""
-    token, label, css_class, share_paths = mode_display()
-    
+    ctx = get_base_context()
+
     # Check if operation in progress (though analytics reads from part1, not affected by quick_edit_part2)
     op_status = check_operation_in_progress()
-    
+
     analytics = get_complete_analytics()
-    
+
     return render_template(
         'analytics.html',
         page='analytics',
-        mode_label=label,
-        mode_class=css_class,
-        mode_token=token,
+        **ctx,
         analytics=analytics,
-        hostname=socket.gethostname(),
         operation_in_progress=op_status['in_progress'],
         lock_age=op_status.get('lock_age', 0),
         estimated_completion=op_status.get('estimated_completion', 0),

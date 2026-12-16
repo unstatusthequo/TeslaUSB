@@ -1,0 +1,31 @@
+# TeslaUSB changelog
+
+## Unreleased
+
+These entries describe the archive development tree. The linked pull requests show the current review and merge status. A merge into another development branch does not by itself put a change on [main](https://github.com/unstatusthequo/TeslaUSB/tree/main).
+
+| Review order | Change | What to expect |
+| --- | --- | --- |
+| [#3](https://github.com/unstatusthequo/TeslaUSB/pull/3) | Adopt the [last recoverable upstream main](https://github.com/unstatusthequo/TeslaUSB/commit/2857ef00ca00064e63e17a3b3adc3f4b8a76bd0d) | Adds interactive image sizing, `config.yaml`, the port 80 web app, a local archive, and optional cloud sync to the [earlier fork](docs/operator/LEGACY_SETUP.md). |
+| [#2](https://github.com/unstatusthequo/TeslaUSB/pull/2) | [Fix the queue stall](https://github.com/unstatusthequo/TeslaUSB/commit/825d2106c64ae0c96a2d95d96a62f0b18bb3312c) | A clip that exceeds the copy budget yields to eligible clips. Both queue readers release the claim without charging an archive failure. |
+| [#4](https://github.com/unstatusthequo/TeslaUSB/pull/4) | [Resume large copies](https://github.com/unstatusthequo/TeslaUSB/commit/73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a) | One staged copy can make progress across turns. A changed source or partial invalidates the checkpoint. A failed disk flush preserves the previous archive. |
+
+[PR #1](https://github.com/unstatusthequo/TeslaUSB/pull/1) covers a swap-file collision on the earlier installer. The proposed baseline already moves a legacy `/var/swap` file before package installation. Cleanup after an interrupted install still needs a separate check.
+
+### Verification
+
+On 2026-12-16, the Linux ARM64 test suite passed at all three code revisions. The baseline passed 2,088 tests, the queue fix passed 2,093, and resumable copying passed 2,102.
+
+A separate copy test held simulated disk usage at 95%. Before resume, only the 8 KiB clip finished. With resume, both queue readers copied that clip first, then the 121 MiB and 245 MiB clips. All SHA-256 hashes matched. The test used synthetic media and a simulated clock. See the [worker tests](tests/test_archive_worker.py) for regression cases.
+
+To rerun the archive regressions in a Linux test environment with the project dependencies installed, run this command from the repository root.
+
+```bash
+python -m pytest -q tests/test_archive_worker.py tests/test_pipeline_queue_dualwrite.py
+```
+
+### Before a release
+
+- Verify the rights to distribute the inherited code and assets. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+- Check setup, swap cleanup, and recovery on a spare card.
+- Test simultaneous recording and archiving under storage pressure on a Pi. Check for watchdog resets, lost clips, and playback failures in the vehicle.
