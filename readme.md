@@ -84,13 +84,17 @@ Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Z
 3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
+**If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. The third unresolved startup in ten minutes skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
+
+After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
+
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
 ```bash
 ls /sys/class/udc
 df -h
 sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
-sudo journalctl -b -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
+sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
 ```
 
 ## Upstream comparison
