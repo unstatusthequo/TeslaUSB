@@ -105,6 +105,17 @@ The monitor reads up to 128 kernel messages and 32 filesystem check messages fro
 
 Local code in the web process can read `services.media_health.snapshot()`. It returns `None` before the first sample or after 150 seconds without a refresh. Version 1 includes `age_seconds`, `mounts`, `devices`, `kernel_window_complete`, `power`, cached `recording` context and open `alerts`. Recording age is relative to the sample. A missing value gives no verdict. Each alert has an opaque `id`, `code`, suggested `action` and `evidence_current`. Disk alerts list the affected `roles`. Polls return the same incident until two clear observations resolve it. Missing evidence keeps it open. A change in disk sequence resets the disk's history. A web service restart resets all in-memory trends and IDs. At startup the monitor matches this boot's messages by device name. If you swapped a drive while the service was down, messages may describe the previous drive.
 
+### Enable manufacturer health reports
+
+The background monitor can read a controller report for a disk that backs the OS or a configured image. Both options are off by default. On 64-bit ARM or x86 Linux, edit the existing `web` section of `config.yaml` and restart the web service when convenient.
+
+- For a directly attached PCIe NVMe drive, set `nvme_health: true`. The monitor reads the controller-wide [NVMe SMART log](https://github.com/linux-nvme/libnvme/blob/master/src/nvme/types.h#L3427-L3436) with pending events retained. `nvme_smart` reports the `critical_warning` bit mask and the controller's estimated `percentage_used`. Values can exceed 100. A value of 255 means at least 255%.
+- For a [Swissbit S-56u](https://www.mouser.com/catalog/specsheets/Swissbit_02-03-2025_S-56u_data_sheet.pdf#page=23) in a native SD slot, confirm the model and its support for section 9 of the data sheet first. Set `swissbit_s56u_cid_sha256` to the quoted, lowercase SHA-256 digest of the first 15 binary bytes of that card's CID. Decode the first 30 hexadecimal characters of the whole disk's `device/cid` sysfs attribute before hashing. The last byte contains CRC and end bits. Keep the digest private. The vendor ID alone cannot confirm the model. Only the pinned card receives the vendor's read-only CMD56 request. `swissbit_s56u` reports `remaining_percent` for the user area directly from the card.
+
+With either option enabled, local code can read `devices[].manufacturer_health` from the v1 snapshot. Each report includes `source` and `age_seconds` at sampling time. Add the snapshot age for the current age. The monitor tries once per hour per identified disk while the service runs. It waits up to two seconds for each helper. A timeout stops the wait, though the kernel may still be handling the request. Reads can wake a device. No self-test runs.
+
+Missing, denied, stale or unsupported reports give `null`. USB bridges, SATA, virtual namespaces and ordinary microSD cards get no health command. Leave permissions unchanged. Clear the card setting or set the NVMe option to `false` and restart to disable a reader. Dashboard checks and alerts remain separate. The Linux `write_latency_ms` estimate describes workload and never supplies a wear percentage.
+
 ### Check a spare card offline
 
 Use a separate offline x86-64 Linux workstation with a native PCI SD reader, disk sequence support and no configured loop devices. Use only an idle, hardware write-locked spare that Linux reports as read-only. Keep the active TeslaUSB card in the Pi. USB readers and gadget hosts are unsupported.

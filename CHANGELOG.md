@@ -12,6 +12,8 @@
 
 ### Storage warnings
 
+- [#44](https://github.com/unstatusthequo/TeslaUSB/issues/44) adds optional [manufacturer health reports](readme.md#enable-manufacturer-health-reports) for pinned Swissbit S-56u cards and native PCIe NVMe drives to the local storage snapshot. Both readers default to off.
+
 - [#41](https://github.com/unstatusthequo/TeslaUSB/issues/41) adds a read-only [Storage Health dashboard](readme.md#check-storage-health) to Settings. It ranks risks, shows observation ages and the latest verified backup, and suggests safe next steps.
 
 - [#40](https://github.com/unstatusthequo/TeslaUSB/issues/40) adds [passive storage checks](readme.md#what-the-storage-monitor-observes). The web service keeps local warnings for disk errors, read-only mounts, repeated repairs and slow writes. It tracks space and power separately.

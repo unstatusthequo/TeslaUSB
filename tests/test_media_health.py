@@ -288,3 +288,93 @@ def test_temporary_loss_of_disk_sequence_does_not_replace_the_card(device):
     assert device.monitor.sample(120)['alerts'][0]['id'] == alert['id']
     (device.disk / 'diskseq').write_text('5')
     assert device.monitor.sample(180)['alerts'] == [alert]
+
+
+def test_opt_in_unconfirmed_card_stays_unknown(device, monkeypatch):
+    monkeypatch.setitem(config.config['web'], 'swissbit_s56u_cid_sha256', 'a' * 64)
+    sample = device.monitor.sample(60)
+    assert sample['devices'][0]['manufacturer_health'] is None
+
+
+@pytest.fixture
+def helper(tmp_path, monkeypatch):
+    script = tmp_path / 'synthetic.py'
+    monkeypatch.setattr(media, '_REPORT_HELPER', script)
+    calls = tmp_path / 'calls'
+    script.write_text(f"""
+import json
+import sys
+import time
+from pathlib import Path
+
+assert len(sys.argv) == 1
+path, generation, pin = json.load(sys.stdin)
+with Path({str(calls)!r}).open('a') as log:
+    log.write('x')
+print('private', file=sys.stderr)
+response = (Path(path) / 'response').read_bytes()
+if response == b'timeout':
+    time.sleep(30)
+if response == b'replace':
+    (Path(path) / 'diskseq').write_text('9')
+    response = bytes([50])
+sys.stdout.buffer.write(response)
+""")
+    return calls
+
+
+@pytest.mark.parametrize('pin', [None, True, 'invalid', '0' * 63])
+def test_disabled_or_malformed_opt_in_never_launches_helper(device, helper, monkeypatch, pin):
+    monkeypatch.setitem(config.config['web'], 'swissbit_s56u_cid_sha256', pin)
+    monkeypatch.setitem(config.config['web'], 'nvme_health', 'true')
+    assert 'manufacturer_health' not in device.monitor.sample(60)['devices'][0]
+    assert not helper.exists()
+
+
+def test_report_is_cached_per_disk_generation_and_separate_from_latency(device, helper, monkeypatch, capfd):
+    pin = 'a' * 64
+    monkeypatch.setitem(config.config['web'], 'swissbit_s56u_cid_sha256', pin)
+    response = device.disk / 'response'
+    response.write_bytes(bytes([62]))
+    first = device.monitor.sample(60)
+    assert first['devices'][0]['manufacturer_health'] == dict(
+        source='swissbit_s56u', remaining_percent=62, age_seconds=0)
+    assert 'mmcblk' not in json.dumps(first) and pin not in json.dumps(first)
+    (device.disk / 'stat').write_text('0 0 0 0 110 1 200 1500 0 0 0')
+    cached = device.monitor.sample(120)['devices'][0]
+    assert cached['write_latency_ms'] == 100
+    assert cached['manufacturer_health']['age_seconds'] == 60
+    assert helper.read_text() == 'x'
+    (device.disk / 'diskseq').write_text('6')
+    response.write_bytes(bytes([0]))
+    assert device.monitor.sample(180)['devices'][0]['manufacturer_health']['remaining_percent'] == 0
+    response.write_bytes(b'private')
+    failed = device.monitor.sample(3780)
+    assert failed['devices'][0]['manufacturer_health'] is None
+    assert 'private' not in json.dumps(failed)
+    response.write_bytes(b'replace')
+    assert device.monitor.sample(7380)['devices'][0]['manufacturer_health'] is None
+    assert helper.read_text() == 'xxxx'
+    assert capfd.readouterr() == ('', '')
+
+
+def test_nvme_timeout_preserves_alert_and_recovers_when_due(device, helper, monkeypatch):
+    monkeypatch.setitem(config.config['web'], 'nvme_health', True)
+    disk = media.SYS_DEV / 'nvme0n1'
+    disk.mkdir()
+    (disk / 'diskseq').write_text('8')
+    (media.SYS_DEV / '259:0').symlink_to(disk)
+    monkeypatch.setattr(media, '_filesystem', lambda path: ('259:0', device.info))
+    device.info.f_bavail = 0
+    (disk / 'response').write_bytes(b'timeout')
+    for now in (60, 120):
+        sample = device.monitor.sample(now)
+        assert codes(sample) == {'space'}
+        assert sample['devices'][0]['manufacturer_health'] is None
+    assert helper.read_text() == 'x'
+    (disk / 'response').write_bytes(bytes([121, 4]))
+    report = device.monitor.sample(3660)['devices'][0]['manufacturer_health']
+    assert report == dict(source='nvme_smart', percentage_used=121, critical_warning=4, age_seconds=0)
+    (disk / 'diskseq').unlink()
+    assert device.monitor.sample(3720)['devices'][0]['manufacturer_health'] is None
+    assert helper.read_text() == 'xx'
