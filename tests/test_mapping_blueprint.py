@@ -288,6 +288,21 @@ class TestApiEventsDateFilter:
         assert len(events) == 1600
 
 
+def test_event_details_ignores_sidecar_at_another_timestamp(client, tmp_path, monkeypatch):
+    from blueprints import mapping
+
+    monkeypatch.setattr(mapping, 'get_teslacam_path', lambda: str(tmp_path))
+    event = tmp_path / 'SavedClips' / '2026-05-04_08-00-00'
+    event.mkdir(parents=True)
+    (event / '2026-05-04_08-00-00-front.mp4').write_bytes(b'\x00\x00\x00\x14ftypisom')
+    (event / '2026-05-04_08-01-00-back.json').write_text('{}')
+
+    response = client.get(f'/api/event-details/SavedClips/{event.name}')
+    assert response.status_code == 200
+    assert response.get_json()['clip_count'] == 1
+    assert response.get_json()['camera_count'] == 1
+
+
 # ---------------------------------------------------------------------------
 # /api/all-routes
 # ---------------------------------------------------------------------------
