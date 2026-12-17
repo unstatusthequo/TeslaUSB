@@ -1384,6 +1384,49 @@ class TestRetentionRespectsCloudSync:
             archive_watchdog.stop_watchdog(timeout=5.0)
 
 
+@pytest.fixture(params=["age", "capacity"])
+def cloud_cleanup(request, tmp_path, db, archive_root, monkeypatch):
+    import config
+    from services import cloud_rclone_service as rclone, crypto_utils
+
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: simulated, delete_unsynced: null}")
+    credentials = tmp_path / "credentials"
+    monkeypatch.setattr(config, "CONFIG_YAML", str(settings))
+    monkeypatch.setattr(config, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(rclone, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(config, "CLOUD_ARCHIVE_DB_PATH", str(tmp_path / "cloud.db"))
+    monkeypatch.setattr(crypto_utils, "GADGET_DIR", str(tmp_path))
+    monkeypatch.setattr(crypto_utils, "_get_machine_id", lambda: "simulated")
+    monkeypatch.setattr(crypto_utils, "_get_pi_serial", lambda: "simulated")
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, "_safe_disk_usage", lambda _: _fake_usage(0))
+    clip = Path(_make_archive_mp4(archive_root, "front.mp4", mtime=12345))
+    digest = sha256(clip.read_bytes()).digest()
+
+    def run():
+        if request.param == "age":
+            summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+            deleted = summary["deleted_count"]
+        else:
+            summary = archive_watchdog._run_capacity_prune(archive_root, db)
+            deleted = summary["capacity_deleted_count"]
+        if clip.exists():
+            assert sha256(clip.read_bytes()).digest() == digest
+        return deleted
+
+    return run, settings, credentials, clip
+
+
+def test_missing_credentials_keep_unverified_clip(cloud_cleanup):
+    run, _, credentials, clip = cloud_cleanup
+    credentials.touch()
+    assert run() == 0
+    credentials.unlink()
+    assert run() == 0
+    assert clip.exists()
+
+
 class TestResolveDeleteUnsynced:
     """Phase 1 item 1.3 — auto-default resolution when YAML key is unset."""
 
