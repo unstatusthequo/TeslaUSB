@@ -34,6 +34,14 @@ The check reads MP4 headers for the four most recently modified files per camera
 
 The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
 
+## Preserve a clip that will not play
+
+If playback fails, the map viewer checks the selected camera file. It distinguishes a missing file from an empty one, an unreadable header, an incomplete MP4, and an unsupported format. A recent modification time suggests the car may still be writing. Reopen the clip after recording stops.
+
+**Possibly encrypted** means an opaque file came from `EncryptedClips` or the viewer found a top-level MP4 protection header (`pssh`). A bad header alone proves nothing about encryption. The viewer checks a limited number of container headers. It cannot verify every frame, confirm encryption, or decrypt video. It never asks for keys.
+
+Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original. The automatic SD archive still requires a complete MP4 structure and may reject an opaque file.
+
 ## Download an event
 
 On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.

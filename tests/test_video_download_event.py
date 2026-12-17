@@ -142,3 +142,20 @@ def test_download_event_cleans_up_after_disk_full_and_retry(client, tmp_path, te
         with ZipFile(BytesIO(response.data)) as archive:
             assert archive.read(video.name) == b"original footage"
     assert not list(staging.iterdir())
+
+
+@pytest.mark.parametrize("folder", ["RecentClips", "SavedClips"])
+def test_opaque_clip_download_and_zip_keep_original_bytes(client, teslacam, folder):
+    directory = teslacam / folder
+    if folder == "SavedClips":
+        directory /= EVENT
+    directory.mkdir(parents=True)
+    clip = directory / f"{EVENT}-front.mp4"
+    original = bytes(range(256)) * 128
+    clip.write_bytes(original)
+    with client.get(f"/videos/download/{clip.relative_to(teslacam)}") as response:
+        assert response.data == original
+    with client.get(f"/videos/download_event/{folder}/{EVENT}") as response:
+        with ZipFile(BytesIO(response.data)) as archive:
+            assert archive.read(clip.name) == original
+    assert clip.read_bytes() == original

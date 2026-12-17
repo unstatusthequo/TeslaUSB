@@ -295,5 +295,60 @@ class TestManualUploadCoordination:
         # Either the worker captured the error or the finally cleared running.
         assert task_coordinator.is_busy() is False
 
+    @pytest.mark.parametrize("folder, suffix", [
+        ("SavedClips", "mp4"), ("RecentClips", "mp4"), ("SavedClips", "mov"),
+    ])
+    def test_manual_archive_passes_opaque_original_to_transport(self, tmp_path, monkeypatch, folder, suffix):
+        from pathlib import Path
+        from subprocess import CompletedProcess
+        from unittest.mock import Mock
 
+        event = "2026-05-04_08-00-00"
+        directory = tmp_path / folder
+        if folder == "SavedClips":
+            directory /= event
+        directory.mkdir(parents=True)
+        clip = directory / f"{event}-front.{suffix}"
+        original = bytes(range(256)) * 128
+        clip.write_bytes(original)
+        other = directory / f"{event}-back.AVI"
+        other.write_bytes(b"other camera")
+        if folder == "RecentClips":
+            (directory / f"{event}0-front.mp4").write_bytes(b"unrelated")
+            (directory / f"{event}-link.mp4").symlink_to(clip)
+        if suffix == "mov":
+            (directory / "notes.txt").write_text("unrelated")
+            (directory / "other").mkdir()
+            (directory / "other/old.mp4").write_bytes(b"unrelated")
+        transferred = {}
+        destination = f"/{folder}/{event}" if folder == "SavedClips" else f"/{folder}"
 
+        def transport(command, **kwargs):
+            if "copy" in command:
+                assert command[-1].endswith(destination)
+                root = Path(command[-2])
+                files = [p for p in root.rglob("*") if p.is_file()]
+                transferred.update({p.name: p.read_bytes() for p in files})
+            if "copyto" in command:
+                source = Path(command[-2])
+                assert command[-1].endswith(f"{destination}/{source.name}")
+                transferred[source.name] = source.read_bytes()
+            return CompletedProcess(command, 0, "", "")
+
+        monkeypatch.setattr(svc, "_load_creds", lambda: {"type": "test"})
+        monkeypatch.setattr(svc, "_write_temp_conf", lambda _: "unused")
+        monkeypatch.setattr(svc, "_remove_temp_conf", lambda: None)
+        monkeypatch.setattr(svc, "_capture_refreshed_token", lambda _: None)
+        monkeypatch.setattr("services.mapping_service._refresh_ro_mount", lambda _: None)
+        monkeypatch.setattr(svc.subprocess, "run", transport)
+        thread = Mock()
+        monkeypatch.setattr(svc.threading, "Thread", thread)
+        assert not svc.archive_event("..", event, str(tmp_path))[0]
+        thread.assert_not_called()
+        assert svc.archive_event(folder, event, str(tmp_path))[0]
+        thread.return_value.start.assert_called_once()
+        worker = thread.call_args.kwargs
+        worker["target"](*worker["args"])
+        assert svc.get_archive_status()["completed"]
+        assert transferred == {clip.name: original, other.name: b"other camera"}
+        assert clip.read_bytes() == original

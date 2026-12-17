@@ -1,4 +1,4 @@
-from services.video_service import get_event_details
+from services.video_service import get_event_details, playback_files
 
 
 MP4_HEADER = b"\x00\x00\x00\x14ftypisom"
@@ -14,7 +14,7 @@ def test_event_groups_camera_videos_in_playback_order(tmp_path):
         "event.mp4",
     ):
         (event / name).write_bytes(MP4_HEADER)
-    (event / "2026-05-04_08-01-00-back.avi").write_bytes(b"encrypted")
+    (event / "2026-05-04_08-01-00-back.avi").write_bytes(b"opaque")
     (event / "2026-05-04_08-01-00-left_pillar.json").write_text("{}")
 
     details = get_event_details(tmp_path, event.name)
@@ -25,8 +25,7 @@ def test_event_groups_camera_videos_in_playback_order(tmp_path):
     assert current["camera_videos"]["front"] == "2026-05-04_08-01-00-front.Mp4"
     assert current["camera_videos"]["back"] == "2026-05-04_08-01-00-back.avi"
     assert current["camera_videos"]["left_pillar"] is None
-    assert current["encrypted_videos"]["front"] is False
-    assert current["encrypted_videos"]["back"] is True
+    assert "encrypted_videos" not in current
     assert last["camera_videos"]["right_pillar"] == "2026-05-04_08-02-00-right_pillar.MkV"
 
 
@@ -70,3 +69,11 @@ def test_linked_videos_do_not_create_an_event(tmp_path):
     (event / "event.mp4").symlink_to(target)
 
     assert get_event_details(tmp_path, event.name) is None
+
+
+def test_playback_prefers_mp4_when_multiple_formats_exist(tmp_path):
+    stamp = "2026-05-04_08-00-00"
+    for name in (f"{stamp}-front.mp4", f"{stamp}-front.AVI", f"{stamp}-Back.MOV"):
+        (tmp_path / name).touch()
+
+    assert playback_files(tmp_path) == [{"front": f"{stamp}-front.mp4", "back": f"{stamp}-Back.MOV"}]

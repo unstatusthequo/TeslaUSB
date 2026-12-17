@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 from config import (
     GADGET_DIR,
     CLOUD_PROVIDER_CREDS_PATH,
+    VIDEO_EXTENSIONS,
 )
 
 logger = logging.getLogger(__name__)
@@ -900,28 +901,23 @@ def archive_event(folder: str, event_name: str, teslacam_base: str) -> Tuple[boo
     except Exception:
         pass
 
-    # Determine local path and collect files
-    event_dir = os.path.join(teslacam_base, folder, event_name)
-    if os.path.isdir(event_dir):
-        # Event-based structure (SentryClips, SavedClips)
-        local_path = event_dir
-        files = [f for f in os.listdir(event_dir)
-                 if f.lower().endswith(('.mp4', '.ts'))]
-        total_size = sum(os.path.getsize(os.path.join(event_dir, f))
-                         for f in files)
-    else:
-        # Flat structure (RecentClips) — find matching session files
-        folder_dir = os.path.join(teslacam_base, folder)
-        files = [f for f in os.listdir(folder_dir)
-                 if f.startswith(event_name) and f.lower().endswith(('.mp4', '.ts'))]
-        if not files:
-            return False, "No video files found for this event."
-        total_size = sum(os.path.getsize(os.path.join(folder_dir, f))
-                         for f in files)
-        local_path = folder_dir
-
+    if any(not part or part in ('.', '..') or '/' in part or '\\' in part or '\0' in part
+           for part in (folder, event_name)):
+        return False, "Invalid event path."
+    folder_dir = os.path.join(teslacam_base, folder)
+    event_dir = os.path.join(folder_dir, event_name)
+    if os.path.islink(folder_dir) or os.path.islink(event_dir):
+        return False, "Invalid event path."
+    nested = os.path.isdir(event_dir)
+    local_path = event_dir if nested else folder_dir
+    extensions = VIDEO_EXTENSIONS + ('.ts',)
+    with os.scandir(local_path) as entries:
+        files = [e.name for e in entries
+                 if (nested or e.name.startswith(event_name + '-'))
+                 and e.name.lower().endswith(extensions) and e.is_file(follow_symlinks=False)]
     if not files:
         return False, "No video files found."
+    total_size = sum(os.path.getsize(os.path.join(local_path, f)) for f in files)
 
     # Relative path for cloud destination: folder/event_name/
     rel_path = f"{folder}/{event_name}"
@@ -944,8 +940,7 @@ def archive_event(folder: str, event_name: str, teslacam_base: str) -> Tuple[boo
 
     thread = threading.Thread(
         target=_archive_worker,
-        args=(local_path, rel_path, files, total_size, creds,
-              os.path.isdir(event_dir)),
+        args=(local_path, rel_path, files, total_size, creds, nested),
         daemon=True,
     )
     thread.start()
@@ -1018,7 +1013,9 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
         # but do NOT re-write the conf — rclone already updated it
         _capture_refreshed_token(creds)
 
-        if is_event_dir:
+        # Preserve the existing whole-event backup for MP4 and TS events.
+        # A newly eligible format must not opt unrelated files into upload.
+        if is_event_dir and any(f.lower().endswith(('.mp4', '.ts')) for f in files):
             remote_dest = f"{remote_base}/{rel_path}"
             logger.info("Archive: rclone copy %s → %s", local_path, remote_dest)
             result = subprocess.run(
@@ -1039,7 +1036,8 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
             if result.stderr.strip():
                 logger.warning("Archive: rclone stderr: %s", result.stderr.strip()[:500])
         else:
-            remote_folder = f"{remote_base}/{os.path.dirname(rel_path)}"
+            target = rel_path if is_event_dir else os.path.dirname(rel_path)
+            remote_folder = f"{remote_base}/{target}"
             all_ok = True
             for i, f in enumerate(files):
                 if _archive_cancel.is_set():
