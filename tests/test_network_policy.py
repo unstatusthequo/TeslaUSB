@@ -285,6 +285,9 @@ def test_wifi_credentials_use_settings_bus_not_argv(existing, monkeypatch, caplo
     assert profile["802-11-wireless-security"] == {"key-mgmt": "wpa-psk", "psk": password}
     assert profile["802-11-wireless"]["ssid"] == PRIVATE.encode()
     assert password not in caplog.text + str(error.value) + repr(commands)
+    assert [cmd[-3:] for cmd in commands if "delete" in cmd] == [
+        ["delete", "uuid", profile["connection"]["uuid"]]
+    ]
 
 
 @pytest.mark.parametrize("activated", [True, False])
@@ -313,12 +316,41 @@ def test_same_ssid_needs_new_uuid_for_success(radio, monkeypatch, activated):
     assert result["action"] == ("connected" if activated else "reverted")
     up = next(cmd for cmd in commands if "up" in cmd)
     assert up[up.index("up"):] == ["up", "uuid", candidate, "ifname", "wlan0"]
+    deleted = [cmd[-3:] for cmd in commands if "delete" in cmd]
     if activated:
+        assert not deleted
         promote.assert_called_once_with(candidate)
         assert policy.current().kind == "restricted"
     else:
+        assert deleted == [["delete", "uuid", candidate]]
         promote.assert_not_called()
         assert policy.current().uuid == HOME
+
+
+@pytest.mark.parametrize("previous", [HOME, OPEN])
+def test_failed_activation_restores_only_previous_secure_uuid(radio, monkeypatch, previous):
+    radio.active = previous
+    monkeypatch.setattr(wifi_service, "_save_station", lambda *_: PHONE)
+    monkeypatch.setattr(wifi_service, "_save_wifi_status", lambda status: None)
+    monkeypatch.setattr(wifi_service, "_start_fallback_ap", lambda: True)
+    monkeypatch.setattr(wifi_service.time, "sleep", lambda _: None)
+    attempts = []
+
+    def run(cmd, **kwargs):
+        if "up" in cmd:
+            uid = cmd[cmd.index("uuid") + 1]
+            attempts.append(uid)
+            if uid == PHONE:
+                radio.active = None
+                raise subprocess.TimeoutExpired(cmd, 30)
+            radio.active = uid
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = wifi_service.update_wifi_credentials(PRIVATE, "synthetic-password")
+    assert not result["success"]
+    assert result["action"] == ("reverted" if previous == HOME else "ap_started")
+    assert attempts == ([PHONE, HOME] if previous == HOME else [PHONE])
 
 
 def test_preferred_auth_failure_backs_off_across_monitor_cycles(radio, monkeypatch):
