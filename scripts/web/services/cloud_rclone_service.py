@@ -9,6 +9,7 @@ the hardware-bound key, and persist it for the sync service to use.
 No custom OAuth logic — rclone handles all provider-specific auth.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -675,23 +676,65 @@ def _capture_refreshed_token(original_creds: dict, conf_path=None) -> None:
         logger.warning("Failed to capture refreshed token: %s", e)
 
 
+def _decrypt_creds(encrypted: bytes, key: bytes) -> dict:
+    from cryptography.fernet import Fernet
+
+    creds = json.loads(Fernet(key).decrypt(encrypted).decode())
+    return creds if isinstance(creds, dict) else {}
+
+
+class PruneCredentials:
+    """Reuse only the authenticated destination ID within one protected pass.
+
+    The caller holds _credential_lock through the unlink.
+    """
+
+    def __init__(self):
+        self._fingerprint = None
+        self._destination_id = None
+
+    @staticmethod
+    def _snapshot():
+        from pathlib import Path
+        from services.crypto_utils import encryption_inputs
+
+        return Path(CLOUD_PROVIDER_CREDS_PATH).read_bytes(), encryption_inputs()
+
+    def destination_id(self) -> Optional[str]:
+        fingerprint = None
+        try:
+            from services.crypto_utils import derive_encryption_key
+
+            encrypted, inputs = self._snapshot()
+            fingerprint = tuple(hashlib.sha256(b).digest() for b in (encrypted, *inputs))
+            if fingerprint == self._fingerprint:
+                return self._destination_id
+
+            key = derive_encryption_key(inputs=inputs)
+            candidate = _decrypt_creds(encrypted, key).get("_destination_id")
+            if (isinstance(candidate, str) and candidate.strip()
+                    and self._snapshot() == (encrypted, inputs)):
+                self._fingerprint = fingerprint
+                self._destination_id = candidate
+                return candidate
+        except Exception:
+            # Exception details can contain credentials.
+            pass
+        self._fingerprint = fingerprint
+        self._destination_id = None
+        return None
+
+
 def _load_creds() -> dict:
     """Load and decrypt stored credentials. Returns empty dict on failure."""
     if not os.path.isfile(CLOUD_PROVIDER_CREDS_PATH):
         return {}
     try:
         from services.crypto_utils import derive_encryption_key
-        from cryptography.fernet import Fernet
 
         key = derive_encryption_key()
-        fernet = Fernet(key)
-
         with open(CLOUD_PROVIDER_CREDS_PATH, 'rb') as f:
-            encrypted = f.read()
-
-        decrypted = fernet.decrypt(encrypted).decode()
-        creds = json.loads(decrypted)
-        return creds if isinstance(creds, dict) else {}
+            return _decrypt_creds(f.read(), key)
     except Exception as e:
         logger.error("Failed to load cloud credentials: %s", e)
         return {}

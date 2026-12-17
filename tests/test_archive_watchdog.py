@@ -1143,7 +1143,12 @@ class TestNoUSBGadgetCalls:
 # ---------------------------------------------------------------------------
 
 
-def _make_cloud_db(tmp_path):
+def _make_cloud_db(tmp_path, monkeypatch):
+    settings = tmp_path / "cloud.yaml"
+    settings.write_text("cloud_archive: {provider: simulated}")
+    monkeypatch.setattr("config.CONFIG_YAML", str(settings))
+    monkeypatch.setattr("services.cloud_rclone_service.PruneCredentials.destination_id",
+                        lambda self: "test-id")
     from services import cloud_archive_service as cloud
     db_path = str(tmp_path / "cloud_sync.db")
     cloud._init_cloud_tables(db_path).close()
@@ -1164,7 +1169,8 @@ def _record_synced(cloud_db, file_path, status='synced', local=None):
             conn.execute(
                 """INSERT INTO cloud_verification(file_path,inventory,target,level,checked_at)
                    VALUES (?,?,?,'hash',?)""",
-                (file_path, json.dumps({clip.name: file_stamp(clip)}), cloud._target(), time.time()),
+                (file_path, json.dumps({clip.name: file_stamp(clip)}),
+                 cloud._target({"_destination_id": "test-id"}), time.time()),
             )
 
 
@@ -1179,8 +1185,7 @@ class TestRetentionRespectsCloudSync:
 
     @pytest.fixture
     def cloud_db(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("services.cloud_archive_service._load_provider_creds", lambda: {"fake": True})
-        return _make_cloud_db(tmp_path)
+        return _make_cloud_db(tmp_path, monkeypatch)
 
     def test_unsynced_old_clip_is_kept_when_protection_on(
         self, db, archive_root, cloud_db, monkeypatch,
@@ -2474,8 +2479,7 @@ def full_archive(tmp_path, db, archive_root, monkeypatch):
     now = time.time()
     protected = Path(_make_archive_mp4(archive_root, 'SavedClips/rear.mp4', mtime=now - 2))
     synced = _make_archive_mp4(archive_root, 'SavedClips/old.mp4', mtime=now - 1)
-    cloud = _make_cloud_db(tmp_path)
-    monkeypatch.setattr("services.cloud_archive_service._load_provider_creds", lambda: {"fake": True})
+    cloud = _make_cloud_db(tmp_path, monkeypatch)
     _record_synced(cloud, synced)
     _record_synced(cloud, str(protected), status='pending')
     monkeypatch.setattr(archive_watchdog, '_retention_state', archive_watchdog._retention_state.copy())

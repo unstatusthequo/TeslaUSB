@@ -330,8 +330,11 @@ def test_partial_event_never_authorizes_age_or_capacity_deletion(sim, tmp_path, 
         conn.execute(
             """INSERT INTO cloud_verification(file_path,inventory,target,level,checked_at)
                VALUES (?, ?, ?, 'hash', 0)""",
-            (FRONT, json.dumps({"front.mp4": file_stamp(archive / FRONT)}), svc._target()),
+            (FRONT, json.dumps({"front.mp4": file_stamp(archive / FRONT)}),
+             svc._target({"_destination_id": "simulated"})),
         )
+    monkeypatch.setattr("services.cloud_rclone_service.PruneCredentials.destination_id",
+                        lambda self: "simulated")
     monkeypatch.setattr(archive_watchdog, "_resolve_delete_unsynced", lambda: False)
     monkeypatch.setattr(archive_watchdog, "_is_cloud_configured", lambda: True)
     monkeypatch.setattr(archive_watchdog, "_resolve_cloud_db_path", lambda: sim.db)
@@ -516,6 +519,9 @@ def test_protected_pruning_requires_exact_current_clip_proof(sim, tmp_path, monk
     current = {"_destination_id": "A"}
     monkeypatch.setattr(svc, "_load_provider_creds", lambda: current)
 
+    monkeypatch.setattr("services.cloud_rclone_service.PruneCredentials.destination_id",
+                        lambda self: current["_destination_id"])
+
     def protected():
         return not archive_watchdog._is_synced_to_cloud(str(clip), str(archive), sim.db)
 
@@ -627,6 +633,9 @@ def test_protected_pruning_follows_live_settings(sim, tmp_path, monkeypatch, cha
     monkeypatch.setattr(archive_watchdog, "_resolve_max_archive_size_gb", lambda: 0)
     monkeypatch.setattr(archive_watchdog, "_safe_disk_usage",
                         lambda _: type("Usage", (), dict(total=100, free=1, used=99))())
+    monkeypatch.setattr(svc, "_load_provider_creds", lambda: {"_destination_id": "simulated"})
+    monkeypatch.setattr("services.cloud_rclone_service.PruneCredentials.destination_id",
+                        lambda self: "simulated")
     if change != "keep":
         assert sim.drain()
     config_updater.update_config_yaml({"cloud_archive.delete_unsynced": False})

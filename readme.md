@@ -131,6 +131,8 @@ At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A
 
 Open **Cloud > Sync Queue > Recent backup checks** to see which files still need repair. TeslaUSB checks every event file before it reports a verified backup. [Check the verification level and retry an incomplete event](docs/CLOUD_ARCHIVE.md#check-an-event-backup).
 
+With **Keep clips until backed up to cloud** on, age and space cleanup check each local clip against its backup record. A pass can reuse the destination ID while the encrypted credentials and key inputs match. Cleanup checks the current provider and folder for each clip. If it cannot confirm the destination, it keeps the clip. If your credentials predate destination IDs, reconnect the provider and verify the backups before cleanup can remove those clips.
+
 ## Check the previous session
 
 Open **Settings** > **System Health** > **Previous Session**. An interrupted session means TeslaUSB did not confirm a completed shutdown. A failed service can also cause this result. The cause is unknown. Check recent recordings and copy important footage to separate storage. An orderly stop cannot confirm that the car finished writing a clip or that the filesystem is clean.

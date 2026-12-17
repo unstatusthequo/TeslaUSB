@@ -9,8 +9,6 @@ import os
 
 from config import GADGET_DIR
 
-_KEY_CACHE = None
-
 
 def _get_pi_serial() -> str:
     """Read Pi SoC serial number (hardware-bound, not on SD card)."""
@@ -33,32 +31,28 @@ def _get_machine_id() -> str:
         return 'unknown-machine'
 
 
-def derive_encryption_key(pin: str = '') -> bytes:
-    """Derive a Fernet encryption key from hardware identity + optional PIN.
-
-    Key material combines: optional PIN, Pi serial number, and machine-id.
-    Uses PBKDF2-HMAC-SHA256 with 600,000 iterations and a persistent
-    random salt.
-
-    Returns:
-        bytes: URL-safe base64-encoded 32-byte key suitable for Fernet.
-    """
-    global _KEY_CACHE
-
-    serial = _get_pi_serial()
-    machine_id = _get_machine_id()
-    key_material = f"{pin}:{serial}:{machine_id}".encode()
-
+def encryption_inputs(*, create_salt=False) -> tuple[bytes, bytes]:
+    """Read the hardware identity and salt used by one derivation."""
+    identity = f"{_get_pi_serial()}:{_get_machine_id()}".encode()
     salt_path = os.path.join(GADGET_DIR, 'tesla_salt.bin')
-    if os.path.exists(salt_path):
+    if not create_salt or os.path.exists(salt_path):
         with open(salt_path, 'rb') as f:
             salt = f.read()
+        if not create_salt and len(salt) != 16:
+            raise ValueError("Invalid encryption salt")
     else:
         salt = os.urandom(16)
         with open(salt_path, 'wb') as f:
             f.write(salt)
             f.flush()
             os.fsync(f.fileno())
+    return identity, salt
+
+
+def derive_encryption_key(pin: str = '', *, inputs=None) -> bytes:
+    """Derive a Fernet key from an optional PIN, hardware identity and salt."""
+    identity, salt = inputs if inputs is not None else encryption_inputs(create_salt=True)
+    key_material = f"{pin}:".encode() + identity
 
     from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
     from cryptography.hazmat.primitives import hashes
@@ -69,6 +63,4 @@ def derive_encryption_key(pin: str = '') -> bytes:
         salt=salt,
         iterations=600_000,
     )
-    key = base64.urlsafe_b64encode(kdf.derive(key_material))
-    _KEY_CACHE = key
-    return key
+    return base64.urlsafe_b64encode(kdf.derive(key_material))
