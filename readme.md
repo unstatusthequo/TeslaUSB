@@ -343,7 +343,7 @@ Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings 
 | `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
 | `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
 
-**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules, and the watchdog, and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
+**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules and [legacy watchdog settings](#check-the-hardware-watchdog), and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
 
 ```bash
 cd ~/TeslaUSB
@@ -396,9 +396,25 @@ For a missing gadget or stalled archive, inspect the USB controller, free space,
 ```bash
 ls /sys/class/udc
 df -h
-sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
-sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
+sudo systemctl status gadget_web.service present_usb_on_boot.service
+sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service
 ```
+
+### Check the hardware watchdog
+
+Run these read-only checks from the checkout before setup, after setup and after the next normal reboot. Never open a watchdog device to test it. Opening it can arm the reset timer.
+
+```bash
+sudo python3 -I scripts/hardware_watchdog.py
+sudo systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+sudo journalctl -b --grep='watchdog|wd_keepalive'
+```
+
+On the reference Trixie Pi, systemd (PID 1) held the active Broadcom watchdog at 60 seconds. Use the helper's observed timeout for your device. The late reboot timeout is separate. A running service can report a busy device and still perform load checks. The 95-second USB stability delay starts after successful presentation. It cannot detect a stalled application while systemd keeps feeding the watchdog.
+
+- **Systemd owns the device.** Setup leaves PID 1 in control. It no longer installs a second daemon or runs package autoremove. For a recognized legacy TeslaUSB configuration only, setup comments out the daemon's device and 90-second timeout in `/etc/watchdog.conf`. It preserves load checks and leaves running services alone. Verify the next boot has no new busy errors. Updating the checkout alone leaves the original configuration in place.
+- **The daemon owns the device.** Setup leaves its settings and priority intact. Check the reported timeout. If `wd_keepalive` holds the device, investigate why the daemon failed before making changes.
+- **Ownership is unclear or the device is unavailable.** Do not assume automatic recovery. Inspect the journal, OS watchdog settings and local overrides. For a custom conflict, confirm PID 1 holds the active device before removing a redundant daemon device request on a backed-up spare card. Check the service's actual config file and fallback settings. Never stop a working owner to free the device. If protection is missing after reboot, restore the known working card.
 
 ## Upstream comparison
 

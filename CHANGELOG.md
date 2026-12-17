@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Hardware watchdog
+
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
+
 ### Local status service
 
 - [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](readme.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.

@@ -9,7 +9,7 @@ devices disconnected. From the repository root, run the following in Bash.
 ```bash
 python -m pytest -q -rs --tb=short \
   tests/test_{safe_mode,session,image_presentation,web_fsck,repair_copy}.py \
-  tests/test_{session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
+  tests/test_{hardware_watchdog,session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
   tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py \
   tests/test_{archive_versions,archive_opaque,archive_opaque_store,pipeline_queue_dualwrite}.py \
   tests/test_{cloud_archive_blueprint,rclone_lsf_batched}.py
@@ -36,7 +36,8 @@ claiming coverage. Each run creates fresh images, clips and databases.
 The tests simulate resets, disk usage and command timeouts. They run the
 archive prune synchronously and reopen database connections. A process exit
 cannot establish SD card durability after power loss. The watchdog timing
-check compares the installer and service settings. It cannot measure a real reset.
+check replays 60 and 90 second resets against the USB stability delay.
+It cannot measure a real reset.
 
 ## Optional bench test with a spare card
 
@@ -46,7 +47,9 @@ Pi, a disposable card and an isolated USB host. Keep uploads off. Use only
 synthetic clips with known lengths, camera names, sequence numbers and SHA-256
 hashes. Keep the manifest and a clean card image on a separate machine.
 
-1. Record the revision, Pi model, OS, card, image sizes and watchdog settings.
+1. Record the revision, Pi model, OS, card and image sizes. [Verify ownership](../../readme.md#check-the-hardware-watchdog)
+   before and after fresh setup, repeated setup, upgrade and orderly reboot.
+   Record the actual timeout and any competing opens or fallback starts.
    Use a stopwatch or a monotonic host clock. Start at power-on. Record USB
    enumeration, the first successful recording write and the first complete
    playable clip separately. Run three orderly boots for a baseline.

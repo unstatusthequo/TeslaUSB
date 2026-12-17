@@ -16,8 +16,7 @@ The Raspberry Pi model TeslaUSB is built and tested on. 4 ARM cores,
 512 MB RAM, single SDIO bus shared between the SD card and the
 on-board Broadcom WiFi chip. The 512 MB ceiling and the shared SDIO
 bus drive most of the codebase's "be gentle" engineering — load-pause
-guards, chunked copies, swap configuration, and the watchdog priority
-drop-in.
+guards, chunked copies and swap configuration.
 
 ### SDIO bus
 The single hardware bus the Pi Zero 2 W uses for both SD-card I/O
@@ -27,9 +26,9 @@ Saturating it can starve the userspace `watchdog` daemon and trigger
 a hardware reset.
 
 ### Hardware watchdog
-The Broadcom-side hardware timer that resets the Pi if the userspace
-`watchdog` daemon stops pinging it. Configured with a 90-second
-timeout (raised from 60 s to give SDIO contention some headroom).
+The timer that resets the Pi if heartbeats stop. Systemd owned it
+at 60 seconds on the Trixie test Pi. The older daemon requested 90 seconds.
+[Check the owner and effective timeout](../readme.md#check-the-hardware-watchdog).
 
 ### UDC (USB Device Controller)
 The kernel interface that binds or unbinds the USB gadget from the
