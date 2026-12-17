@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
+import shutil
 
 import pytest
 
@@ -392,3 +394,178 @@ def test_busy_vault_is_not_missing_footage(window, archive, monkeypatch):
     window.collect()
     assert window.latest()['state'] == 'protected'
     assert len(vault.inventory()['ids']) == 1
+
+
+def test_release_between_final_checks(window, archive, monkeypatch):
+    for angle in ('front', 'back'):
+        clip(archive, -60, angle)
+    window.preserve()
+    window.collect()
+    first, second = window.latest()['ids']
+    status = vault.status
+
+    def release_between(key):
+        if key == second:
+            vault.release(first, confirm=first)
+        return status(key)
+
+    monkeypatch.setattr(vault, 'status', release_between)
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert status(first)['state'] == 'released'
+    report = window.latest()
+    assert report['ids'] == [second]
+    assert report['state'] == 'partial'
+    assert report['missing'] == [dict(angle='back', start=NOW - 60, end=NOW)]
+
+
+def test_release_cannot_split_coverage_and_commit(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    window.preserve()
+    window.collect()
+    key, = window.latest()['ids']
+    gaps = window._gaps
+
+    def concurrent_release(*args):
+        with pytest.raises(BlockingIOError):
+            vault.release(key, confirm=key)
+        return gaps(*args)
+
+    monkeypatch.setattr(window, '_gaps', concurrent_release)
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert vault.release(key, confirm=key)['state'] == 'released'
+
+
+def test_bad_receipt_excluded_from_completion(window, archive, monkeypatch):
+    path = clip(archive, -60, 'front')
+    original = path.read_bytes()
+    window.preserve()
+    window.collect()
+    key, = window.latest()['ids']
+    receipt = file_safety.VAULT / (key + '.protected')
+    envelope = json.loads(receipt.read_bytes())
+    envelope['signature'] = '0' * 128
+    receipt.write_text(json.dumps(envelope))
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert window.latest()['ids'] == []
+    assert path.read_bytes() == original
+
+
+def test_camera_requirements_survive_overlapping_taps_and_stale_scan(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    clip(archive, -60, 'left_pillar')
+    window.preserve()
+    scan = window._candidates
+
+    def tap_during_scan(row):
+        config.config['incident']['expected_cameras'] = ['back']
+        result = window.preserve()
+        assert result['taps'] == 2
+        assert set(result['angles']) == {'front', 'back'}
+        return scan(row)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(window, '_candidates', tap_during_scan)
+        window.collect()
+    assert set(window.latest()['angles']) == {'front', 'back', 'left_pillar'}
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'partial'
+    assert window.latest()['missing'] == [dict(angle='back', start=NOW - 60, end=NOW)]
+
+
+@pytest.fixture
+def mounted(window, tmp_path, monkeypatch):
+    root = tmp_path / 'present'
+    path = clip(root / 'TeslaCam', -60, 'front')
+
+    def mounts():
+        return str(root), str(tmp_path / 'edit')
+
+    monkeypatch.setattr(window, 'recording_mounts', mounts)
+    monkeypatch.setattr(vault, 'recording_mounts', mounts)
+    monkeypatch.setattr(os.path, 'ismount', lambda p: str(p) == str(root))
+    gadget = tmp_path / 'gadget'
+    gadget.mkdir()
+    monkeypatch.setattr(config, 'GADGET_DIR', str(gadget))
+    return path
+
+
+def test_mode_lock_at_deadline_retries(window, mounted, monkeypatch):
+    window.preserve()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    directory = os.open(config.GADGET_DIR, os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        window.collect()
+        assert window.latest()['state'] == 'collecting'
+    finally:
+        os.close(directory)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert mounted.exists()
+
+
+@pytest.fixture
+def rotated(window, mounted, archive, monkeypatch):
+    window.preserve()
+
+    def cut(*args):
+        raise SystemExit
+
+    with monkeypatch.context() as fault:
+        fault.setattr(vault, '_copy', cut)
+        with pytest.raises(SystemExit):
+            window.collect()
+    key, = vault.inventory()['ids']
+    destination = archive / 'RecentClips' / mounted.name
+    destination.parent.mkdir()
+    shutil.copy2(mounted, destination)
+    mounted.unlink()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    return key, destination
+
+
+def test_recover_admitted_original_after_rotation(window, rotated, monkeypatch):
+    key, destination = rotated
+    original = vault.status(key)['items'][0]['name']
+    link = os.link
+
+    def cut(src, dst, **kwargs):
+        link(src, dst, **kwargs)
+        if dst.endswith('.clip'):
+            raise SystemExit
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'link', cut)
+        with pytest.raises(SystemExit):
+            window.collect()
+    window.collect()
+    report = window.latest()
+    assert report['state'] == 'protected'
+    assert report['ids'] == vault.inventory()['ids'] == [key]
+    assert vault.status(key)['selection'] == [original]
+    assert original.startswith('present/')
+    payload, = file_safety.VAULT.glob('*.clip')
+    assert payload.read_bytes() == destination.read_bytes()
+
+
+@pytest.mark.parametrize('change', ['same_size', 'mtime', 'released'])
+def test_rotation_refuses_unverified_or_released_source(window, rotated, change):
+    key, destination = rotated
+    if change == 'same_size':
+        destination.write_bytes(destination.read_bytes()[:-4] + b'nope')
+        os.utime(destination, (1000, 1000))
+    elif change == 'mtime':
+        os.utime(destination, (999, 999))
+    else:
+        vault.release(key, confirm=key)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert not list(file_safety.VAULT.glob('*.clip'))
+    assert vault.inventory()['ids'] == [key]
+    assert destination.exists()
