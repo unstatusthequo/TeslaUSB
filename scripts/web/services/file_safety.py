@@ -9,9 +9,10 @@ Every code path that deletes files MUST call is_protected_file() first.
 
 import logging
 import os
+import stat
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ class DeleteResult(NamedTuple):
     bytes_freed: int
 
 
-def safe_delete_archive_video(path: str) -> DeleteResult:
+def safe_delete_archive_video(path: str, *, expected: Optional[os.stat_result] = None) -> DeleteResult:
     """The single doorway for deleting an archived video file.
 
     Every code path in TeslaUSB that deletes a clip from the local archive
@@ -146,6 +147,7 @@ def safe_delete_archive_video(path: str) -> DeleteResult:
 
     Args:
         path: Absolute path to the archived video to delete.
+        expected: Retention scan identity. Keep replacements and modified clips.
 
     Returns:
         :class:`DeleteResult` with ``outcome`` and ``bytes_freed``.
@@ -157,7 +159,16 @@ def safe_delete_archive_video(path: str) -> DeleteResult:
     if is_protected_file(path):
         return DeleteResult(DeleteOutcome.PROTECTED, 0)
     try:
-        size = os.path.getsize(path)
+        if expected is None:
+            size = os.path.getsize(path)
+        else:
+            current = os.lstat(path)
+            if (not stat.S_ISREG(current.st_mode) or not os.path.samestat(expected, current)
+                    or expected.st_size != current.st_size
+                    or expected.st_mtime_ns != current.st_mtime_ns
+                    or expected.st_ctime_ns != current.st_ctime_ns):
+                return DeleteResult(DeleteOutcome.PROTECTED, 0)
+            size = current.st_size
     except FileNotFoundError:
         return DeleteResult(DeleteOutcome.MISSING, 0)
     except OSError as e:

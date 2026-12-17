@@ -53,8 +53,10 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -756,7 +758,7 @@ def get_status() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _iter_archive_mp4_files(archive_root: str):
-    """Yield (abs_path, mtime, size_bytes) for every .mp4 under archive_root.
+    """Yield (abs_path, mtime, size_bytes, scan_stat) for every .mp4 under archive_root.
 
     Walks the tree without following symlinks; skips the
     ``.dead_letter`` diagnostic subdirectory entirely so user-visible
@@ -776,10 +778,11 @@ def _iter_archive_mp4_files(archive_root: str):
                 continue
             full = os.path.join(dirpath, fn)
             try:
-                st = os.stat(full)
+                st = os.lstat(full)
             except OSError:
                 continue
-            yield full, st.st_mtime, st.st_size
+            if stat.S_ISREG(st.st_mode):
+                yield full, st.st_mtime, st.st_size, st
 
 
 class _CloudProtection:
@@ -790,27 +793,32 @@ class _CloudProtection:
         self.db = cloud_db_path
         self.destination = PruneDestination()
 
-    def delete_if_verified(self, path):
+    @contextmanager
+    def verified(self, path):
         from helpers.config_updater import config_update_lock
         from services.cloud_rclone_service import _credential_lock
-        from services.file_safety import safe_delete_archive_video
 
         with _credential_lock, config_update_lock:
-            if not _is_synced_to_cloud(path, self.root, self.db, self.destination):
-                return None
-            return safe_delete_archive_video(path)
+            yield _is_synced_to_cloud(path, self.root, self.db, self.destination)
 
 
-def _delete_one_mp4(path: str, db_path: str,
+def _delete_one_mp4(path: str, db_path: str, archive_root: str, expected: os.stat_result,
                     protection: Optional[_CloudProtection] = None) -> Optional[int]:
     """Return bytes freed, zero on refusal or failure, or None for missing cloud proof."""
     from services.file_safety import safe_delete_archive_video, DeleteOutcome
-    if protection is None:
-        result = safe_delete_archive_video(path)
-    else:
-        result = protection.delete_if_verified(path)
-        if result is None:
+
+    relative = os.path.relpath(path, archive_root)
+    with protection.verified(path) if protection else nullcontext(True) as verified:
+        if not verified:
             return None
+        try:
+            with archive_queue.cleanup_allowed(db_path, relative) as allowed:
+                if not allowed:
+                    return 0
+                result = safe_delete_archive_video(path, expected=expected)
+        except (sqlite3.Error, OSError) as error:
+            logger.warning("Archive cleanup kept %s, conflict check failed: %s", path, error)
+            return 0
     if result.outcome is not DeleteOutcome.DELETED:
         return 0
     # Reconcile geodata (best-effort — failure here doesn't undo the delete).
@@ -935,13 +943,13 @@ def _run_retention_prune(archive_root: str, db_path: str,
         lock_held = True
         try:
             files_since_yield = 0
-            for path, mtime, _size in _iter_archive_mp4_files(archive_root):
+            for path, mtime, _size, expected in _iter_archive_mp4_files(archive_root):
                 summary['scanned'] += 1
                 if mtime > cutoff:
                     continue
                 age_days = (time.time() - mtime) / 86400.0
                 files_since_yield += 1
-                freed = _delete_one_mp4(path, db_path, protection)
+                freed = _delete_one_mp4(path, db_path, archive_root, expected, protection)
                 if freed is None:
                     summary['kept_unsynced_count'] += 1
                     logger.warning(
@@ -1169,8 +1177,8 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
 
         files: list = []
         total_bytes = 0
-        for path, mtime, size in _iter_archive_mp4_files(archive_root):
-            files.append((path, mtime, size))
+        for path, mtime, size, expected in _iter_archive_mp4_files(archive_root):
+            files.append((path, mtime, size, expected))
             total_bytes += size
             summary['capacity_scanned'] += 1
         summary['archive_size_bytes_before'] = total_bytes
@@ -1232,7 +1240,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
         lock_held = True
         files_since_yield = 0
         try:
-            for path, _mtime, size in files:
+            for path, _mtime, size, expected in files:
                 cap_done = cap_bytes == 0 or current_total <= cap_bytes
                 free_done = (
                     target_free_bytes == 0
@@ -1242,7 +1250,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
                     break
 
                 files_since_yield += 1
-                freed = _delete_one_mp4(path, db_path, protection)
+                freed = _delete_one_mp4(path, db_path, archive_root, expected, protection)
                 if freed is None:
                     summary['capacity_kept_unsynced_count'] += 1
                     logger.warning(
@@ -1525,7 +1533,7 @@ def reclaim_stationary_recent_clips(*,
 
             lock_held = True
             files_since_yield = 0
-            for raw_path, mtime, _size in _iter_archive_mp4_files(
+            for raw_path, mtime, _size, expected in _iter_archive_mp4_files(
                 recent_root,
             ):
                 summary['scanned'] += 1
@@ -1557,7 +1565,7 @@ def reclaim_stationary_recent_clips(*,
                 if basename in event_basenames:
                     summary['kept_has_event_counterpart'] += 1
                     continue
-                freed = _delete_one_mp4(path, db_path)
+                freed = _delete_one_mp4(raw_path, db_path, archive_root, expected)
                 if freed > 0 or not os.path.exists(path):
                     summary['deleted_count'] += 1
                     summary['freed_bytes'] += freed

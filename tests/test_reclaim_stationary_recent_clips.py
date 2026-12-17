@@ -461,7 +461,7 @@ class TestReclaimSafetyGuards:
         from services import file_safety
         real_delete = file_safety.safe_delete_archive_video
 
-        def _patched_delete(path):
+        def _patched_delete(path, **kwargs):
             # Refuse the protected candidate at the doorway.
             normalized = os.path.normpath(path)
             if normalized.endswith('protected.mp4'):
@@ -469,7 +469,7 @@ class TestReclaimSafetyGuards:
                     outcome=file_safety.DeleteOutcome.PROTECTED,
                     bytes_freed=0,
                 )
-            return real_delete(path)
+            return real_delete(path, **kwargs)
 
         # Patch the symbol that ``_delete_one_mp4`` looks up at call time.
         monkeypatch.setattr(

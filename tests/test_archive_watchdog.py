@@ -941,7 +941,7 @@ class TestArchiveRetention:
         _make_archive_mp4(
             archive_root, ".dead_letter/skip.mp4", mtime=old,
         )
-        seen = [p for p, _m, _s in
+        seen = [p for p, *_ in
                 archive_watchdog._iter_archive_mp4_files(archive_root)]
         assert any(p.endswith('keep.mp4') for p in seen)
         assert not any('.dead_letter' in p for p in seen), \
@@ -1832,6 +1832,10 @@ def _patch_capacity_config(monkeypatch, *, free_pct: int, max_gb: int):
     )
 
 
+def _sized_candidates(files):
+    return ((path, mtime, size, os.lstat(path)) for path, mtime, size in files)
+
+
 class TestCapacityPrune:
     """``_run_capacity_prune`` enforces the two Settings → Storage knobs.
 
@@ -1926,7 +1930,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         # No disk_usage interference (None → free-space sub-pass off).
         monkeypatch.setattr(
@@ -1970,7 +1974,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, half_gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         summary = archive_watchdog._run_capacity_prune(
             archive_root, db,
@@ -2008,7 +2012,7 @@ class TestCapacityPrune:
         ]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2080,7 +2084,7 @@ class TestCapacityPrune:
         files = [(path, old_mtime, 2 * gb)]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2140,7 +2144,7 @@ class TestCapacityPrune:
         files = [(path, time.time() - 86400, 2 * gb)]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2265,7 +2269,7 @@ class TestCapacityPrune:
         )
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter([(path, time.time() - 86400, 2 * gb)]),
+            lambda _root: _sized_candidates([(path, time.time() - 86400, 2 * gb)]),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2447,7 +2451,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, 2 * gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         yield_calls = []
         monkeypatch.setattr(
