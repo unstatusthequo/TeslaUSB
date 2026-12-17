@@ -263,3 +263,14 @@ class TestExceptionPathReleasesOnce:
         # The error was captured in _sync_status.
         assert svc._sync_status.get('error') is not None
 
+
+
+def test_denied_concurrent_drain_preserves_active_status(monkeypatch):
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("offline"))
+    monkeypatch.setattr(svc, "_sync_status", dict(running=True, progress="copying"))
+    assert tc.acquire_task("cloud_sync")
+    try:
+        assert not svc._drain_once("unused", "unused", "test")
+        assert svc._sync_status == dict(running=True, progress="copying")
+    finally:
+        tc.release_task("cloud_sync")

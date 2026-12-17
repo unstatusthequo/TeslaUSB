@@ -39,6 +39,9 @@ class Radio:
                 return "GENERAL.STATE:30 (disconnected)\n"
             return (f"GENERAL.CON-UUID:{self.active}\nGENERAL.STATE:100 (connected)\n"
                     f"GENERAL.METERED:{self.metering}\n")
+        if args[-2:] == ("connection", "show"):
+            return (f"{OPEN}:802-11-wireless:yes:100\n{PHONE}:802-11-wireless:yes:1\n"
+                    f"{HOME}:802-11-wireless:yes:20\n")
         if "list" in args:
             return "\n".join(self.nearby.values())
         if "up" in args:
@@ -56,6 +59,7 @@ class Radio:
 @pytest.fixture
 def radio(tmp_path, monkeypatch):
     device = Radio()
+    monkeypatch.setattr(policy, "BACKOFF", tmp_path / "backoff", raising=False)
     monkeypatch.setattr(policy, "POLICY", tmp_path / "networks.json")
     monkeypatch.setattr(policy, "LEDGER", tmp_path / "metered.db")
     monkeypatch.setattr(policy, "_command", lambda *a, timeout=3: device.command(*a, timeout=timeout))
@@ -73,6 +77,7 @@ def test_only_visible_secured_profiles_in_order_after_auth_failure(radio, caplog
     assert radio.attempts == [HOME, PHONE]
     assert policy.current().kind == "metered"
     radio.failed.clear()
+    policy.BACKOFF.write_text("{}")
     assert policy.reconnect()
     assert radio.attempts == [HOME, PHONE, HOME]
     assert policy.current().kind == "unmetered"
@@ -91,9 +96,9 @@ def test_only_visible_secured_profiles_in_order_after_auth_failure(radio, caplog
     json.dumps([dict(uuid=HOME, metered=False)] * 2),
     json.dumps([dict(uuid=HOME, metered=False, password=PRIVATE)]),
 ])
-def test_invalid_policy_denies_bulk_and_reconnect(radio, bad):
+def test_invalid_policy_denies_bulk_and_leaves_active_link(radio, bad):
     policy.POLICY.write_text(bad)
-    assert not policy.reconnect()
+    policy.reconnect()
     with pytest.raises(policy.Paused):
         policy.require_upload()
     assert radio.attempts == []
@@ -254,3 +259,97 @@ def test_new_profile_requires_encryption_and_redacts_failure(monkeypatch, caplog
     assert add[:3] == ["nmcli", "connection", "add"]
     assert add[add.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
     assert password not in caplog.text + str(error.value)
+
+
+def test_preferred_auth_failure_backs_off_across_monitor_cycles(radio, monkeypatch):
+    now = 1000
+    monkeypatch.setattr(policy.time, "monotonic", lambda: now)
+    radio.active = PHONE
+    radio.failed.add(HOME)
+    for _ in range(3):
+        assert policy.reconnect()
+        assert radio.active == PHONE
+        now += 60
+    assert radio.attempts == [HOME, PHONE]
+    now += 300
+    radio.failed.clear()
+    assert policy.reconnect()
+    assert radio.active == HOME
+
+
+@pytest.mark.parametrize("bad", [None, "{"])
+def test_no_policy_recovers_only_saved_secure_wifi(radio, bad):
+    if bad is None:
+        policy.POLICY.unlink()
+    else:
+        policy.POLICY.write_text(bad)
+    radio.active = None
+    assert policy.reconnect()
+    assert radio.attempts == [HOME]
+    assert policy.status()["link"] == "restricted"
+    assert not policy.status()["bulk_allowed"]
+
+
+def test_status_reads_without_reserving_or_creating_database(radio):
+    policy.POLICY.write_text(json.dumps([dict(uuid=HOME, metered=True, upload_bytes=100)]))
+    assert policy.status()["upload_bytes_remaining"] == 100
+    assert not policy.LEDGER.exists()
+    policy.reserve_upload(30, policy.current())
+    import sqlite3
+    with sqlite3.connect(policy.LEDGER) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert policy.status()["upload_bytes_remaining"] == 70
+
+
+@pytest.mark.parametrize("sig", ["SIGHUP", "SIGTERM", "SIGINT"])
+def test_download_reaps_detached_child_on_signal(tmp_path, sig):
+    import signal
+    import time
+
+    # Execute the CLI unchanged except for the simulated link.
+    script = tmp_path / "policy.py"
+    source = Path(policy.__file__).read_text()
+    script.write_text(source.replace('if __name__ == "__main__":',
+                                    'def current(): return Link("unmetered", "home")\n'
+                                    'if __name__ == "__main__":'))
+    child = ("import pathlib,time; pathlib.Path('started').touch(); time.sleep(1); "
+             "pathlib.Path('finished').touch()")
+    with subprocess.Popen([sys.executable, script, "download", sys.executable, "-c", child],
+                          cwd=tmp_path) as wrapper:
+        for _ in range(100):
+            if (tmp_path / "started").exists():
+                break
+            time.sleep(0.02)
+        assert (tmp_path / "started").exists()
+        wrapper.send_signal(getattr(signal, sig))
+        assert wrapper.wait(timeout=2) != 0
+        time.sleep(1.1)
+        assert not (tmp_path / "finished").exists()
+
+
+def test_budget_increase_and_one_missing_probe_do_not_abort(radio, monkeypatch):
+    class Transfer:
+        attempts = 0
+
+        def communicate(self, data=None, timeout=None):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise subprocess.TimeoutExpired("copy", timeout)
+            return "done", ""
+
+        def kill(self):
+            pytest.fail("A confirmed unchanged link should keep its reservation")
+
+    before = policy.Link("metered", PHONE, 100)
+    radio.active = PHONE
+    policy.POLICY.write_text(json.dumps([dict(uuid=PHONE, metered=True, upload_bytes=200)]))
+    command = radio.command
+    calls = 0
+
+    def transient(*args, **kw):
+        nonlocal calls
+        calls += 1
+        return None if calls == 1 else command(*args, **kw)
+
+    monkeypatch.setattr(radio, "command", transient)
+    assert policy.communicate(Transfer(), before, 10) == ("done", "")
