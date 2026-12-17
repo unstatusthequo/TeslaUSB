@@ -12,9 +12,11 @@ provider.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 
 @pytest.fixture
@@ -65,6 +67,130 @@ def base_form():
         'cloud_reserve_gb': '1',
         'cloud_min_retention_days': '30',
     }
+
+
+@pytest.fixture
+def cloud_page(tmp_path, monkeypatch):
+    import config
+    from flask import Flask
+    from jinja2 import ChoiceLoader, DictLoader
+    from blueprints import cloud_archive as page
+    from helpers import config_updater
+    from services import cloud_archive_service as cloud, cloud_rclone_service as rclone
+
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: dropbox, delete_unsynced: null}")
+    credentials = tmp_path / "credentials"
+    for module in (config, config_updater, page):
+        monkeypatch.setattr(module, "CONFIG_YAML", str(settings))
+    for module in (config, rclone, page):
+        monkeypatch.setattr(module, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(page, "_cloud_config_cache", {})
+    monkeypatch.setattr(page, "get_base_context", lambda: {})
+    monkeypatch.setattr(cloud, "get_sync_status", lambda: {})
+    monkeypatch.setattr(cloud, "get_sync_stats", lambda db: {})
+    monkeypatch.setattr(cloud, "get_sync_history", lambda db: [])
+    monkeypatch.setattr(rclone, "get_connection_status", lambda: {})
+    templates = Path(config.__file__).parent / "templates"
+    app = Flask(__name__, template_folder=str(templates))
+    app.jinja_loader = ChoiceLoader([
+        DictLoader({"base.html": "{% block content %}{% endblock %}"}), app.jinja_loader,
+    ])
+    app.secret_key = "test-only"
+    app.register_blueprint(page.cloud_archive_bp)
+    app.testing = True
+    return app.test_client(), settings, credentials
+
+
+def test_disabled_form_cannot_opt_out_after_reconnect(cloud_page, base_form):
+    client, settings, credentials = cloud_page
+    html = client.get("/cloud/").get_data(as_text=True)
+    checkbox = html.split('name="keep_clips_until_synced"', 1)[1].split(">", 1)[0]
+    assert "checked" in checkbox and "disabled" in checkbox
+    assert 'name="retention_provider"' not in html
+    credentials.touch()
+    response = client.post("/cloud/settings", data=base_form)
+    assert response.status_code == 302
+    assert yaml.safe_load(settings.read_text())["cloud_archive"]["delete_unsynced"] is None
+    assert 'name="retention_provider" value="dropbox"' in client.get("/cloud/").get_data(as_text=True)
+
+
+@pytest.mark.parametrize("updated,keep", [
+    ("cloud_archive: {provider: '', delete_unsynced: null}", False),
+    ("cloud_archive: {provider: '', delete_unsynced: false}", True),
+    ("cloud_archive: {provider: dropbox, delete_unsynced: true}", False),
+    ("cloud_archive: {provider: dropbox, delete_unsynced: 'false'}", True),
+    ("cloud_archive: [", True),
+])
+def test_dashboard_uses_live_cleanup_policy(cloud_page, updated, keep):
+    from services import archive_watchdog
+
+    client, settings, credentials = cloud_page
+    credentials.touch()
+    assert client.get("/cloud/").status_code == 200
+    settings.write_text(updated)
+    html = client.get("/cloud/").get_data(as_text=True)
+    checkbox = html.split('name="keep_clips_until_synced"', 1)[1].split(">", 1)[0]
+    assert ("checked" in checkbox) is keep
+    assert archive_watchdog.get_status()["retention"]["delete_unsynced"] is not keep
+    if "provider: ''" in updated:
+        assert "disabled" in checkbox
+
+
+@pytest.mark.parametrize("policy", ["null", "false"])
+def test_disconnect_interrupted_before_provider_clear(cloud_page, tmp_path, monkeypatch, policy):
+    import config
+    import errno
+    import os
+    import subprocess
+    import sys
+    from hashlib import sha256
+    from services import archive_watchdog
+
+    client, settings, credentials = cloud_page
+    settings.write_text(f"cloud_archive: {{provider: dropbox, delete_unsynced: {policy}}}")
+    credentials.touch()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    clip = archive / "old.mp4"
+    clip.write_bytes(b"keep across restarts")
+    digest = sha256(clip.read_bytes()).digest()
+    os.utime(clip, (1000, 1000))
+
+    def no_space(source, dest):
+        assert dest == str(settings)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", no_space)
+        assert client.post("/cloud/api/disconnect").status_code == 500
+    assert not credentials.exists()
+    assert yaml.safe_load(settings.read_text())["cloud_archive"]["provider"] == "dropbox"
+    failed = client.post("/cloud/api/connect", json={"provider": "dropbox", "token": "invalid"})
+    assert failed.status_code == 400
+    restart = """
+import config, sys
+from types import SimpleNamespace
+from services import archive_watchdog as watchdog
+from services.mapping_service import _init_db
+
+config.CONFIG_YAML, config.CLOUD_PROVIDER_CREDS_PATH, config.CLOUD_ARCHIVE_DB_PATH = sys.argv[1:4]
+watchdog._archive_root, watchdog._db_path = sys.argv[4:]
+_init_db(watchdog._db_path).close()
+watchdog._resolve_free_space_target_pct = lambda: 10
+watchdog._safe_disk_usage = lambda _: SimpleNamespace(total=1000, free=0)
+result = watchdog.force_prune_now()
+assert result['kept_unsynced_count'] == 1
+assert result['capacity']['capacity_kept_unsynced_count'] == 1
+"""
+    for _ in range(2):
+        subprocess.run([sys.executable, "-c", restart, settings, credentials,
+                        tmp_path / "cloud.db", archive, tmp_path / "geo.db"],
+                       cwd=Path(config.__file__).parent, check=True, timeout=20)
+        assert sha256(clip.read_bytes()).digest() == digest
+    assert client.post("/cloud/api/disconnect").get_json()["success"]
+    assert yaml.safe_load(settings.read_text())["cloud_archive"]["provider"] == ""
+    assert archive_watchdog._resolve_delete_unsynced() is (policy == "null")
 
 
 class TestSaveSettingsCloudProtectionPersistence:
@@ -118,48 +244,24 @@ class TestSaveSettingsCloudProtectionPersistence:
         last = captured_updates['last']
         assert 'cloud_archive.delete_unsynced' not in last
 
-    def test_provider_connected_writes_delete_unsynced_true_when_unchecked(
-        self, client, base_form, captured_updates,
-    ):
-        """With provider connected and the keep-toggle unchecked, the
-        user is explicitly opting out of cloud protection — write
-        ``delete_unsynced=True``.
-        """
-        with patch(
-            'blueprints.cloud_archive._get_cloud_config_cached',
-            return_value={'provider': 'dropbox'},
-        ), patch(
-            'blueprints.cloud_archive.os.path.isfile', return_value=True,
-        ):
-            r = client.post('/cloud/settings',
-                            data=base_form,
-                            follow_redirects=False)
-        assert r.status_code in (302, 303)
-        last = captured_updates['last']
-        assert last is not None
-        assert last.get('cloud_archive.delete_unsynced') is True
+    @pytest.mark.parametrize("checked", [False, True])
+    def test_connected_toggle_persists_explicit_policy(self, cloud_page, base_form, checked):
+        client, settings, credentials = cloud_page
+        credentials.touch()
+        form = dict(base_form, retention_provider="dropbox")
+        if checked:
+            form["keep_clips_until_synced"] = "on"
+        response = client.post("/cloud/settings", data=form)
+        assert response.status_code == 302
+        assert yaml.safe_load(settings.read_text())["cloud_archive"]["delete_unsynced"] is not checked
 
-    def test_provider_connected_writes_delete_unsynced_false_when_checked(
-        self, client, base_form, captured_updates,
-    ):
-        """With provider connected and the keep-toggle checked, the
-        user wants protection — write ``delete_unsynced=False``.
-        """
-        form = dict(base_form)
-        form['keep_clips_until_synced'] = 'on'
-        with patch(
-            'blueprints.cloud_archive._get_cloud_config_cached',
-            return_value={'provider': 'dropbox'},
-        ), patch(
-            'blueprints.cloud_archive.os.path.isfile', return_value=True,
-        ):
-            r = client.post('/cloud/settings',
-                            data=form,
-                            follow_redirects=False)
-        assert r.status_code in (302, 303)
-        last = captured_updates['last']
-        assert last is not None
-        assert last.get('cloud_archive.delete_unsynced') is False
+    def test_form_for_previous_provider_cannot_override_keep(self, cloud_page, base_form):
+        client, settings, credentials = cloud_page
+        credentials.touch()
+        settings.write_text("cloud_archive: {provider: onedrive, delete_unsynced: false}")
+        response = client.post("/cloud/settings", data=dict(base_form, retention_provider="dropbox"))
+        assert response.status_code == 302
+        assert yaml.safe_load(settings.read_text())["cloud_archive"]["delete_unsynced"] is False
 
     def test_no_provider_other_settings_still_persist(
         self, client, base_form, captured_updates,
