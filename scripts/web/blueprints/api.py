@@ -10,6 +10,15 @@ from config import CHIMES_FOLDER
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
 
+@api_bp.get("/recording/status")
+def recording_status():
+    from services.recording_status import monitor
+
+    response = jsonify(monitor.snapshot())
+    response.cache_control.no_store = True
+    return response
+
+
 @api_bp.route("/operation_status")
 def operation_status():
     """
