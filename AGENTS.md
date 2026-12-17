@@ -48,18 +48,58 @@ review through another reviewer.
   worktree. Test failure and recovery paths and obtain an independent review
   before merging. A separate Codex session can review the diff.
 
+## Choose checks by risk
+
+Use one dedicated chat per issue. At the start of work and again before
+merging, read the current `AGENTS.md` on `origin/main`. Apply these rules
+even when the issue worktree predates them. Classify the change by what
+could go wrong, including indirect effects.
+
+- For documentation and behavior-neutral cosmetics, check the affected
+  content and run `git diff --check`.
+- For routine code changes, run relevant regression and behavior tests,
+  syntax checks for changed code, and `git diff --check`. Exercise the
+  affected user flow where applicable. Leave the full suite to the nightly
+  run unless the change has broad or uncertain effects.
+- For filesystem, storage, recovery, boot, USB recording, or backup integrity
+  changes, also run the full Linux suite on the final candidate before
+  merging. Require independent review and targeted failure and recovery
+  tests. Use disposable fixtures for interrupted writes, low space, repeated
+  starts, and any other relevant failures. Protect real footage and devices.
+  Use this level if the risk is unclear.
+
+Run tests and reviews in parallel when possible. Reuse results for the
+same tested tree and environment. After a fix, repeat affected checks and
+refresh the full suite for high-risk changes. If the base changes, check the
+combined diff and retest affected behavior. Never skip a required check.
+
+## Nightly regression tests
+
+At 3 AM Eastern the project Mac mini checks the latest remote `main` in an
+isolated Linux ARM64 container. It skips an unchanged passing commit. It
+runs the full suite, extra interruption and recovery tests, and large
+synthetic archive copies. Keep successful runs quiet. Report failures with
+the tested commit, changes since the last pass, and the log location.
+
+Before merging on the Mac mini, check `~/.local/share/teslausb-nightly/HOLD`.
+If present, pause unrelated merges and investigate the failure. Allow a
+verified fix for the regression. Run `~/.local/share/teslausb-nightly/run`
+again after the fix. Only a successful run clears the hold. Report runner
+outages separately. A missing runner or a skipped run supplies no test
+evidence. Other hosts must check with the roadmap session for active holds.
+
 ## Verify and merge
 
-1. Add regression coverage for fixes and behavior tests for features. Run
-   relevant tests and `git diff --check`. For storage changes, use disposable
-   fixtures or disk images to exercise interrupted writes, low space, and
-   repeated starts where applicable. Protect real footage and live devices.
+1. Add regression coverage for fixes and behavior tests for features.
+   Complete the checks above and the full-diff pstack review for code PRs.
 2. Update the README and changelog when behavior or operator steps change.
    Link the issue in the PR, explain the change and risks, and record tests
    run, results, and any gaps in hardware or vehicle validation.
-3. Run automated CI checks where configured. Resolve failures and review
-   findings before merging. If CI is unavailable, report the local checks
-   and remaining gaps. Human approval is optional unless branch rules require it.
+3. Respect branch rules and required CI. Resolve real failures and actionable
+   review findings before merging. Skip waiting for optional automatic
+   reviews or empty integration suites with no check runs. If no CI runs,
+   report local results and gaps. Human approval is optional unless branch
+   rules require it.
 4. Squash merge by default. Verify the change landed on `main`, then delete
    the merged remote branch automatically when authorized and safe. Preserve
    branches needed by other PRs or active worktrees.
