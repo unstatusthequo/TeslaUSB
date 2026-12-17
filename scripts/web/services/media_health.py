@@ -55,8 +55,8 @@ def _disk(number):
     path = node if physical.fullmatch(node.name) else node.parent
     if not physical.fullmatch(path.name):
         return None
-    generation = _value(path / 'diskseq') or _value(path / 'device/cid')
-    return Disk(path, generation) if generation else None
+    generation = _value(path / 'diskseq')
+    return Disk(path, generation) if generation.isdigit() and int(generation) > 0 else None
 
 
 def _counters(disk):
@@ -144,8 +144,9 @@ def _threshold(count, minimum, complete):
     return False if complete and count is not None else None
 
 
-def _mount_signal(mounts, roles, code):
+def _mount_signal(mounts, roles, code, extra=False):
     values = [mounts[r] and mounts[r][code] for r in roles]
+    values.append(extra)
     if any(values):
         return True
     return None if None in values else False
@@ -167,7 +168,7 @@ class DeviceHistory:
             'crc': _threshold(counts['crc'], 2, kernel.complete),
             'repairs': _threshold(counts['repairs'], 2, checks.complete),
             'space': _mount_signal(mounts, roles, 'space'),
-            'read_only': bool(counts['remounts']) or _mount_signal(mounts, roles, 'read_only'),
+            'read_only': _mount_signal(mounts, roles, 'read_only', counts['remounts']),
         }
         result = self.trends.observe(now, _counters(disk) if disk else None, signals)
         device = dict(roles=roles, identified=bool(disk), **counts,

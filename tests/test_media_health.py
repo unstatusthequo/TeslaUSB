@@ -266,3 +266,25 @@ def test_latency_uses_the_whole_disk_and_does_not_read_images(device):
         sample = device.monitor.sample(60 + index * 60)
         assert sample['devices'][0]['write_latency_ms'] == 100
     assert codes(sample) == {'latency'}
+
+
+def test_missing_journal_cannot_resolve_a_remount_or_duplicate_it_on_replay(device):
+    event_row = event(50, 'EXT4-fs (mmcblk0p2): Remounting filesystem read-only')
+    device.kernel.append(event_row)
+    alert, = device.monitor.sample(60)['alerts']
+    device.kernel.clear()
+    for now in (120, 180):
+        assert device.monitor.sample(now)['alerts'] == [dict(alert, evidence_current=False)]
+    device.kernel.append(event_row)
+    assert device.monitor.sample(240)['alerts'] == [alert]
+    assert codes(device.monitor.sample(360)) == {'read_only'}
+    assert not codes(device.monitor.sample(420))
+
+
+def test_temporary_loss_of_disk_sequence_does_not_replace_the_card(device):
+    device.kernel.append(event(50, 'I/O error, dev mmcblk0'))
+    alert, = device.monitor.sample(60)['alerts']
+    (device.disk / 'diskseq').write_text('')
+    assert device.monitor.sample(120)['alerts'][0]['id'] == alert['id']
+    (device.disk / 'diskseq').write_text('5')
+    assert device.monitor.sample(180)['alerts'] == [alert]
