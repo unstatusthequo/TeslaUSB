@@ -194,3 +194,13 @@ def test_unprotected_directory_is_never_used(clip):
     with pytest.raises(OSError):
         clip.preserve()
     assert not list((clip.root / '.opaque').iterdir())
+
+
+def test_nested_archive_root_can_be_created_durably(clip):
+    root = clip.root / 'new' / 'nested' / 'archive'
+    output, check = archive_versions.preserve_opaque(
+        str(clip.source), str(root / 'RecentClips' / clip.source.name),
+        str(root), archive_worker._stamp(clip.source.stat()),
+    )
+    assert Path(output).read_bytes() == DATA
+    assert check()

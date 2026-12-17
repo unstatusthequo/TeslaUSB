@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import sqlite3
-import stat
 from contextlib import closing
 
 from services import archive_queue, archive_versions, archive_worker
@@ -27,15 +26,12 @@ def candidate(path: str, info: os.stat_result) -> bool:
 
 
 def _unchanged(job, info):
-    if (job['expected_size'], job['expected_mtime'], job['source_ctime']) != (
-            info.st_size, info.st_mtime, info.st_ctime_ns):
-        return False
     try:
-        output = os.lstat(job['dest_path'])
-    except FileNotFoundError:
+        proof = json.loads(job['payload_json'])
+        return (proof['source_stamp'] == list(archive_worker._stamp(info))
+                and proof['output_stamp'] == list(archive_worker._stamp(os.lstat(job['dest_path']))))
+    except (TypeError, ValueError, KeyError, OSError):
         return False
-    return (stat.S_ISREG(output.st_mode) and output.st_size == info.st_size
-            and output.st_ctime_ns == job['output_ctime'])
 
 
 def revisit(paths, db_path):
@@ -50,8 +46,7 @@ def revisit(paths, db_path):
             observed[peer] = path
     with closing(archive_queue._open_archive_conn(db_path)) as conn:
         jobs = conn.execute("""
-            SELECT a.*, CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.source_ctime_ns') END AS source_ctime,
-                   CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.output_ctime_ns') END AS output_ctime
+            SELECT a.*, p.payload_json
               FROM archive_queue a LEFT JOIN pipeline_queue p
                 ON p.source_path=a.source_path AND p.stage='archive_done'
                AND p.legacy_table='archive_queue' AND p.legacy_id=a.id
@@ -67,9 +62,10 @@ def revisit(paths, db_path):
         source = observed[path]
         try:
             info = os.stat(source)
-            if job['status'] == 'preserved' and _unchanged(job, info):
-                continue
-            if not candidate(source, info):
+            if job['status'] == 'preserved':
+                if _unchanged(job, info):
+                    continue
+            elif not candidate(source, info):
                 continue
         except OSError:
             continue
@@ -82,7 +78,7 @@ def revisit(paths, db_path):
             conn.execute("""
                 UPDATE archive_queue SET status='pending', claimed_at=NULL, claimed_by=NULL,
                        attempts=0, previous_last_error=last_error, last_error=NULL,
-                       dest_path=NULL, copied_at=NULL, expected_size=?, expected_mtime=?
+                       copied_at=NULL, expected_size=?, expected_mtime=?
                  WHERE id=?
             """, (info.st_size, info.st_mtime, job['id']))
             conn.execute("""
@@ -111,18 +107,21 @@ def preserve(row, source, dest, root, db_path, stamp, state, max_attempts, **lim
     path = row['source_path']
     key = (row['id'], source, dest, stamp)
     prior = None
-    if state and state.opaque and state.opaque[0] == key:
-        prior = state.opaque[1]
+    if state and state.opaque and state.opaque[0][0] == row['id']:
+        saved_key, suspended = state.opaque
+        if saved_key == key:
+            prior = suspended
         state.opaque = None
     policy = archive_versions.CopySlice(root, prior=prior, **limits)
     try:
         output, verify = archive_versions.preserve_opaque(source, dest, root, stamp, policy=policy)
-        if archive_queue.complete_opaque(row, output, verify, source_ctime=stamp.ctime_ns, db_path=db_path):
+        if archive_queue.complete_opaque(row, output, verify, source_stamp=stamp, db_path=db_path):
             archive_worker._reset_moov_defer_count(path)
             return 'preserved'
     except archive_worker._CopyTimeBudgetExceeded:
         if state and state.oldest() in (None, path):
             state.opaque = key, policy
+            state.pause_due = policy.pause_due
     except (OSError, sqlite3.Error) as error:
         logger.warning('Opaque snapshot deferred for %s: %s', path, error)
         return defer(row, db_path, state, max_attempts, error)

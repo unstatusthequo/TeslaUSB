@@ -1,4 +1,5 @@
 """Automatic preservation exercises the real scan, both readers and the SD worker."""
+import json
 import os
 import sqlite3
 import threading
@@ -39,14 +40,14 @@ def archive(tmp_path, monkeypatch):
     def scan():
         return archive_producer._scan_once(str(cam), db)
 
-    def process(pipeline=False, *, state=None, budget=0):
+    def process(pipeline=False, *, state=None, budget=0, pause=0.25):
         claim = (archive_worker._claim_via_pipeline_reader if pipeline
                  else archive_queue.claim_next_for_worker)
         row = claim('synthetic-worker', db_path=db)
         assert row is not None
         return archive_worker.process_one_claim(
             row, db, str(root), str(cam), chunk_size=8192, max_attempts=3,
-            state=state or archive_worker._CopyState(), time_budget_seconds=budget,
+            state=state or archive_worker._CopyState(), time_budget_seconds=budget, chunk_pause_seconds=pause,
         )
 
     def status():
@@ -217,7 +218,11 @@ def test_scan_recovers_lone_edit_job_from_recording_mount(
                                        expected_mtime, dest_path, last_error)
             VALUES (?, ?, '2000-01-01T00:00:00', 16, 1000, ?, 'copy: moov-incomplete')
         """, (str(edit_path), prior, str(archive.root / '.opaque/earlier/original.mp4.clip')))
-    result = archive_producer.run_boot_catchup_once(str(recording / 'TeslaCam'))
+    if pipeline:
+        visible = recording / source.relative_to(tmp_path)
+        result = archive_producer.enqueue_with_peek([str(visible)], db_path=archive.db)
+    else:
+        result = archive_producer.run_boot_catchup_once(str(recording / 'TeslaCam'))
     assert result['enqueued'] == 1
     assert archive.process(pipeline) == 'preserved'
     assert archive.status()['source_path'] == str(edit_path)
@@ -268,7 +273,8 @@ def test_stationary_cache_cannot_hide_replacement(archive, monkeypatch):
 
 
 @pytest.mark.parametrize('pipeline', [False, True])
-def test_existing_playable_copy_survives_snapshot_and_later_drift(archive, pipeline):
+@pytest.mark.parametrize('after_scan', [False, True])
+def test_existing_playable_copy_survives_snapshot_and_later_drift(archive, pipeline, after_scan):
     source = archive.write()
     normal = archive.root / source.relative_to(archive.cam)
     normal.parent.mkdir(parents=True)
@@ -276,9 +282,15 @@ def test_existing_playable_copy_survives_snapshot_and_later_drift(archive, pipel
     archive.scan()
     assert archive.process(pipeline) == 'preserved'
     original = Path(archive.status()['dest_path'])
+    if after_scan:
+        source.write_bytes(OPAQUE + b'more')
+        assert archive.scan()['enqueued'] == 1
     source.write_bytes(FTYP + MOOV + MDAT)
     os.utime(source, (1000, 1000))
-    assert archive.scan()['enqueued'] == 0
+    if not after_scan:
+        assert archive.scan()['enqueued'] == 1
+    for expected in ('pending', 'pending', 'dead_letter'):
+        assert archive.process(pipeline) == expected
     assert original.read_bytes() == OPAQUE
     assert normal.read_bytes() == FTYP + MDAT + MOOV
 
@@ -356,3 +368,70 @@ def test_same_size_corrupt_snapshot_cannot_satisfy_job(archive):
     assert not archive.scan()['enqueued']
     assert source.read_bytes() == OPAQUE
     assert output.read_bytes() == OPAQUE[::-1]
+
+
+@pytest.mark.parametrize('pipeline', [False, True])
+def test_opaque_source_that_closes_later_enters_strict_archive(archive, pipeline):
+    source = archive.write()
+    archive.scan()
+    assert archive.process(pipeline) == 'preserved'
+    original = Path(archive.status()['dest_path'])
+    source.write_bytes(FTYP + MOOV + MDAT)
+    os.utime(source, (1000, 1000))
+    assert archive.scan()['enqueued'] == 1
+    assert archive.process(pipeline) == 'copied'
+    assert Path(archive.status()['dest_path']).read_bytes() == source.read_bytes()
+    assert original.read_bytes() == OPAQUE
+
+
+def test_long_throttle_pause_releases_worker_slot(archive, monkeypatch):
+    archive.write()
+    archive.scan()
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 90)
+    monkeypatch.setattr(archive_worker._stop_event, 'wait', lambda _: pytest.fail('blocked in slot'))
+    state = archive_worker._CopyState()
+    assert archive.process(state=state, budget=0.5, pause=2) == 'pending'
+    assert state.pause_due == 2
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 20)
+    assert archive.process(state=state) == 'preserved'
+
+
+def test_readback_mutation_at_yield_invalidates_progress(archive, monkeypatch):
+    from services import archive_versions
+    archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    output = Path(archive.status()['dest_path'])
+    output.touch()
+    assert archive.scan()['enqueued'] == 1
+    check = archive_versions.CopySlice.check_budget
+
+    def corrupt(policy, *args, **kwargs):
+        with output.open('r+b') as f:
+            f.write(b'!')
+        policy.deadline = 0
+        check(policy, *args, **kwargs)
+
+    state = archive_worker._CopyState()
+    with monkeypatch.context() as patch:
+        patch.setattr(archive_versions.CopySlice, 'check_budget', corrupt)
+        assert archive.process(state=state) == 'pending'
+    assert archive.process(state=state) == 'pending'
+    assert archive.status()['status'] != 'preserved'
+
+
+@pytest.mark.parametrize('side', ['source', 'output'])
+def test_different_inode_with_identical_timestamps_requires_recheck(archive, side):
+    from services import archive_opaque
+    source = archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    job = archive.status()
+    with sqlite3.connect(archive.db) as conn:
+        job['payload_json'], = conn.execute("SELECT payload_json FROM pipeline_queue").fetchone()
+    info = source.stat()
+    assert archive_opaque._unchanged(job, info)
+    proof = json.loads(job['payload_json'])
+    proof[side + '_stamp'][1] += 1
+    job['payload_json'] = json.dumps(proof)
+    assert not archive_opaque._unchanged(job, info)

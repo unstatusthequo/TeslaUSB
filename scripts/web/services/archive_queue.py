@@ -538,12 +538,13 @@ def mount_conflict(pair: tuple[dict, dict], *, db_path: str, record: bool = Fals
 
 
 def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool], *,
-                    source_ctime: int, db_path: str) -> bool:
+                    source_stamp: tuple, db_path: str) -> bool:
     """Finish this claim and its mirror only while the private snapshot still matches."""
     path = row['source_path']
     peer_path = other_mount_path(path, recording_mounts())
     with _atomic_archive_op(db_path, durable=True) as conn:
-        output_ctime = os.lstat(dest_path).st_ctime_ns
+        from services.archive_worker import _stamp
+        output_stamp = _stamp(os.lstat(dest_path))
         current, peer = _mount_pair(conn, path, peer_path)
         if (peer or not current or current['foreign_claim'] or current['status'] != 'claimed'
                 or any(current[k] != row[k] for k in ('id', 'claimed_by', 'claimed_at',
@@ -567,10 +568,11 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
             SELECT source_path, dest_path, 'archive_done', 'preserved', priority, attempts,
                    strftime('%s', enqueued_at) + 0, strftime('%s', copied_at) + 0,
                    json_object('expected_size', expected_size, 'expected_mtime', expected_mtime,
-                               'source_ctime_ns', ?, 'output_ctime_ns', ?),
+                               'source_stamp', json_array(?,?,?,?,?),
+                               'output_stamp', json_array(?,?,?,?,?)),
                    id, 'archive_queue'
               FROM archive_queue WHERE id=?
-        """, (source_ctime, output_ctime, row['id']))
+        """, (*source_stamp, *output_stamp, row['id']))
     return True
 
 

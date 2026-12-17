@@ -2551,6 +2551,11 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                     f"{pauses_before_last_chunk} mandatory pauses of {_adaptive_pause}s "
                     f"exhaust the {time_budget_seconds}s copy budget"
                 )
+        verified_source = pair.source if pair else None
+        if '/.opaque/' in (row.get('dest_path') or ''):
+            if os.path.lexists(dest_path):
+                raise FileExistsError('An earlier recording occupies the playable destination')
+            verified_source = _stamp(st)
         _atomic_copy(
             source_path, dest_path, chunk_size,
             load_pause_threshold=_adaptive_load,
@@ -2559,7 +2564,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             time_budget_seconds=time_budget_seconds,
             staging_root=_staging_root(archive_root),
             state=state, row_id=row_id, job_path=job_path, resume=resume,
-            verified_source=pair.source if pair else None,
+            verified_source=verified_source,
         )
     except FileNotFoundError as e:
         if pair:
@@ -3082,6 +3087,7 @@ def _claim_via_pipeline_reader(
         # Authoritative legacy_row fields override the adapted
         # snapshot for diagnostic correctness (claimed_at/by are
         # what the DB actually persisted).
+        adapted['dest_path'] = legacy_row.get('dest_path')
         adapted['claimed_at'] = legacy_row.get('claimed_at')
         adapted['claimed_by'] = legacy_row.get('claimed_by')
     return adapted

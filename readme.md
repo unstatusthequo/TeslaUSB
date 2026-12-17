@@ -123,7 +123,17 @@ If playback fails, the map viewer checks the selected camera file. It distinguis
 
 **Possibly encrypted** means an opaque file came from `EncryptedClips` or the viewer found a top-level MP4 protection header (`pssh`). A bad header alone proves nothing about encryption. The viewer checks a limited number of container headers. It cannot verify every frame, confirm encryption, or decrypt video. It never asks for keys.
 
-Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. The upload uses the destination folder configured when the worker starts. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original. The automatic SD archive still requires a complete MP4 structure and may reject an opaque file.
+Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. The upload uses the destination folder configured when the worker starts. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original.
+
+### Recover an opaque SD snapshot
+
+With local archiving enabled, TeslaUSB also preserves stable `.mp4` files whose headers it cannot identify. It checks the file size and modification time at admission and again before copying. It waits for the longer of the normal and RecentClips settling intervals (90 seconds by default). Empty files, headers shorter than 16 bytes, all-zero headers and recognizable MP4 fragments stay subject to the existing recording checks.
+
+The worker reads the SD copy back and compares every byte with the source before publishing it. It records a matching snapshot as `preserved`. This confirms the bytes observed during the copy. It cannot establish that the camera finished recording, that the video will play or that a cloud backup exists. Changes detected on later scans can produce another version. A rewrite that leaves all observed file metadata unchanged can escape detection.
+
+To recover the bytes, open the hidden `.opaque/` directory inside `ArchivedClips` on the SD card. Each version has a separate directory containing `<original filename>.clip`. Copy the file to another drive and remove the final `.clip` from that copy. Keep the SD original until you verify the copy. The map, cloud sync and automatic retention skip these private snapshots. Monitor free space because snapshots count against the SD reserve and need manual cleanup.
+
+Check **Failed Jobs** for repeated read or verification errors. If two historical mount jobs refer to the same opaque clip, use [Archive conflicts](#review-local-archive-conflicts) to review the available versions.
 
 ## Download an event
 

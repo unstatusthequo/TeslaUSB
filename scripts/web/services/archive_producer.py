@@ -458,7 +458,8 @@ def enqueue_with_peek(paths: Iterable[str],
     enqueued = 0
     if pending_enqueue:
         try:
-            enqueued = archive_queue.enqueue_many_for_archive(
+            enqueued = archive_opaque.revisit(pending_enqueue, db_path)
+            enqueued += archive_queue.enqueue_many_for_archive(
                 pending_enqueue, db_path=db_path,
             )
         except Exception as e:  # noqa: BLE001
@@ -566,11 +567,8 @@ def _scan_once(teslacam_root: str, db_path: str) -> Dict[str, int]:
     seen = _iter_archive_candidates(teslacam_root)
     if not seen:
         return {'seen': 0, 'enqueued': 0, 'skipped_stationary': 0}
-    from services import archive_opaque
-    reopened = archive_opaque.revisit(seen, db_path)
     result = enqueue_with_peek(seen, db_path=db_path)
     enqueued = int(result.get('enqueued', 0))
-    enqueued += reopened
     skipped = int(result.get('skipped_stationary', 0))
     if enqueued > 0 or skipped > 0:
         logger.info(

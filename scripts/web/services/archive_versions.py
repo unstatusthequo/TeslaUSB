@@ -23,10 +23,16 @@ def _open(stack, parent, name, flags):
     return fd
 
 
-def _directory(stack, path, parent=None):
+def _directory(stack, path, parent=None, *, create=False):
     for part in Path(path).parts:
         if part == '..':
             raise OSError('invalid directory')
+        if create and parent is not None:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            os.fsync(parent)
         parent = _open(stack, parent, part, _DIRECTORY)
     return parent
 
@@ -153,23 +159,28 @@ class CopySlice:
         self.limit = archive_worker._adaptive_load_threshold(
             config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD if load is None else load, fullness)
         self.deadline = time.monotonic() + budget if budget > 0 else None
+        self.pause_due = 0
         self.partial = prior.partial if prior else None
         self.stamp = prior.stamp if prior else None
         self.verified = prior.verified if prior else 0
 
-    def check_budget(self, dst, *, copy, offset):
-        if self.deadline is not None and time.monotonic() >= self.deadline:
+    def check_budget(self, dst, *, before, offset, delay=0):
+        if self.deadline is not None and time.monotonic() + delay >= self.deadline:
             self.stamp = archive_worker._stamp(os.fstat(dst))
-            self.verified = 0 if copy else offset
+            if before is not None and self.stamp != before:
+                raise OSError('snapshot changed during readback')
+            self.verified = offset if before is not None else 0
+            self.pause_due = delay
             if not os.fstat(dst).st_nlink and self.partial is None:
                 self.partial = os.fdopen(os.dup(dst), 'r+b')
             raise archive_worker._CopyTimeBudgetExceeded('yielding opaque snapshot')
 
 
-def _copy_or_verify(src, dst, size, policy, *, copy=False):
+def _copy_or_verify(src, dst, size, policy, *, before=None):
     interval = policy.interval
+    copy = before is None
     offset = 0
-    if policy.stamp and policy.stamp == archive_worker._stamp(os.fstat(dst)):
+    if policy.stamp and policy.stamp == (before or archive_worker._stamp(os.fstat(dst))):
         offset = policy.stamp.size if copy else policy.verified
     if offset > size:
         raise OSError('preserved copy is longer than its source')
@@ -189,12 +200,15 @@ def _copy_or_verify(src, dst, size, policy, *, copy=False):
             raise OSError('preserved copy differs')
         remaining -= len(data)
         until_pause -= len(data)
+        delay = 0
         if remaining and until_pause <= 0:
-            if policy.delay > 0 and (policy.always or (policy.limit > 0 and os.getloadavg()[0] > policy.limit)):
-                archive_worker._stop_event.wait(policy.delay)
+            if policy.always or (policy.limit > 0 and os.getloadavg()[0] > policy.limit):
+                delay = policy.delay
             until_pause = interval
         if remaining or copy:
-            policy.check_budget(dst, copy=copy, offset=size - remaining)
+            policy.check_budget(dst, before=before, offset=size - remaining, delay=delay)
+        if delay > 0:
+            archive_worker._stop_event.wait(delay)
     if os.read(src, 1) or os.read(dst, 1):
         raise OSError('version length changed')
 
@@ -223,13 +237,13 @@ def _preserve_one(stack, target, name, fd, source, archive_root, *, before_publi
                     or _mount_id(dst) != _mount_id(target)):
                 raise OSError('suspended snapshot changed')
             _check_space(archive_root, source.size - policy.stamp.size)
-        _copy_or_verify(src, dst, source.size, policy, copy=True)
+        _copy_or_verify(src, dst, source.size, policy)
         os.fsync(dst)
         publish = True
     else:
         publish = False
     before = archive_worker._stamp(os.fstat(dst))
-    _copy_or_verify(src, dst, source.size, policy)
+    _copy_or_verify(src, dst, source.size, policy, before=before)
     if publish and before_publish:
         before_publish()
     _check_running()
@@ -333,7 +347,7 @@ def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
     relative = os.path.relpath(dest_path, archive_root)
     if relative.startswith('.'):
         raise OSError('invalid opaque destination')
-    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}'
+    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}\0{source.inode}'
     revision = hashlib.sha256(os.fsencode(key)).hexdigest()
     name = os.path.basename(dest_path) + '.clip'
     output = os.path.join(archive_root, '.opaque', revision, name)
@@ -365,8 +379,7 @@ def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
     with ExitStack() as stack:
         fd = open_source(stack)
         source_mount = _mount_id(fd)
-        root = _directory(stack, os.path.dirname(archive_root))
-        root = stack.enter_context(archive_worker._recovery_dir(root, os.path.basename(archive_root)))
+        root = _directory(stack, archive_root, create=True)
         target = _output_directory(stack, root, revision, namespace='.opaque', create=True)
         identity = [os.fstat(target).st_ino, _mount_id(target)]
         evidence = _preserve_one(stack, target, name, fd, source, archive_root,
