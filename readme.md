@@ -158,9 +158,9 @@ event=archive/SavedClips/2026-01-02_03-04-05
 sudo python3 scripts/web/incident.py plan "$event"
 ```
 
-Use `archive/` for the exact path under the local archive, including older flat files. Use `present/` or `edit/` for a path under TeslaCam on the **currently mounted** recording or edit view. For one file, append its filename. For several cameras, pass several paths separated by spaces. An event includes all supported video filenames, `event.json` and `thumb.png` if present. Review the list for missing cameras. The preview cannot discover clips that have already rotated out.
+Use `archive/` for the exact path under the local archive, including older flat files. Use `present/` or `edit/` for a path under TeslaCam on the **currently mounted** recording or edit view. While the vault reads a recording or edit mount, USB mode changes report busy. Wait for the command to finish before changing modes. For one file, append its filename. For several cameras, pass several paths separated by spaces. An event includes all supported video filenames, `event.json` and `thumb.png` if present. Review the list for missing cameras. The preview cannot discover clips that have already rotated out.
 
-Check the names, SHA-256 hashes, required bytes, available bytes and `fits` before proceeding. Preview reads the originals without saving them. Use its full `id` and repeat the same paths in order.
+Check the names, SHA-256 hashes, original bytes, allocation including records and filesystem blocks, available bytes and `fits` before proceeding. Preview reads the originals without saving them. Use its full `id` and repeat the same paths in order.
 
 ```sh
 id=PASTE_PREVIEW_ID

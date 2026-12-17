@@ -37,17 +37,28 @@ def _free():
     return fs.f_bavail * fs.f_frsize - _floor() - _MARGIN
 
 
+def _allocation(size, block):
+    return max(1, (size + block - 1) // block) * block
+
+
 def _space():
     root = file_safety.VAULT
-    used = 0
+    block = os.statvfs(root.parent).f_frsize
+    used = reserved = 0
     if root.is_dir():
         for path in root.iterdir():
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError('unexpected vault entry')
-            used += max(info.st_size, info.st_blocks * 512, 4096)
+            used += max(_allocation(info.st_size, block), info.st_blocks * 512)
+            if path.suffix == '.json' and not _present(path.with_suffix('.released')):
+                reserved += block
+                if not _present(path.with_suffix('.failed')):
+                    reserved += block
+    available = min(_free(), _LIMIT - used - _MARGIN) - reserved
     return dict(limit_bytes=_LIMIT, used_bytes=used, reserve_bytes=_floor(),
-                available_bytes=max(0, min(_free(), _LIMIT - used - _MARGIN)))
+                block_bytes=block, reserved_metadata_bytes=reserved,
+                available_bytes=max(0, available))
 
 
 def _check_root():
@@ -84,6 +95,13 @@ def _session(create=False):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.fsync(fd)
         yield fd
+
+
+def _guard_mounts(stack, paths):
+    # lock_usb_mode takes the exclusive lock before disconnecting the gadget.
+    if any(name.startswith(('present/', 'edit/')) for name in paths):
+        fd = files._directory(stack, config.GADGET_DIR)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
 def _open_source(stack, name):
@@ -195,18 +213,24 @@ def _identity(prefix, items):
 def plan(paths):
     _check_root()
     with ExitStack() as lifetime:
-        return _preview(paths, secrets.token_hex(8), {}, lifetime)
+        data, space = _preview(paths, secrets.token_hex(8), {}, lifetime)
+        return dict(id=data['id'], items=data['items'], **space)
 
 
 def _preview(paths, prefix, pins, lifetime):
+    _guard_mounts(lifetime, paths)
     names = _expand(paths)
     items = [_inspect(name, pins, lifetime) for name in names]
     if names != _expand(paths):
         raise OSError('event changed')
     space = _space()
-    size = sum(item['size'] for item in items)
-    return dict(id=_identity(prefix, items), items=items,
-                required_bytes=size, fits=size <= space['available_bytes'], **space)
+    data = dict(version=1, id=_identity(prefix, items), selection=list(paths), items=items,
+                requested_ns=time.time_ns())
+    block = space['block_bytes']
+    allocation = _allocation(len(_encode(data)), block) + 2 * block
+    allocation += sum(_allocation(item['size'], block) for item in items)
+    return data, dict(required_bytes=sum(item['size'] for item in items),
+                      allocation_bytes=allocation, fits=allocation <= space['available_bytes'], **space)
 
 
 def _present(path):
@@ -245,7 +269,10 @@ def _publish(directory, name):
 
 def _record(directory, name, data):
     encoded = _encode(data)
-    if len(encoded) > _MARGIN // 2 or _free() + _MARGIN < len(encoded) + 65536:
+    block = os.fstatvfs(directory).f_frsize
+    if not name.endswith('.json') and len(encoded) > block:
+        raise ValueError('oversized metadata record')
+    if _free() + _MARGIN < _allocation(len(encoded), block) + 65536:
         raise OSError('no room for durable metadata')
     with _publish(directory, name) as fd:
         if os.write(fd, encoded) != len(encoded):
@@ -316,6 +343,12 @@ def _report(data):
     return dict(data, items=items, state=state, release=receipt, independently_verified=False)
 
 
+def _retry(directory, data):
+    with ExitStack() as lifetime:
+        _guard_mounts(lifetime, [item['name'] for item in data['items']])
+        return _run(directory, data, {})
+
+
 def _run(directory, data, pins):
     key = data['id']
     if _present(file_safety.VAULT / (key + '.released')):
@@ -324,7 +357,8 @@ def _run(directory, data, pins):
         if _present(path):
             continue
         try:
-            if item['size'] > _space()['available_bytes']:
+            space = _space()
+            if _allocation(item['size'], space['block_bytes']) > space['available_bytes']:
                 raise OSError('vault full')
             _copy(directory, path.name, item, pins.get(item['name']))
         except OSError:
@@ -344,20 +378,18 @@ def lock(key, paths):
             data = _read(key)
             if data['selection'] != list(paths):
                 raise ValueError('incident ID already used for another selection')
-            return _run(directory, data, {})
+            return _retry(directory, data)
         pins = {}
-        preview = _preview(paths, key[:16], pins, lifetime)
-        if preview['id'] != key or not preview['fits']:
+        data, preview = _preview(paths, key[:16], pins, lifetime)
+        if data['id'] != key or not preview['fits']:
             raise ValueError('selection changed or insufficient space')
-        data = dict(version=1, id=key, selection=list(paths), items=preview['items'],
-                    requested_ns=time.time_ns())
         _record(directory, key + '.json', data)
         return _run(directory, data, pins)
 
 
 def resume(key):
     with _session() as directory:
-        return _run(directory, _read(key), {})
+        return _retry(directory, _read(key))
 
 
 def status(key):

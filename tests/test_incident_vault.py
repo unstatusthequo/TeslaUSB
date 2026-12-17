@@ -337,3 +337,94 @@ def test_chunk_interruption(archive, monkeypatch):
     assert vault.resume(key)['state'] == 'protected'
     saved, = file_safety.VAULT.glob('*.clip')
     assert hashlib.sha256(saved.read_bytes()).digest() == hashlib.sha256(original).digest()
+
+
+@pytest.mark.parametrize('origin', ['present', 'edit'])
+def test_usb_mode_exclusion(archive, monkeypatch, origin):
+    import fcntl
+
+    mount = archive.parent / 'recording'
+    event = mount / 'TeslaCam' / 'SavedClips' / 'one'
+    event.mkdir(parents=True)
+    clip = event / 'front.mp4'
+    clip.write_bytes(b'original')
+    os.utime(clip, (1000, 1000))
+    monkeypatch.setattr(vault, 'recording_mounts', lambda: (str(mount), str(mount)))
+    monkeypatch.setattr(os.path, 'ismount', lambda p: str(p) == str(mount))
+    paths = [origin + '/SavedClips/one']
+    mode = os.open(config.GADGET_DIR, os.O_DIRECTORY)
+    try:
+        def switch():
+            fcntl.flock(mode, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        key = vault.plan(paths)['id']
+        switch()
+        with pytest.raises(BlockingIOError):
+            vault.plan(paths)
+        with pytest.raises(BlockingIOError):
+            vault.lock(key, paths)
+        other = vault.plan([OTHER])['id']
+        assert vault.lock(other, [OTHER])['state'] == 'protected'
+        fcntl.flock(mode, fcntl.LOCK_UN)
+        read = os.read
+
+        def challenge(fd, size):
+            if os.fstat(fd).st_ino == clip.stat().st_ino:
+                with pytest.raises(BlockingIOError):
+                    switch()
+            return read(fd, size)
+
+        def interrupt(*args):
+            raise SystemExit
+
+        with monkeypatch.context() as fault:
+            fault.setattr(os, 'read', challenge)
+            fault.setattr(vault, '_copy', interrupt)
+            with pytest.raises(SystemExit):
+                vault.lock(key, paths)
+        switch()
+        with pytest.raises(BlockingIOError):
+            vault.resume(key)
+        fcntl.flock(mode, fcntl.LOCK_UN)
+        monkeypatch.setattr(os, 'read', challenge)
+        assert vault.resume(key)['state'] == 'protected'
+        switch()
+        assert vault.status(key)['state'] == 'protected'
+        assert vault.release(key, confirm=key)['state'] == 'released'
+    finally:
+        os.close(mode)
+
+
+def test_cli_stdout_is_json_even_on_first_run(tmp_path):
+    import subprocess
+    import sys
+
+    script = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, "scripts/web")
+import incident
+incident.vault.file_safety.VAULT = Path(sys.argv[1]) / "incidents"
+incident.vault._OWNER = os.geteuid()
+sys.exit(incident.main(["list"]))
+"""
+    output = subprocess.check_output([sys.executable, '-c', script, str(tmp_path)])
+    assert json.loads(output)['ids'] == []
+
+
+def test_budget_includes_allocation_and_future_receipts(archive, monkeypatch):
+    block = os.statvfs(archive).f_frsize
+    monkeypatch.setattr(vault, '_LIMIT', vault._MARGIN + 15)
+    preview = vault.plan([EVENT])
+    assert not preview['fits']
+    with pytest.raises(ValueError):
+        vault.lock(preview['id'], [EVENT])
+    assert not list(file_safety.VAULT.iterdir())
+    monkeypatch.setattr(vault, '_LIMIT', vault._MARGIN + 5 * block)
+    preview = vault.plan([EVENT])
+    assert preview['fits']
+    assert preview['allocation_bytes'] == 5 * block
+    assert vault.lock(preview['id'], [EVENT])['state'] == 'protected'
+    assert vault.inventory()['available_bytes'] == 0
+    assert vault.release(preview['id'], confirm=preview['id'])['state'] == 'released'
+    assert vault.inventory()['available_bytes'] >= 2 * block

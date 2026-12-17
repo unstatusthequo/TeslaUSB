@@ -1,10 +1,12 @@
 """Owner CLI for the local incident vault."""
 
 import argparse
+from contextlib import redirect_stdout
 import json
 import sys
 
-from services import incident_vault as vault
+with redirect_stdout(sys.stderr):
+    from services import incident_vault as vault
 
 
 def main(argv=None):
