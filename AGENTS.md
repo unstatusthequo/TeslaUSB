@@ -61,6 +61,36 @@ code and test results. Record any remaining risks in the PR.
   worktree. Test failure and recovery paths and obtain an independent review
   before merging. A separate Codex session can review the diff.
 
+## Continue work across context windows
+
+Keep one active owner per issue. On the project Mac mini, new session
+starts are frozen until the user reopens them. Only **TeslaUSB Context
+Manager** and verified continuations of sessions running at the freeze
+are authorized. A handoff continues the same task, permissions, branch,
+worktree and PR. Never start another issue or agent to fill a free slot.
+Keep all required reviews. If a reviewer is unavailable, hold the merge.
+
+Use `~/.local/share/teslausb-context/registry.json` to check the current
+owner and generation before resuming work or making changes. The manager
+follows `RUNBOOK.md` in that directory. Never publish local thread IDs,
+checkpoints or credentials.
+
+1. At about 70% context use, the manager requests a dated, redacted
+   checkpoint. Save the scope, user limits, exact checkout and changes,
+   tests, evidence links, risks, suggested skills and next step. Keep working.
+2. At about 80%, wait for a safe boundary and an explicit pause request.
+   Finish or release live operations first. Never interrupt Pi work, merges,
+   reviews, writes, background jobs or scheduled reports. Refresh the
+   checkpoint, confirm the pause and end the turn. Stay paused until the
+   manager explicitly resumes you.
+3. The successor verifies live state and checkout access read-only.
+   The manager checks both acknowledgments, transfers ownership and routing,
+   then archives the predecessor only after confirming the worktree will
+   survive. The new owner starts work only after an explicit resume.
+4. If anything is uncertain, keep the existing chat and checkout intact.
+   Never infer permission from a percentage, timeout or missing lock.
+   Allow normal compaction when a safe transfer is unavailable.
+
 ## Reserve the shared test Pi
 
 **TeslaUSB Roadmap Management** is the project's **TeslaUSB Management**
