@@ -98,7 +98,7 @@ def test_last_closed_by_angle_and_observation_age(source, angles):
 def test_late_then_stopped_angle_and_recovery(source):
     write, read = source
     write(OLD, SIX, 220)
-    write(MID, SIX[:-1], 160)
+    write(MID, SIX[:-1], 150)
     delayed = rows(read())['right_pillar']
     assert delayed == dict(camera='right_pillar', state='pending',
                            last_closed_clip=OLD, gap_at=None)
@@ -107,6 +107,7 @@ def test_late_then_stopped_angle_and_recovery(source):
     assert stopped == dict(camera='right_pillar', state='gap',
                            last_closed_clip=OLD, gap_at=MID)
     write(NEW, SIX[-1:], 100)
+    write('2024-05-11_12-03-00', SIX, 0)
     assert rows(read(30))['right_pillar']['gap_at'] == MID
     write(MID, SIX[-1:], 160)
     assert rows(read(30))['right_pillar']['state'] == 'current'
@@ -143,6 +144,8 @@ def test_failed_observation_preserves_age_and_masks_gaps(source, tmp_path):
         assert all(row['gap_at'] is None and row['state'] == 'unknown'
                    for row in lost['angles'])
     (tmp_path / 'hidden').rename(recent)
+    assert read(30)['state'] == 'stale'
+    write('2024-05-11_12-03-00', CORE, -90)
     assert read(30)['state'] == 'active'
 
 
@@ -169,7 +172,7 @@ def test_six_camera_override_and_read_only_requests(source, tmp_path, monkeypatc
     write, read = source
     monkeypatch.setitem(status.config.config['web'], 'recording_cameras', 6)
     monkeypatch.setattr(status, 'monitor', status.RecordingMonitor())
-    write(MID, CORE, 160)
+    write(MID, CORE, 150)
     forbidden = Mock(side_effect=AssertionError('unexpected control operation'))
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
     monkeypatch.setattr(os, 'system', forbidden)
@@ -178,7 +181,7 @@ def test_six_camera_override_and_read_only_requests(source, tmp_path, monkeypatc
     monkeypatch.setattr(archive_watchdog, 'start_watchdog', forbidden)
     monkeypatch.setattr(archive_watchdog, 'stop_watchdog', forbidden)
     assert rows(read())['left_pillar']['state'] == 'pending'
-    write(NEW, CORE, 100)
+    write(NEW, CORE, 90)
     before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
     sample = read(30)
     assert tuple(rows(sample)) == SIX
@@ -214,7 +217,7 @@ def test_equal_mtimes_cannot_confirm_a_gap(source):
 def test_unmounted_or_unreadable_source_does_not_confirm_gap(source, monkeypatch):
     write, read = source
     write(MID, CORE[:-1], 160)
-    write(NEW, CORE[:-1], 100)
+    write(NEW, CORE[:-1], 90)
     with monkeypatch.context() as patch:
         patch.setattr(os.path, 'ismount', lambda path: False)
         assert read()['state'] == 'inaccessible'
@@ -242,7 +245,7 @@ def test_over_limit_is_inaccessible_and_recovers(source, monkeypatch):
     from services import recording_status as status
 
     write, read = source
-    write(OLD, CORE, 130)
+    write(OLD, CORE, 120)
     with monkeypatch.context() as patch:
         patch.setattr(status, 'MAX_ENTRIES', 3)
         assert read()['state'] == 'inaccessible'
@@ -260,7 +263,7 @@ def test_all_unverified_clips_do_not_confirm_a_gap(source):
 
 def test_control_changes_mask_cached_success(source, tmp_path):
     write, read = source
-    write(OLD, CORE, 180)
+    write(OLD, CORE, 120)
     assert read()['state'] == 'active'
     (tmp_path / 'udc/controller/state').write_text('suspended')
     assert read(1)['state'] == 'sleeping'
@@ -320,7 +323,7 @@ def test_usb_detached_and_detach_during_verification(source, tmp_path, monkeypat
     from services import recording_status as status
 
     write, read = source
-    write(OLD, SIX, 200)
+    write(OLD, SIX, 110)
     udc = tmp_path / 'udc/controller/state'
     udc.write_text('not attached')
     verify = Mock(return_value=True)
@@ -348,8 +351,10 @@ def test_frozen_readable_view_cannot_confirm_a_gap(source):
     write, read = source
     write(MID, CORE[:-1], 160)
     write(NEW, CORE[:-1], 100)
+    write('2024-05-11_12-03-00', CORE[:-1], 0)
     for seconds in (0, 30, 60):
         assert rows(read(seconds))['right_repeater']['state'] == 'pending'
+    write('2024-05-11_12-03-00', CORE[:-1], -60)
     frozen = read(70)
     assert frozen['state'] == 'stale'
     assert frozen['observation_age_seconds'] == 0
@@ -397,10 +402,21 @@ def test_parallel_request_does_not_queue_behind_blocked_media_read(source):
 
 def test_delayed_older_group_does_not_hide_a_confirmed_gap(source):
     write, read = source
-    write(MID, CORE[:-1], 220)
+    write(MID, CORE[:-1], 150)
     assert rows(read())['right_repeater']['state'] == 'pending'
-    write(NEW, CORE, 110)
-    write(OLD, CORE, 100)
+    write(NEW, CORE, 100)
+    write(OLD, CORE, 90)
     stopped = rows(read(30))['right_repeater']
     assert stopped['state'] == 'gap'
     assert stopped['gap_at'] == MID
+
+
+def test_advancing_but_old_incomplete_write_is_stale(source):
+    write, read = source
+    write(OLD, CORE, 290)
+    write(MID, CORE, 230)
+    read()
+    write(NEW, CORE, 170, MP4[:-12])
+    sample = read(30)
+    assert sample['state'] == 'stale'
+    assert all(row['state'] == 'unknown' for row in sample['angles'])

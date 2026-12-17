@@ -15,8 +15,8 @@ from utils import parse_session_from_filename
 UDC = Path('/sys/class/udc')
 CACHE_SECONDS = 20
 SETTLE_SECONDS = 90
-STALE_SECONDS = 300
-FROZEN_SECONDS = 150
+COMPARISON_SECONDS = 300
+STALE_SECONDS = 150
 CLOCK_TOLERANCE = 5
 MAX_CHECKS_PER_CAMERA = 4
 MAX_ENTRIES = 1024
@@ -64,7 +64,7 @@ def _summarize(files, closed, unverified, now, progress):
     verified = set().union(*closed.values())
     newest = max((mtime for clips in files.values() for mtime, _ in clips.values()),
                  default=now)
-    recent = sorted((stamp for stamp in verified if now - times[stamp] <= STALE_SECONDS),
+    recent = sorted((stamp for stamp in verified if now - times[stamp] <= COMPARISON_SECONDS),
                     key=lambda stamp: (times[stamp], stamp), reverse=True)[:MAX_CHECKS_PER_CAMERA]
     if (newest > now + CLOCK_TOLERANCE or now - newest > STALE_SECONDS
             or (verified and not recent) or (times and progress == 'frozen')):
@@ -91,7 +91,7 @@ def _summarize(files, closed, unverified, now, progress):
             verdict = 'unknown'
         elif gap:
             verdict = 'gap'
-        elif any(now - times[stamp] <= STALE_SECONDS for stamp in unverified[camera]):
+        elif any(now - times[stamp] <= COMPARISON_SECONDS for stamp in unverified[camera]):
             verdict = 'unverified'
         elif not closed[camera].issuperset(recent):
             verdict = 'pending'
@@ -124,7 +124,7 @@ class RecordingMonitor:
             self.advanced = self.tip is not None and tip > self.tip
             self.unchanged_since = started
             self.tip = tip
-        if started - self.unchanged_since >= FROZEN_SECONDS:
+        if started - self.unchanged_since >= STALE_SECONDS:
             return 'frozen'
         return 'advancing' if self.advanced else 'initial'
 

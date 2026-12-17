@@ -32,7 +32,7 @@ TeslaUSB expects front, back and both repeaters. Once it sees either pillar came
 
 The check reads MP4 headers for the four most recently modified files per camera that have settled for 90 seconds. If none passes, the panel keeps the last closed clip it observed for that camera until the web app restarts. The header check looks for the file type, movie metadata and media data. It cannot confirm playback.
 
-The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. After 150 seconds without a new timestamp, the panel marks a nonempty view stale. The car may simply be idle. A large clock difference can also make the view stale. If a gap persists, check the original clips before they rotate out.
+The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
 
 ## Download an event
 
