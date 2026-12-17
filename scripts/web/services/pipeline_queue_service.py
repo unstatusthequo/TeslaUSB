@@ -1547,13 +1547,14 @@ def _backfill_archive_queue(pipeline_db: str) -> int:
                 source_path,
                 dest_path,
                 CASE
-                    WHEN status IN ('copied') THEN 'archive_done'
+                    WHEN status IN ('copied', 'preserved') THEN 'archive_done'
                     ELSE 'archive_pending'
                 END,
                 CASE
                     WHEN status = 'pending'  THEN 'pending'
                     WHEN status = 'claimed'  THEN 'in_progress'
                     WHEN status = 'copied'   THEN 'done'
+                    WHEN status IN ('reviewing', 'preserved') THEN status
                     ELSE 'failed'
                 END,
                 COALESCE(priority, 3),

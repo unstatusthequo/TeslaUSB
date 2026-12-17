@@ -3219,6 +3219,18 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         new_status: Optional[str] = None
         claim_failed = False
         try:
+            if not retry:
+                from services import archive_conflicts
+                try:
+                    _record_active('Archive review')
+                    if _pause_event.is_set():
+                        continue
+                    requested = archive_conflicts.run_next(db_path, archive_root, state.checkpoint)
+                    if requested:
+                        exclude = _OtherPaths(requested)
+                        state.deferred.pop(requested, None)
+                except (sqlite3.Error, OSError, archive_conflicts.Stale):
+                    logger.exception('Archive decision deferred')
             # Wave 4 PR-F1 (issue #184): when the cutover flag is on,
             # claim from pipeline_queue and mirror to archive_queue.
             # Skip the shadow comparison — we ARE the pipeline reader

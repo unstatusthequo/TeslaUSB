@@ -127,6 +127,8 @@ PRIORITY_OTHER = 3            # Default for anything else (e.g. ArchivedClips ba
 _KNOWN_STATUSES = (
     'pending',
     'claimed',
+    'reviewing',
+    'preserved',
     'copied',
     'source_gone',
     'skipped_stationary',
@@ -213,7 +215,7 @@ def _open_archive_conn(db_path: str) -> sqlite3.Connection:
 
 
 @contextmanager
-def _atomic_archive_op(db_path: str) -> Iterator[sqlite3.Connection]:
+def _atomic_archive_op(db_path: str, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
     """Open an autocommit conn, wrap the body in an explicit transaction.
 
     On enter: opens the connection via :func:`_open_archive_conn`,
@@ -240,6 +242,8 @@ def _atomic_archive_op(db_path: str) -> Iterator[sqlite3.Connection]:
     """
     conn = _open_archive_conn(db_path)
     try:
+        if durable:
+            conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -672,7 +676,7 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
                 WHERE NOT EXISTS (
                     SELECT 1 FROM archive_queue
                     WHERE source_path = ?6
-                      AND status IN ('pending', 'claimed', 'copied', 'skipped_stationary')
+                      AND status IN ('pending', 'claimed', 'copied', 'skipped_stationary', 'reviewing', 'preserved')
                 )
                 """,
                 rows,
@@ -2093,7 +2097,7 @@ def recover_archive_claims(db_path: str) -> Dict[str, int]:
               FROM archive_queue AS a
              WHERE p.stage='archive_pending' AND p.legacy_table='archive_queue'
                AND p.legacy_id=a.id AND p.source_path=a.source_path
-               AND a.status IN ('copied', 'source_gone', 'skipped_stationary', 'dead_letter')
+               AND a.status IN ('copied', 'source_gone', 'skipped_stationary', 'dead_letter', 'preserved')
         """).rowcount
         released = conn.execute("""
             UPDATE pipeline_queue AS p
