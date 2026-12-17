@@ -1,4 +1,3 @@
-"""Exercise the offline CLI against synthetic sysfs and mock block I/O only."""
 import os
 import stat
 import sys

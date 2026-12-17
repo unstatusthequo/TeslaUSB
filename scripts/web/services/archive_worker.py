@@ -540,7 +540,7 @@ def _is_running() -> bool:
     return t is not None and t.is_alive()
 
 
-def get_status() -> Dict[str, Any]:
+def get_status(*, worker_only: bool = False) -> Dict[str, Any]:
     """Snapshot for ``/api/archive/status`` (Phase 2c will surface this).
 
     Combines in-memory worker state with a fresh
@@ -563,6 +563,14 @@ def get_status() -> Dict[str, Any]:
             'last_drained_at': _state['last_drained_at'],
         }
         db_path = _db_path
+    snap['disk_pause'] = get_disk_pause_state()
+    snap['load_pause'] = get_load_pause_state()
+    drain = _compute_drain_rate()
+    snap['drain_rate_per_sec'] = drain['rate_per_sec']
+    snap['drain_rate_samples'] = drain['samples']
+    snap['drain_rate_stale'] = drain['stale']
+    if worker_only:
+        return snap
     counts = {}
     if db_path:
         try:
@@ -581,16 +589,6 @@ def get_status() -> Dict[str, Any]:
     snap['skipped_stationary_count'] = counts.get('skipped_stationary', 0)
     snap['copied_count'] = counts.get('copied', 0)
     snap['error_count'] = counts.get('error', 0)
-    snap['disk_pause'] = get_disk_pause_state()
-    snap['load_pause'] = get_load_pause_state()
-    # Phase 4.4 — drain-rate ETA. Flatten the rate/samples/stale/ETA
-    # fields directly into ``snap`` so JS consumers can read them with
-    # a single dict access (no nested lookup, matches the surrounding
-    # flat schema like ``queue_depth``, ``error_count``).
-    drain = _compute_drain_rate()
-    snap['drain_rate_per_sec'] = drain['rate_per_sec']
-    snap['drain_rate_samples'] = drain['samples']
-    snap['drain_rate_stale'] = drain['stale']
     snap['eta_seconds'] = compute_eta_seconds(
         snap['queue_depth'], drain['rate_per_sec'],
     )
