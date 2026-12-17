@@ -501,3 +501,116 @@ install_official_rclone
     result = subprocess.run(["bash", "-ec", function + fixture], cwd=tmp_path, timeout=10)
     assert (result.returncode == 0) == valid
     assert binary.read_text() == ("verified" if valid else "previous")
+
+
+@pytest.mark.parametrize("outcome", ["stale", "disconnect", "switch", "bounce"])
+def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch, outcome):
+    from unittest.mock import Mock
+
+    saved = [
+        dict(name="working", uuid=HOME, ssid=PRIVATE, active=True),
+        dict(name="stale", uuid=PHONE, ssid=PRIVATE, active=False),
+        dict(name="open", uuid=OPEN, ssid=PRIVATE, active=False),
+    ]
+    monkeypatch.setattr(wifi_service, "get_saved_networks", lambda: saved)
+    monkeypatch.setattr(wifi_service, "get_current_wifi_connection",
+                        lambda: dict(connected=bool(radio.active), current_ssid=PRIVATE))
+    fallback = Mock(return_value=False)
+    monkeypatch.setattr(wifi_service, "_start_fallback_ap", fallback)
+    monkeypatch.setattr(wifi_service.time, "sleep", lambda _: None)
+    changes = []
+
+    def run(cmd, **kwargs):
+        if "up" in cmd:
+            changes.append(cmd[cmd.index("up"):])
+            radio.active = dict(stale=HOME, switch=PHONE, disconnect=None, bounce=PHONE)[outcome]
+        if "delete" in cmd:
+            changes.append(cmd[cmd.index("delete"):])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    command = radio.command
+
+    def probe(*args, **kwargs):
+        result = command(*args, **kwargs)
+        if outcome == "bounce" and radio.active == PHONE and "device" in args:
+            radio.active = HOME
+        return result
+
+    monkeypatch.setattr(radio, "command", probe)
+    monkeypatch.setattr(subprocess, "run", run)
+    result = wifi_service.forget_network("working")
+    assert result["success"] == (outcome == "switch")
+    expected = [["up", "uuid", PHONE, "ifname", "wlan0"]]
+    if outcome == "switch":
+        expected.append(["delete", "uuid", HOME])
+    assert changes == expected
+    assert fallback.call_count == int(outcome == "disconnect")
+
+
+def test_saved_profiles_with_duplicate_names_are_not_deleted(radio, monkeypatch):
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        output = ""
+        if "connection" in cmd and "show" in cmd and "-f" in cmd:
+            output = "".join(f"{uid}:802-11-wireless:10:saved:name\n" for uid in (PHONE, HOME))
+        return subprocess.CompletedProcess(cmd, 0, output, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    saved = wifi_service.get_saved_networks()
+    assert [(n["uuid"], n["active"]) for n in saved] == [(PHONE, False), (HOME, True)]
+    assert not wifi_service.forget_network("saved:name")["success"]
+    assert all("delete" not in cmd for cmd in commands)
+
+
+@pytest.mark.parametrize("failure", ["gate", "download", "swap", "session", "none"])
+def test_setup_interrupted_package_preparation_restores_workers(tmp_path, failure):
+    source = (ROOT / "setup_usb.sh").read_text()
+    helpers = source[source.index("apt_update_safe()"):source.index("cleanup_old_services()")]
+    main = source[source.index("# Legacy units"):source.index("# Verify a complete download")]
+    main = main.replace("/etc/systemd/system", str(tmp_path))
+    helpers = helpers.replace("/var/lib/apt/lists", str(tmp_path / "lists"))
+    fixture = """
+set -euo pipefail
+failure=$1
+SCRIPT_DIR=$PWD GADGET_DIR=tmp MNT_DIR=tmp TARGET_USER=test POLICY=policy
+REQUIRED_PACKAGES=(missing)
+systemctl() {
+    echo "$*" >> units
+    case "$1" in
+        is-active) case "${!#}" in
+            gadget_web.service|chime_scheduler.timer|cups-browsed.service|smbd) return 0 ;;
+            teslausb-session.service) test -e ready ;;
+            *) return 3 ;;
+        esac ;;
+        enable) [ "$failure" != session ] && touch ready ;;
+        start) if [ "$2" = gadget_web.service ] && [ ! -e ready ]; then touch unsafe; fi ;;
+    esac
+}
+python3() { [ "$failure" != gate ] && [ ! -e interrupted ]; }
+download() {
+    if [ "$failure" = download ]; then touch interrupted; return 1; fi
+}
+dpkg() { return 1; }
+apt-get() { :; }
+install_packages() { :; }
+sed() { :; }
+enable_install_swap() { [ "$failure" != swap ]; }
+disable_install_swap() { touch cleaned; }
+"""
+    result = subprocess.run(["bash", "-c", helpers + fixture + main, "setup", failure],
+                            cwd=tmp_path, text=True, capture_output=True, timeout=5)
+    assert (result.returncode == 0) == (failure == "none"), result.stderr
+    units = (tmp_path / "units").read_text().splitlines()
+    assert not (tmp_path / "unsafe").exists()
+    for unit in ("gadget_web.service", "chime_scheduler.timer"):
+        if failure in ("gate", "download", "swap") and f"stop {unit}" in units:
+            assert units.index("enable --now teslausb-session.service") < units.index(f"start {unit}")
+        else:
+            assert f"start {unit}" not in units
+    if failure in ("download", "swap", "none"):
+        assert "start smbd" in units and "start cups-browsed.service" in units
+    assert "start nmbd" not in units
+    if failure == "download":
+        assert (tmp_path / "interrupted").exists() and (tmp_path / "cleaned").exists()
