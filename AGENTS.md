@@ -106,3 +106,18 @@ evidence. Other hosts must check with the roadmap session for active holds.
 
 Handle routine Git and GitHub steps within the user's authorized scope.
 These conventions do not grant permission to publish, merge, or delete.
+
+## Close out each issue
+
+End every issue chat with a concise summary ready to paste into the main
+**TeslaUSB Management** chat. Include it without waiting for a request.
+
+- Link the issue and PR. State what changed and whether the issue is closed.
+- Link the merge commit and confirm it landed on `main`, or state what
+  still blocks the merge.
+- Report test counts, review findings and CI results. Flag any checks
+  that failed, were skipped or were unavailable.
+- Say whether the remote branch, local branch and worktree were removed
+  or kept. Explain any pending cleanup.
+- List remaining validation gaps, including Raspberry Pi or in-vehicle
+  testing, and any follow-up work.
