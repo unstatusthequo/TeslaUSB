@@ -545,6 +545,8 @@ def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch
         expected.append(["delete", "uuid", HOME])
     assert changes == expected
     assert fallback.call_count == int(outcome == "disconnect")
+    if outcome == "disconnect":
+        assert "Could not start the fallback AP" in result["message"]
 
 
 def test_saved_profiles_with_duplicate_names_are_not_deleted(radio, monkeypatch):
@@ -564,7 +566,7 @@ def test_saved_profiles_with_duplicate_names_are_not_deleted(radio, monkeypatch)
     assert all("delete" not in cmd for cmd in commands)
 
 
-@pytest.mark.parametrize("failure", ["gate", "download", "swap", "session", "none"])
+@pytest.mark.parametrize("failure", ["gate", "download", "swap", "session", "cleanup", "none"])
 def test_setup_interrupted_package_preparation_restores_workers(tmp_path, failure):
     source = (ROOT / "setup_usb.sh").read_text()
     helpers = source[source.index("apt_update_safe()"):source.index("cleanup_old_services()")]
@@ -590,14 +592,14 @@ systemctl() {
 }
 python3() { [ "$failure" != gate ] && [ ! -e interrupted ]; }
 download() {
-    if [ "$failure" = download ]; then touch interrupted; return 1; fi
+    if [ "$failure" = download ] || [ "$failure" = cleanup ]; then touch interrupted; return 1; fi
 }
 dpkg() { return 1; }
 apt-get() { :; }
 install_packages() { :; }
 sed() { :; }
 enable_install_swap() { [ "$failure" != swap ]; }
-disable_install_swap() { touch cleaned; }
+disable_install_swap() { touch cleaned; [ "$failure" != cleanup ]; }
 """
     result = subprocess.run(["bash", "-c", helpers + fixture + main, "setup", failure],
                             cwd=tmp_path, text=True, capture_output=True, timeout=5)
@@ -605,11 +607,11 @@ disable_install_swap() { touch cleaned; }
     units = (tmp_path / "units").read_text().splitlines()
     assert not (tmp_path / "unsafe").exists()
     for unit in ("gadget_web.service", "chime_scheduler.timer"):
-        if failure in ("gate", "download", "swap") and f"stop {unit}" in units:
+        if failure in ("gate", "download", "swap", "cleanup") and f"stop {unit}" in units:
             assert units.index("enable --now teslausb-session.service") < units.index(f"start {unit}")
         else:
             assert f"start {unit}" not in units
-    if failure in ("download", "swap", "none"):
+    if failure in ("download", "swap", "cleanup", "none"):
         assert "start smbd" in units and "start cups-browsed.service" in units
     assert "start nmbd" not in units
     if failure == "download":
