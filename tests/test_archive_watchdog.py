@@ -1421,6 +1421,44 @@ def cloud_cleanup(request, tmp_path, db, archive_root, monkeypatch):
     return run, settings, credentials, clip
 
 
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_credentials_lost_between_age_and_capacity(
+    tmp_path, db, archive_root, monkeypatch, scheduled,
+):
+    import config
+
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: simulated}")
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr(config, "CONFIG_YAML", str(settings))
+    monkeypatch.setattr(config, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(config, "CLOUD_ARCHIVE_DB_PATH", str(tmp_path / "missing.db"))
+    clip = Path(_make_archive_mp4(archive_root, "front.mp4", mtime=12345))
+    digest = sha256(clip.read_bytes()).digest()
+    monkeypatch.setattr(archive_watchdog, "_archive_root", archive_root)
+    monkeypatch.setattr(archive_watchdog, "_db_path", db)
+    monkeypatch.setattr(archive_watchdog, "_safe_disk_usage", lambda _: _fake_usage(0))
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    prune_age = archive_watchdog._run_retention_prune
+
+    def lose_credentials(*args):
+        result = prune_age(*args)
+        assert result["kept_unsynced_count"] == 1
+        credentials.unlink()
+        return result
+
+    monkeypatch.setattr(archive_watchdog, "_run_retention_prune", lose_credentials)
+    if scheduled:
+        archive_watchdog._retention_state["next_prune_due_at"] = 0
+        archive_watchdog._maybe_run_retention(archive_root, db)
+    else:
+        archive_watchdog.force_prune_now()
+    assert not credentials.exists()
+    assert archive_watchdog.get_status()["retention"]["last_prune_kept_unsynced"] == 2
+    assert sha256(clip.read_bytes()).digest() == digest
+
+
 def test_missing_credentials_keep_unverified_clip(cloud_cleanup):
     run, _, credentials, clip = cloud_cleanup
     credentials.touch()

@@ -327,7 +327,9 @@ def test_forced_age_and_capacity_cleanup_preserve_private_trees(
     monkeypatch.setattr(watchdog, "_resolve_max_archive_size_gb", lambda: 0)
     monkeypatch.setattr(watchdog, "_safe_disk_usage", lambda _: SimpleNamespace(total=1000, free=0))
     monkeypatch.setattr(watchdog, "_resolve_delete_unsynced", lambda: delete_unsynced)
-    monkeypatch.setattr(watchdog, "_is_cloud_configured", lambda: True)
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr("config.CLOUD_PROVIDER_CREDS_PATH", str(credentials))
     monkeypatch.setattr(watchdog, "_resolve_cloud_db_path", lambda: str(tmp_path / "cloud.db"))
     monkeypatch.setattr(watchdog, "_is_synced_to_cloud", lambda *args: True)
 

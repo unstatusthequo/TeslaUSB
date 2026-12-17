@@ -4,7 +4,7 @@ import json
 import stat
 import subprocess
 from dataclasses import dataclass
-from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 
 import yaml
@@ -23,11 +23,22 @@ class CloudSettings:
         return self.delete_unsynced
 
 
-def cloud_settings():
+_settings_cache: tuple[bytes, CloudSettings] | None = None
+
+
+def cloud_settings() -> CloudSettings:
     """Use the same live destination for sync, verification and retention."""
     from config import CONFIG_YAML
+    global _settings_cache
     try:
-        return parse_cloud_settings(Path(CONFIG_YAML).read_bytes().decode())
+        data = Path(CONFIG_YAML).read_bytes()
+        digest = sha256(data).digest()
+        cached = _settings_cache
+        if cached and cached[0] == digest:
+            return cached[1]
+        settings = parse_cloud_settings(data.decode())
+        _settings_cache = digest, settings
+        return settings
     except (OSError, ValueError, yaml.YAMLError):
         return CloudSettings("", "", False)
 
@@ -44,7 +55,6 @@ class _CloudSettingsLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-@lru_cache(maxsize=1)
 def parse_cloud_settings(text: str) -> CloudSettings:
     config = yaml.load(text, Loader=_CloudSettingsLoader)
     if not isinstance(config, dict) or not isinstance(config.get("cloud_archive"), dict):
@@ -53,7 +63,8 @@ def parse_cloud_settings(text: str) -> CloudSettings:
     provider = cloud.get("provider")
     remote_path = cloud.get("remote_path", "TeslaUSB")
     policy = cloud.get("delete_unsynced")
-    if not isinstance(provider, str) or provider != provider.strip() or not isinstance(remote_path, str):
+    if (not isinstance(provider, str) or provider != provider.strip()
+            or not isinstance(remote_path, str)):
         raise ValueError("Invalid destination")
     return CloudSettings(provider, remote_path, None if policy is None else policy is True)
 
