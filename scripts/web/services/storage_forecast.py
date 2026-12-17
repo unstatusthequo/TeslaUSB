@@ -14,7 +14,8 @@ from services import archive_conflicts, archive_watchdog, archive_worker, record
 
 class Backlog(NamedTuple):
     files: int
-    size: int | None
+    known_bytes: int
+    missing_sizes: int
     oldest_seconds: int | None
     needs_review: bool
 
@@ -26,8 +27,8 @@ def _backlog():
             deadline = time.monotonic() + .5
             conn.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
             conn.execute("BEGIN")
-            count, size, oldest, newest, dated, review = conn.execute("""
-                SELECT COUNT(*), CASE WHEN COUNT(size)=COUNT(*) THEN COALESCE(SUM(size),0) END,
+            count, size, missing, oldest, newest, dated, review = conn.execute("""
+                SELECT COUNT(*), COALESCE(SUM(size),0), COUNT(*) - COUNT(size),
                        MIN(stamp), MAX(stamp), COUNT(stamp), MAX(status='reviewing')
                 FROM (
                     SELECT status, unixepoch(enqueued_at) AS stamp,
@@ -43,7 +44,7 @@ def _backlog():
         return None
     now = int(time.time())
     age = now - oldest if count and dated == count and 0 < oldest <= newest <= now else None
-    return Backlog(count, size, age, bool(needs_review))
+    return Backlog(count, size, missing, age, bool(needs_review))
 
 
 def _free(path):
@@ -55,10 +56,10 @@ def _free(path):
 
 def _holds(worker, queue, free, reserve):
     holds = []
-    if not config.ARCHIVE_ENABLED:
-        holds.append('disabled')
-    elif not worker['worker_running']:
+    if not worker['worker_running']:
         holds.append('stopped')
+    if (worker.get('recovery') or {}).get('status') == 'blocked':
+        holds.append('recovery')
     for field in ('paused', 'source_unavailable'):
         if worker[field]:
             holds.append(field)
@@ -67,8 +68,10 @@ def _holds(worker, queue, free, reserve):
             holds.append(reason)
     if free is None:
         holds.append('unknown_space')
-    elif free <= reserve or (queue and queue.size and queue.size > free - reserve):
+    elif free <= reserve or (queue and queue.known_bytes > free - reserve):
         holds.append('reserve')
+    if queue and queue.missing_sizes:
+        holds.append('unknown_size')
     if queue and queue.needs_review:
         holds.append('review')
     return holds
@@ -111,7 +114,9 @@ def snapshot():
         camera_free_bytes=camera, backing_free_bytes=backing,
         archive_free_bytes=free, reserve_bytes=reserve,
         cleanup_days=archive_watchdog._resolve_retention_days(),
-        pending_files=queue and queue.files, pending_bytes=queue and queue.size,
+        pending_files=queue and queue.files,
+        pending_bytes=queue.known_bytes if queue and not queue.missing_sizes else None,
+        missing_sizes=queue and queue.missing_sizes,
         oldest_seconds=queue and queue.oldest_seconds, holds=holds,
         copies_per_second=rate, copy_samples=worker['drain_rate_samples'],
         drain_seconds=drain, catch_up_seconds=catch_up, falling_behind=behind,

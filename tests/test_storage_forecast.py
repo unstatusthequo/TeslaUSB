@@ -116,7 +116,7 @@ def test_unknown_sizes_bad_clock_and_empty_queue(forecast):
 
 
 @pytest.mark.parametrize('block', ['disk', 'load', 'paused', 'source_unavailable', 'stopped',
-                                   'reserve', 'unknown_space', 'review'])
+                                   'reserve', 'unknown_space', 'review', 'recovery'])
 def test_blocked_copy_has_no_eta(forecast, block):
     if block in ('disk', 'load'):
         forecast.worker[block + '_pause']['is_paused_now'] = True
@@ -126,6 +126,8 @@ def test_blocked_copy_has_no_eta(forecast, block):
         forecast.space[forecast.archive] = 104
     elif block == 'unknown_space':
         del forecast.space[forecast.archive]
+    elif block == 'recovery':
+        forecast.worker['recovery'] = dict(status='blocked', cause=SECRET)
     elif block == 'review':
         with closing(sqlite3.connect(forecast.db)) as conn:
             conn.execute("INSERT INTO archive_reviews(first_id,second_id,first_path,second_path,reason) VALUES(1,2,?,'second',?)", (SECRET, SECRET))
@@ -157,13 +159,13 @@ def test_worker_observation_skips_queue_io(monkeypatch):
     read.assert_not_called()
 
 
-def test_inaccessible_staging_and_disabled_archive(forecast, tmp_path, monkeypatch):
+def test_inaccessible_staging_and_unconditional_worker(forecast, tmp_path, monkeypatch):
     (tmp_path / '.cache').symlink_to(forecast.archive, target_is_directory=True)
     monkeypatch.setattr(config, 'ARCHIVE_ENABLED', False)
     data = forecast.client.get(URL).json
     assert data['zip_free_bytes'] is None
-    assert data['holds'] == ['disabled']
-    assert data['drain_seconds'] is None
+    assert data['holds'] == []
+    assert data['drain_seconds'] == 20
 
 
 def test_no_export_of_arbitrary_strings(forecast):
@@ -183,3 +185,20 @@ def test_busy_queue_recovers(forecast, tmp_path, monkeypatch):
         assert forecast.client.get(URL).json['pending_files'] is None
         conn.rollback()
     assert forecast.client.get(URL).json['pending_files'] == 2
+
+
+def test_unknown_size_cannot_mask_insufficient_space(forecast):
+    with closing(sqlite3.connect(forecast.db)) as conn:
+        conn.execute("UPDATE archive_queue SET expected_size=NULL WHERE status='claimed'")
+        conn.commit()
+    forecast.space[forecast.archive] = 104
+    data = forecast.client.get(URL).json
+    assert data['pending_bytes'] is None
+    assert data['drain_seconds'] is data['catch_up_seconds'] is None
+    assert 'unknown_size' in data['holds'] and 'reserve' in data['holds']
+
+
+@pytest.mark.parametrize('times', [[100, 101, 102], [97, 99, 98]])
+def test_clock_changes_invalidate_copy_rate(monkeypatch, times):
+    monkeypatch.setattr(archive_worker, '_recent_copy_completions', times)
+    assert archive_worker._compute_drain_rate(now=100)['rate_per_sec'] is None

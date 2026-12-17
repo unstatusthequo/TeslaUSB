@@ -36,7 +36,9 @@
     const refresh = panel.querySelector('button');
     const download = panel.querySelector('a');
     const messages = {
-        disabled: 'Local archive is off.', stopped: 'Archive worker stopped.',
+        unknown_size: 'Some queued file sizes are unknown. Check again after the next copy.',
+        recovery: 'Archive recovery is blocked. Check System Health.',
+        stopped: 'Archive worker stopped.',
         paused: 'Background copies paused.', source_unavailable: 'Source unavailable.',
         disk: 'Disk pause after critically low space.', load: 'High load paused copies to protect recording.',
         reserve: 'Space above the reserve may not cover the queue.',

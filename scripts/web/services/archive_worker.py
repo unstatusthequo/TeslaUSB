@@ -1675,7 +1675,8 @@ def _compute_drain_rate(now: Optional[float] = None) -> Dict[str, Any]:
             'stale': False,
         }
     most_recent_age = now - samples[-1]
-    if most_recent_age > _DRAIN_RATE_FRESHNESS_SECONDS:
+    if (not 0 <= most_recent_age <= _DRAIN_RATE_FRESHNESS_SECONDS
+            or any(a > b for a, b in zip(samples, samples[1:]))):
         # Stale window — worker has been idle/paused. The historical
         # rate is no longer meaningful for the current backlog.
         return {
