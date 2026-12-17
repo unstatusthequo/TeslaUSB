@@ -700,7 +700,7 @@ def _partial_files(root: int):
         raise error
 
     for directory, dirs, files, fd in os.fwalk('.', dir_fd=root, onerror=scan_error):
-        dirs[:] = [d for d in dirs if d not in ('.dead_letter', '.conflicts')]
+        dirs[:] = [d for d in dirs if d not in ('.dead_letter', '.conflicts', '.opaque')]
         if directory == os.path.join('.', _STAGING_DIRNAME) and 'recovered' in dirs:
             dirs.remove('recovered')
         for name in files:
@@ -989,11 +989,13 @@ class _CopyState:
         self.deferred: dict[str, None] = {}
         self.checkpoint: Optional[_Checkpoint] = None
         self.pause_due = 0.0
+        self.opaque = None
 
     def oldest(self) -> Optional[str]:
         return next(iter(self.deferred), None)
 
     def discard(self) -> None:
+        self.opaque = None
         if self.checkpoint:
             _remove_partial(self.checkpoint.partial)
             self.checkpoint = None
@@ -2253,6 +2255,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
 
     Possible return values:
       * ``'copied'``       — file copied + indexer enqueued
+      * ``'preserved'``    — opaque bytes verified separately from playable recordings
       * ``'reconciled'``   — verified archive already satisfied both mount jobs
       * ``'source_gone'``  — source vanished (no retry, terminal)
       * ``'skipped_stationary'`` — issue #167 sub-deliverable 2 (made
@@ -2433,20 +2436,26 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         except (OSError, sqlite3.Error) as error:
             return pair.defer(state, error)
 
-    # Issue #167 sub-deliverable 2 — skip-at-source for stationary
-    # RecentClips. Issue #184 Wave 1 made this unconditional: every
-    # RecentClips candidate is SEI-peeked. Runs AFTER the stable-write
-    # gate (so we never peek at a half-written file) and BEFORE the
-    # disk-space guard (so a successful skip can't be falsely paused
-    # by a 'critical' disk verdict — the skip frees no bytes itself
-    # but neither does it consume any). Sentry/Saved event clips have
-    # priority 1 and never enter this branch — they bypass the SEI
-    # peek entirely and follow the normal copy path.
-    # ``_clip_has_gps_signal`` returns ``None`` for any ambiguous case
-    # (parse error, mmap failure, file vanished mid-peek), and we fall
-    # through to the normal copy path so a parser bug can never
-    # silently drop a clip we should have copied.
-    if _is_recent_clips_priority(row):
+    from services import archive_opaque
+    try:
+        opaque = archive_opaque.candidate(source_path, st)
+        if opaque and checkpoint and checkpoint.row_id == row_id:
+            _preserve_checkpoint(state, archive_root)
+    except OSError as error:
+        if pair:
+            return pair.defer(state, error)
+        return archive_opaque.defer(row, db_path, state, max_attempts, error)
+    if opaque:
+        if pair:
+            return pair.defer(state, _SourceConflict('opaque mount versions need separate review'))
+        # Without a closing box, even an unchanged queue snapshot must settle.
+        if needs_settling_check or age < max(_stable_write_age_seconds_for(row),
+                                             _recent_clips_stable_write_age_seconds()):
+            archive_queue.release_mount_claim(row, db_path=db_path, observed=st)
+            if state:
+                state.deferred[job_path] = None
+            return 'pending'
+    elif _is_recent_clips_priority(row):
         gps_signal = _clip_has_gps_signal(source_path)
         if gps_signal is False:
             if pair and not pair.current_matches:
@@ -2465,7 +2474,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # (data-preservation default).
 
     resume = state.resume(row_id, source_path, dest_path, st) if state else None
-    remaining = st.st_size - (resume.staged.size if resume else 0)
+    remaining = 0 if opaque else st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
     disk_verdict = _check_disk_space_guard(archive_root, remaining)
     if pair and resume and disk_verdict != 'ok':
@@ -2509,6 +2518,13 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # for the daily retention timer.
         _maybe_trigger_critical_cleanup(archive_root)
         return 'pending'
+
+    if opaque:
+        return archive_opaque.preserve(
+            row, source_path, dest_path, archive_root, db_path, _stamp(st), state, max_attempts,
+            chunk_size=chunk_size, pause=chunk_pause_seconds, load=load_pause_threshold,
+            budget=time_budget_seconds,
+        )
 
     try:
         # Issue #109 — derive adaptive throttling values from current
@@ -3366,7 +3382,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                 _record_idle()
 
         if retry and not claim_failed:
-            if row is None or new_status != 'pending' or not state.checkpoint:
+            if row is None or new_status != 'pending' or not (state.checkpoint or state.opaque):
                 state.discard()
                 state.deferred.pop(retry)
             retry_at = None

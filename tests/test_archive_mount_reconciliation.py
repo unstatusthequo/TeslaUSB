@@ -943,3 +943,14 @@ def test_backfill_while_reserved_restores_retry(historical_pair):
         assert conn.execute("SELECT status, claimed_by FROM pipeline_queue").fetchall() == [
             ('pending', None), ('pending', None)]
     assert _review(pair)['cases'][0]['can_preserve']
+
+
+def test_opaque_aliases_require_conflict_review(historical_pair):
+    pair = historical_pair
+    pair.paths[1].write_bytes(bytes(range(len(pair.clip))))
+    os.utime(pair.paths[1], (1000, 1000))
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert not pair.dest.exists()
+    with sqlite3.connect(pair.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM archive_reviews").fetchone()[0] == 1

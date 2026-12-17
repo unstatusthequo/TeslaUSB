@@ -5,6 +5,7 @@ import errno
 import hashlib
 import os
 import re
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -141,18 +142,44 @@ def _check_running():
         raise InterruptedError('preservation interrupted')
 
 
-def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
-    fullness = archive_worker._disk_fullness_pct(archive_root)
-    delay, always = archive_worker._adaptive_chunk_pause(config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS, fullness)
-    limit = archive_worker._adaptive_load_threshold(config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD, fullness)
-    interval = max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+class CopySlice:
+    """A suspended transfer owns only an anonymous SD file, never a USB descriptor."""
+
+    def __init__(self, root, *, chunk_size=None, pause=None, load=None, budget=0, prior=None):
+        fullness = archive_worker._disk_fullness_pct(root)
+        self.interval = chunk_size or max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+        self.delay, self.always = archive_worker._adaptive_chunk_pause(
+            config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS if pause is None else pause, fullness)
+        self.limit = archive_worker._adaptive_load_threshold(
+            config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD if load is None else load, fullness)
+        self.deadline = time.monotonic() + budget if budget > 0 else None
+        self.partial = prior.partial if prior else None
+        self.stamp = prior.stamp if prior else None
+        self.verified = prior.verified if prior else 0
+
+    def check_budget(self, dst, *, copy, offset):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.stamp = archive_worker._stamp(os.fstat(dst))
+            self.verified = 0 if copy else offset
+            if not os.fstat(dst).st_nlink and self.partial is None:
+                self.partial = os.fdopen(os.dup(dst), 'r+b')
+            raise archive_worker._CopyTimeBudgetExceeded('yielding opaque snapshot')
+
+
+def _copy_or_verify(src, dst, size, policy, *, copy=False):
+    interval = policy.interval
+    offset = 0
+    if policy.stamp and policy.stamp == archive_worker._stamp(os.fstat(dst)):
+        offset = policy.stamp.size if copy else policy.verified
+    if offset > size:
+        raise OSError('preserved copy is longer than its source')
     until_pause = interval
-    os.lseek(src, 0, os.SEEK_SET)
-    os.lseek(dst, 0, os.SEEK_SET)
-    remaining = size
+    os.lseek(src, offset, os.SEEK_SET)
+    os.lseek(dst, offset, os.SEEK_SET)
+    remaining = size - offset
     while remaining:
         _check_running()
-        data = os.read(src, min(_CHUNK, remaining))
+        data = os.read(src, min(_CHUNK, remaining, until_pause))
         if not data:
             raise OSError('source shortened')
         if copy:
@@ -163,9 +190,11 @@ def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
         remaining -= len(data)
         until_pause -= len(data)
         if remaining and until_pause <= 0:
-            if delay > 0 and (always or (limit > 0 and os.getloadavg()[0] > limit)):
-                archive_worker._stop_event.wait(delay)
+            if policy.delay > 0 and (policy.always or (policy.limit > 0 and os.getloadavg()[0] > policy.limit)):
+                archive_worker._stop_event.wait(policy.delay)
             until_pause = interval
+        if remaining or copy:
+            policy.check_budget(dst, copy=copy, offset=size - remaining)
     if os.read(src, 1) or os.read(dst, 1):
         raise OSError('version length changed')
 
@@ -177,24 +206,30 @@ def _check_space(archive_root, size):
         raise OSError(errno.ENOSPC, 'insufficient space for preservation')
 
 
-def _preserve_one(stack, target, name, fd, source, archive_root, *, before_publish=None):
+def _preserve_one(stack, target, name, fd, source, archive_root, *, before_publish=None, policy=None):
+    policy = policy or CopySlice(archive_root)
     src = _open(stack, None, f'/proc/self/fd/{fd}', os.O_RDONLY)
     if archive_worker._stamp(os.fstat(src)) != source:
         raise OSError('version changed before copying')
     try:
         dst = _open(stack, target, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        _check_space(archive_root, source.size)
-        # Linux removes an interrupted anonymous copy on close. linkat publishes
-        # the finished inode without replacing a concurrent or previous result.
-        dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
-        _copy_or_verify(src, dst, source.size, archive_root, copy=True)
+        if policy.partial is None:
+            _check_space(archive_root, source.size)
+            dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
+        else:
+            dst = policy.partial.fileno()
+            if (archive_worker._stamp(os.fstat(dst)) != policy.stamp
+                    or _mount_id(dst) != _mount_id(target)):
+                raise OSError('suspended snapshot changed')
+            _check_space(archive_root, source.size - policy.stamp.size)
+        _copy_or_verify(src, dst, source.size, policy, copy=True)
         os.fsync(dst)
         publish = True
     else:
         publish = False
     before = archive_worker._stamp(os.fstat(dst))
-    _copy_or_verify(src, dst, source.size, archive_root)
+    _copy_or_verify(src, dst, source.size, policy)
     if publish and before_publish:
         before_publish()
     _check_running()
@@ -287,7 +322,7 @@ def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
 
 
 def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
-                    source: archive_worker._FileStamp) -> tuple[str, Callable[[], bool]]:
+                    source: archive_worker._FileStamp, *, policy=None) -> tuple[str, Callable[[], bool]]:
     """Preserve an opaque original and return a lightweight commit-time check."""
     _check_running()
     if (not all(os.path.isabs(p) and os.path.normpath(p) == p and '\0' not in p
@@ -298,7 +333,7 @@ def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
     relative = os.path.relpath(dest_path, archive_root)
     if relative.startswith('.'):
         raise OSError('invalid opaque destination')
-    key = f'{relative}\0{source.size}\0{source.mtime_ns}'
+    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}'
     revision = hashlib.sha256(os.fsencode(key)).hexdigest()
     name = os.path.basename(dest_path) + '.clip'
     output = os.path.join(archive_root, '.opaque', revision, name)
@@ -330,11 +365,12 @@ def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
     with ExitStack() as stack:
         fd = open_source(stack)
         source_mount = _mount_id(fd)
-        root = _directory(stack, archive_root)
+        root = _directory(stack, os.path.dirname(archive_root))
+        root = stack.enter_context(archive_worker._recovery_dir(root, os.path.basename(archive_root)))
         target = _output_directory(stack, root, revision, namespace='.opaque', create=True)
         identity = [os.fstat(target).st_ino, _mount_id(target)]
         evidence = _preserve_one(stack, target, name, fd, source, archive_root,
-                                 before_publish=check_paths)
+                                 before_publish=check_paths, policy=policy)
         os.fsync(target)
 
     def still_verified():

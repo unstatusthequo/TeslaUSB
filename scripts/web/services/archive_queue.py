@@ -452,16 +452,21 @@ class MountClaimLost(Exception):
     pass
 
 
-def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
-    """Snapshot the claimed job and its historical alias in one read."""
-    source_path = claim['source_path']
-    mounts = recording_mounts()
-    location = recording_location(source_path, mounts)
-    if location is None or os.path.normpath(source_path) != source_path:
+def other_mount_path(path: str, mounts: tuple[str, str]) -> Optional[str]:
+    location = recording_location(path, mounts)
+    if location is None:
         return None
     mount, relative = location
     other = mounts[1] if mount == mounts[0] else mounts[0]
-    peer_path = os.path.join(other, 'TeslaCam', relative)
+    return os.path.join(other, 'TeslaCam', relative)
+
+
+def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
+    """Snapshot the claimed job and its historical alias in one read."""
+    source_path = claim['source_path']
+    peer_path = other_mount_path(source_path, recording_mounts())
+    if peer_path is None or os.path.normpath(source_path) != source_path:
+        return None
     conn = _open_archive_conn(db_path)
     try:
         current, peer = _mount_pair(conn, source_path, peer_path)
@@ -487,15 +492,17 @@ def _record_review(conn, pair, reason):
     """, (first['id'], second['id'], first['source_path'], second['source_path'], reason))
 
 
-def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None) -> None:
+def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None, observed=None) -> None:
     """Defer this claim without releasing another reader's newer claim."""
     identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
+    refresh = (observed.st_size, observed.st_mtime) if observed else (None, None)
     with _atomic_archive_op(db_path) as conn:
         released = conn.execute("""
-            UPDATE archive_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
+            UPDATE archive_queue SET status='pending', claimed_by=NULL, claimed_at=NULL,
+                   expected_size=COALESCE(?, expected_size), expected_mtime=COALESCE(?, expected_mtime)
              WHERE id=? AND source_path=? AND claimed_by IS ? AND claimed_at IS ?
                AND status='claimed'
-        """, identity).rowcount
+        """, (*refresh, *identity)).rowcount
         if released:
             if reason and peer:
                 _record_review(conn, (row, peer), reason)
@@ -528,6 +535,43 @@ def mount_conflict(pair: tuple[dict, dict], *, db_path: str, record: bool = Fals
         ).fetchone() is not None
     finally:
         conn.close()
+
+
+def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool], *,
+                    source_ctime: int, db_path: str) -> bool:
+    """Finish this claim and its mirror only while the private snapshot still matches."""
+    path = row['source_path']
+    peer_path = other_mount_path(path, recording_mounts())
+    with _atomic_archive_op(db_path, durable=True) as conn:
+        output_ctime = os.lstat(dest_path).st_ctime_ns
+        current, peer = _mount_pair(conn, path, peer_path)
+        if (peer or not current or current['foreign_claim'] or current['status'] != 'claimed'
+                or any(current[k] != row[k] for k in ('id', 'claimed_by', 'claimed_at',
+                                                       'expected_size', 'expected_mtime'))
+                or not still_verified()):
+            return False
+        conn.execute("""
+            UPDATE archive_queue
+               SET status='preserved', dest_path=?, copied_at=?, last_error=NULL,
+                   claimed_by=NULL, claimed_at=NULL
+             WHERE id=?
+        """, (dest_path, _iso_now(), row['id']))
+        conn.execute("""
+            DELETE FROM pipeline_queue WHERE source_path=? AND stage='archive_pending'
+               AND legacy_table='archive_queue'
+        """, (path,))
+        conn.execute("""
+            INSERT OR REPLACE INTO pipeline_queue
+                (source_path, dest_path, stage, status, priority, attempts, enqueued_at,
+                 completed_at, payload_json, legacy_id, legacy_table)
+            SELECT source_path, dest_path, 'archive_done', 'preserved', priority, attempts,
+                   strftime('%s', enqueued_at) + 0, strftime('%s', copied_at) + 0,
+                   json_object('expected_size', expected_size, 'expected_mtime', expected_mtime,
+                               'source_ctime_ns', ?, 'output_ctime_ns', ?),
+                   id, 'archive_queue'
+              FROM archive_queue WHERE id=?
+        """, (source_ctime, output_ctime, row['id']))
+    return True
 
 
 def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
@@ -1905,7 +1949,7 @@ def release_claim(row_id: int, *,
                 pass
 
 
-def mark_failed(row_id: int, error: str, *,
+def mark_failed(row_id: int, error: str, *, claim: Optional[dict] = None,
                 max_attempts: int = 3,
                 db_path: Optional[str] = None) -> str:
     """Record a failed attempt; transition to dead_letter at the cap.
@@ -1936,11 +1980,14 @@ def mark_failed(row_id: int, error: str, *,
     try:
         with _atomic_archive_op(db_path) as conn:
             row = conn.execute(
-                "SELECT attempts FROM archive_queue WHERE id = ?",
+                "SELECT attempts,status,source_path,claimed_at,claimed_by FROM archive_queue WHERE id = ?",
                 (int(row_id),),
             ).fetchone()
             if row is None:
                 return 'error'
+            if claim and (row['status'] != 'claimed' or any(
+                    claim[k] != row[k] for k in ('source_path', 'claimed_by', 'claimed_at'))):
+                return 'pending'
             new_attempts = int(row['attempts'] or 0) + 1
             if new_attempts >= int(max_attempts):
                 conn.execute(
