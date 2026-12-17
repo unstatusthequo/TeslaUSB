@@ -1,5 +1,6 @@
 """Exercise setup with saved watchdog observations, never live devices."""
 import errno
+import fcntl
 import os
 import stat
 import sys
@@ -218,8 +219,10 @@ def test_directory_flush_failure_reports_uncertain_durability(pi, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(watchdog.os, "fsync", fail_directory_flush)
-        with pytest.raises(OSError, match="directory flush failed"):
-            watchdog.check(pi, setup=True)
+        for _ in range(2):
+            with pytest.raises(OSError, match="directory flush failed"):
+                watchdog.check(pi, setup=True)
+            assert watchdog.check(pi)
     assert conf.read_text() == MIGRATED
     assert watchdog.check(pi, setup=True)
     assert watchdog.check(pi)
@@ -277,4 +280,70 @@ def test_daemon_failure_then_recovery(pi, capsys):
     (pi / "proc/11/fd/9").unlink()
     process(pi, 12, "watchdog", "/dev/watchdog")
     assert watchdog.check(pi, setup=True)
+    assert conf.read_text() == LEGACY
+
+
+def test_operator_replacement_at_directory_open_wins(pi, monkeypatch):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o600)
+    original = os.open
+
+    def replace_on_open(path, flags, *args, **kwargs):
+        if path == conf.parent and flags & os.O_DIRECTORY:
+            replacement = conf.with_suffix(".new")
+            replacement.write_text("# operator change\n")
+            replacement.replace(conf)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_on_open)
+    with pytest.raises(OSError, match="changed"):
+        watchdog.check(pi, setup=True)
+    assert conf.read_text() == "# operator change\n"
+
+
+def test_busy_migration_lock_preserves_original(pi):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o600)
+    directory = os.open(conf.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            watchdog.check(pi, setup=True)
+        assert conf.read_text() == LEGACY
+    finally:
+        os.close(directory)
+    assert watchdog.check(pi, setup=True)
+    assert conf.read_text() == MIGRATED
+
+
+@pytest.mark.parametrize("change", ["fd", "state", "timeout", "identity"])
+def test_owner_change_during_last_scan_cancels_write(pi, monkeypatch, change):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o600)
+    read = Path.read_text
+    calls = 0
+
+    def change_after_read(path, *args, **kwargs):
+        nonlocal calls
+        text = read(path, *args, **kwargs)
+        if path == pi / "proc/1/comm":
+            calls += 1
+            if calls == 2:
+                if change == "fd":
+                    (pi / "proc/1/fd/9").unlink()
+                else:
+                    value = {"state": "inactive", "timeout": "120", "identity": "other"}[change]
+                    (pi / "sys/class/watchdog/watchdog0" / change).write_text(value)
+        return text
+
+    monkeypatch.setattr(Path, "read_text", change_after_read)
+    with pytest.raises(OSError, match="changed"):
+        watchdog.check(pi, setup=True)
+    assert calls == 2
     assert conf.read_text() == LEGACY
