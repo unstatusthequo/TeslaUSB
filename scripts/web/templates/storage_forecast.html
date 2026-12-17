@@ -1,0 +1,110 @@
+<details class="settings-section" id="storage-forecast" data-url="{{ url_for('api.storage_forecast') }}">
+    <summary>Storage forecast</summary>
+    <div class="section-content">
+        <strong role="status"></strong>
+        <dl></dl>
+        <div id="forecast-holds"></div>
+        <p>TeslaCam free space can lag behind the car. Headroom assumes no rotation or other writes. Catch-up assumes every new camera file enters the local archive.</p>
+        <details>
+            <summary>How to read these estimates</summary>
+            <p>Recording needs three recent timestamps with all cameras. Drain needs three recent copies. Unknown also covers pauses and drain times outside 1 second to 24 hours.</p>
+            <p>Cleanup can shorten retention. Copies wait for space above the reserve and yield under load. Heat can slow the Pi. The worker reports no separate thermal pause signal.</p>
+            <p>Use <b>Check ZIP space</b> in the event player before a large download.</p>
+        </details>
+        <button type="button" class="btn btn-secondary">Refresh</button>
+        <a class="btn btn-ghost" hidden download="teslausb-storage.json">Download redacted JSON</a>
+    </div>
+</details>
+<style>
+    #storage-forecast dl { display:grid; grid-template-columns:1.1fr 1fr; gap:6px 12px; max-width:36rem; }
+    #storage-forecast dt, #storage-forecast dd { border-bottom:1px solid var(--border-color); padding-bottom:4px; }
+    #storage-forecast details { margin-bottom:12px; }
+    #storage-forecast details summary { font-size:.9rem; padding:6px 0; }
+    #storage-forecast a[hidden] { display:none; }
+    @media (max-width:600px) { #storage-forecast dl { font-size:.875rem; line-height:1.35; } }
+    #storage-forecast dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+    #storage-forecast p { font-size:.9rem; color:var(--text-secondary); }
+    #storage-forecast .section-content { overflow-wrap:anywhere; }
+    #forecast-holds { color:var(--msg-warning-text); }
+</style>
+<script>
+(() => {
+    const panel = document.getElementById('storage-forecast');
+    const status = panel.querySelector('strong');
+    const rows = panel.querySelector('dl');
+    const warnings = panel.querySelector('#forecast-holds');
+    const refresh = panel.querySelector('button');
+    const download = panel.querySelector('a');
+    const messages = {
+        unknown_size: 'Some queued file sizes are unknown. Check again after the next copy.',
+        recovery: 'Archive recovery is blocked. Check System Health.',
+        stopped: 'Archive worker stopped.',
+        paused: 'Background copies paused.', source_unavailable: 'Source unavailable.',
+        disk: 'Disk pause after critically low space.', load: 'High load paused copies to protect recording.',
+        reserve: 'Space above the reserve may not cover the queue.',
+        unknown_space: 'Archive space unknown.', review: 'Check open archive conflicts in System Health.'
+    };
+    const bytes = n => n == null ? 'Unknown' : n >= 1073741824
+        ? (n / 1073741824).toFixed(2) + ' GiB' : (n / 1048576).toFixed(2) + ' MiB';
+    function duration(n) {
+        if (n == null) return 'Unknown';
+        if (n < 60) return n + ' s';
+        if (n < 3600) return Math.floor(n / 60) + ' min';
+        return (n / 3600).toFixed(1) + ' h';
+    }
+    function add(label, value) {
+        const term = document.createElement('dt');
+        const detail = document.createElement('dd');
+        term.textContent = label;
+        detail.textContent = value;
+        rows.append(term, detail);
+    }
+    async function update() {
+        if (refresh.disabled) return;
+        refresh.disabled = true;
+        if (download.href) URL.revokeObjectURL(download.href);
+        download.hidden = true;
+        rows.replaceChildren();
+        warnings.textContent = '';
+        status.textContent = 'Checking storage…';
+        const request = new AbortController();
+        const timeout = setTimeout(() => request.abort(), 10000);
+        try {
+            const response = await fetch(panel.dataset.url, {cache:'no-store', signal:request.signal});
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            const empty = data.pending_files === 0;
+            const backlog = data.pending_files == null ? 'Unknown'
+                : data.pending_files + (data.pending_files === 1 ? ' file · ' : ' files · ') + bytes(data.pending_bytes);
+            const catchUp = data.falling_behind ? 'Cannot keep up' : duration(data.catch_up_seconds);
+            status.textContent = 'Snapshot · ' + new Date().toLocaleString();
+            add('Recording headroom', duration(data.recording_seconds));
+            add('RecentClips retained', duration(data.recent_seconds));
+            add('Recording rate', data.recording_bytes_per_second == null ? 'Unknown' : bytes(data.recording_bytes_per_second) + '/s');
+            add('TeslaCam free', bytes(data.camera_free_bytes));
+            add('Image backing free', bytes(data.backing_free_bytes));
+            add('Archive free', bytes(data.archive_free_bytes));
+            add('Archive reserve', bytes(data.reserve_bytes));
+            add('Archive cleanup age', data.cleanup_days + ' days');
+            add('Local backlog', backlog);
+            add('Oldest wait', empty ? 'None' : duration(data.oldest_seconds));
+            add('Archive rate', data.copies_per_second == null ? 'Unknown' : (60 * data.copies_per_second).toFixed(1) + ' files/min');
+            add('Drain if idle', empty ? 'Empty' : duration(data.drain_seconds));
+            add('Catch-up during recording', empty ? 'Empty' : catchUp);
+            add('ZIP space free', bytes(data.zip_free_bytes));
+            const json = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+            download.href = URL.createObjectURL(json);
+            download.hidden = false;
+            warnings.textContent = data.holds.map(reason => messages[reason]).join(' ');
+        } catch {
+            rows.replaceChildren();
+            status.textContent = 'Forecast unavailable. Refresh to retry.';
+        } finally {
+            clearTimeout(timeout);
+            refresh.disabled = false;
+        }
+    }
+    refresh.addEventListener('click', update);
+    panel.addEventListener('toggle', () => { if (panel.open) update(); });
+})();
+</script>

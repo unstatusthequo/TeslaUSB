@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Storage forecast
+
+- [#9](https://github.com/unstatusthequo/TeslaUSB/issues/9) adds [recording and local archive estimates](readme.md#check-storage-and-catch-up-time) and a redacted JSON download to Settings. The event player estimates temporary ZIP space. A separate offline command checks sequential read speed on a write-locked spare SD card.
+
 ### Recording status
 
 - [#8](https://github.com/unstatusthequo/TeslaUSB/issues/8) adds [Recording Status](readme.md#check-the-cameras) to Settings. It shows the last closed clip for each expected camera, the age of the observation and recent gaps. It reads the existing recording view without changing USB mode, mounts or the watchdog.

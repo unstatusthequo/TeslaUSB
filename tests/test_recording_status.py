@@ -420,3 +420,30 @@ def test_advancing_but_old_incomplete_write_is_stale(source):
     sample = read(30)
     assert sample['state'] == 'stale'
     assert all(row['state'] == 'unknown' for row in sample['angles'])
+
+
+@pytest.mark.parametrize("cameras", [CORE, SIX])
+def test_forecast_uses_complete_intervals_and_expires(source, cameras, tmp_path):
+    write, read = source
+    write(OLD, cameras, 225)
+    write(MID, cameras, 165)
+    assert read()['pace'] is None
+    write(NEW, cameras, 105)
+    size = len(MP4) * len(cameras)
+    assert read(30)['pace'] == dict(bytes_per_second=size / 60,
+                                    files_per_second=len(cameras) / 60,
+                                    recent_bytes=size * 3)
+    assert read(160)['pace'] is None
+    (tmp_path / 'mode').write_text('edit')
+    assert read()['pace'] is None
+
+
+@pytest.mark.parametrize("bad", ["partial", "missing", "clock", "cadence"])
+def test_forecast_rejects_incomplete_or_uncertain_intervals(source, bad):
+    write, read = source
+    write(OLD, CORE, 225)
+    write(MID, CORE[1:] if bad == 'missing' else CORE, 165,
+          MP4[:-12] if bad == 'partial' else MP4)
+    stamp = {'clock': '2024-13-11_12-02-00', 'cadence': '2024-05-11_12-05-00'}.get(bad, NEW)
+    write(stamp, CORE, 105)
+    assert read()['pace'] is None

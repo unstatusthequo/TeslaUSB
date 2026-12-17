@@ -896,6 +896,30 @@
         </div>
         {% endif %}
     </div>
+    <div style="text-align:center;color:white;font-size:.9rem;padding:0 8px 8px">
+        <button type="button" class="btn btn-secondary" style="color:white;background:#202020" id="zip-space" data-url="{{ url_for('videos.download_event', folder=folder, event_name=event.name, space=1) }}">Check ZIP space</button>
+        <span id="zip-estimate" role="status"></span>
+    </div>
+    <script>
+        document.getElementById('zip-space').addEventListener('click', async function () {
+            const output = document.getElementById('zip-estimate');
+            this.disabled = true;
+            output.textContent = 'Checking…';
+            try {
+                const response = await fetch(this.dataset.url, {cache: 'no-store'});
+                if (!response.ok) throw new Error();
+                const {estimated_bytes: need, free_bytes: free} = await response.json();
+                if (need == null || free == null) throw new Error();
+                output.textContent = (need > free ? 'Low space. ' : '') +
+                    'Allow about ' + Math.ceil(need / 1048576) + ' MiB. ' +
+                    Math.floor(free / 1048576) + ' MiB free. Keep a recording reserve.';
+            } catch {
+                output.textContent = 'ZIP space unknown.';
+            } finally {
+                this.disabled = false;
+            }
+        });
+    </script>
 </div>
 
 <script src="{{ url_for('static', filename='js/protobuf.min.js') }}"></script>

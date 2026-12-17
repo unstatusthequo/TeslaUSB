@@ -144,6 +144,28 @@ def test_download_event_cleans_up_after_disk_full_and_retry(client, tmp_path, te
     assert not list(staging.iterdir())
 
 
+def test_event_space_uses_download_selection_without_creating_zip(client, teslacam, tmp_path, monkeypatch):
+    event = teslacam / "SavedClips" / EVENT
+    event.mkdir(parents=True)
+    (event / "event.mp4").write_bytes(b"x" * 1500000)
+    (event / "front.mov").write_bytes(b"x" * 500000)
+    (event / "event.json").write_text("private coordinates")
+    (event / "other.mp4").symlink_to(event / "event.mp4")
+    url = f"/videos/download_event/SavedClips/{EVENT}?space=1"
+    response = client.get(url)
+    assert response.cache_control.no_store
+    assert 2000000 < response.json["estimated_bytes"] < 2200000
+    assert response.json["free_bytes"] > 0
+    assert "event" not in response.text and "front" not in response.text
+    assert not (tmp_path / ".cache").exists()
+    staging = tmp_path / ".cache/zip_temp"
+    staging.mkdir(parents=True)
+    usage = type("Full", (), {"free": 0})
+    monkeypatch.setattr("shutil.disk_usage", lambda path: usage if path == staging else None)
+    assert client.get(url).json["free_bytes"] == 0
+    assert not list(staging.iterdir())
+
+
 @pytest.mark.parametrize("folder", ["RecentClips", "SavedClips"])
 def test_opaque_clip_download_and_zip_keep_original_bytes(client, teslacam, folder):
     directory = teslacam / folder

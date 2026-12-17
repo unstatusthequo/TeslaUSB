@@ -34,6 +34,28 @@ The check reads MP4 headers for the four most recently modified files per camera
 
 The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
 
+## Check storage and catch-up time
+
+Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapshot. **Download redacted JSON** saves the displayed sample in your browser. It includes aggregate sizes, rates, durations, counts and status codes. It excludes filenames, clip times, coordinates, media, credentials, logs and error messages. TeslaUSB sends nothing to a support service.
+
+- **Recording headroom** estimates additional recording before the current free space runs out. It uses the smaller of TeslaCam free space and the space behind the sparse image after allowing for the archive reserve. The read-only view can show stale free space while the car writes. Rotation can reuse space. Concurrent copies and downloads can use it sooner.
+- **RecentClips retained** converts the visible camera files' bytes into recording time at the observed rate. This estimate cannot prove continuous coverage. The rate needs three complete, recent groups about a minute apart with consistent file times. Check **Recording Status** if the estimate stays unknown.
+- **Local backlog** counts outstanding jobs, including copies in progress and jobs under review. Sizes come from the queue and can change. Missing sizes make the total and both drain estimates unknown. **Oldest wait** starts at enqueue time on the Pi. A missing or busy database gives unknown results.
+- **Drain if idle** assumes no arrivals. **Catch-up during recording** subtracts the observed camera file rate from recent copies per second. **Cannot keep up** assumes every angle enters the archive. Filtering, event bursts and file sizes can change that result. The estimates need at least three completions, the latest within ten minutes. Times below one second or above 24 hours stay unknown.
+- A disk pause protects the archive reserve. A single file can wait if it would cross that floor. High load gives recording priority. The Pi can also slow down under heat, but the worker has no separate thermal pause indicator. Leave these safeguards in place. The archive cleanup age is a policy target. Space pressure and protection for unsynced clips affect actual retention.
+
+### Check a spare card offline
+
+Use a separate offline x86-64 Linux workstation with a native PCI SD reader, disk sequence support and no configured loop devices. Use only an idle, hardware write-locked spare that Linux reports as read-only. Keep the active TeslaUSB card in the Pi. USB readers and gadget hosts are unsupported.
+
+Confirm the spare's whole device name and that none of its partitions is mounted. Stop other raw disk tools. The kernel can grant the block device claim while another program still has a raw reader open. With read access to the card, replace `N` below with its device number. Do not swap cards during the check.
+
+```sh
+python3 scripts/check_spare_media.py --confirm-spare /dev/mmcblkN
+```
+
+The check reads 16 MiB sequentially and reports MiB/s. It never writes to the card. A refusal means the check could not establish exclusive access, verify the host and card, or finish the read. This result cannot predict write speed or endurance.
+
 ## Preserve a clip that will not play
 
 If playback fails, the map viewer checks the selected camera file. It distinguishes a missing file from an empty one, an unreadable header, an incomplete MP4, and an unsupported format. A recent modification time suggests the car may still be writing. Reopen the clip after recording stops.
@@ -46,7 +68,7 @@ Once the file stops changing, choose **Download original** for that camera or **
 
 On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.
 
-The Pi needs temporary space for the ZIP. If the card fills up, free space and retry. Check the downloaded files before deleting any originals. Downloads from RecentClips and ArchivedClips cover the selected session.
+In the event player, choose **Check ZIP space** to compare free staging space with the selected videos plus 1% and 4 KiB per entry and one extra 4 KiB for the ZIP. This estimate reserves no space. Leave room for recording and the archive reserve. If the card fills up, free space and retry. Check the downloaded files before deleting any originals. Downloads from RecentClips and ArchivedClips cover the selected session.
 
 ## How the archive works
 
