@@ -813,6 +813,11 @@ def _delete_one_mp4(path: str, guard: archive_queue.CleanupGuard, archive_root: 
             with guard.allowed(relative) as allowed:
                 if not allowed:
                     return 0
+                # The archive root may be a link, but a redirect below it
+                # would apply the conflict check to the wrong recording.
+                root = os.path.realpath(archive_root, strict=True)
+                if os.path.realpath(path, strict=True) != os.path.join(root, relative):
+                    return 0
                 result = safe_delete_archive_video(path, expected=expected)
         except (sqlite3.Error, OSError) as error:
             logger.warning("Archive cleanup kept %s, conflict check failed: %s", path, error)
@@ -1502,7 +1507,7 @@ def reclaim_stationary_recent_clips(*,
         _retention_running = True
 
     recent_root = os.path.join(archive_root, 'RecentClips')
-    if os.path.islink(recent_root) or not os.path.isdir(recent_root):
+    if not os.path.isdir(recent_root):
         with _state_lock:
             _retention_running = False
         summary['duration_seconds'] = round(time.time() - started, 3)
@@ -1527,6 +1532,8 @@ def reclaim_stationary_recent_clips(*,
         guard = archive_queue.CleanupGuard(db_path)
         lock_held = True
         try:
+            if os.path.islink(recent_root):
+                return summary
             stationary_set = _collect_indexed_recent_paths(
                 db_path, archive_root, stationary_only=True,
             )

@@ -640,14 +640,33 @@ def test_stationary_cleanup_keeps_open_review_and_skips_unknown_state(db, archiv
     assert os.path.exists(disputed)
 
 
-def test_stationary_cleanup_cannot_follow_recent_into_recovered(db, archive_root):
+@pytest.mark.parametrize('when', ['before_scan', 'waiting_for_slot', 'reading_index'])
+def test_stationary_cleanup_cannot_follow_recent_into_recovered(db, archive_root, monkeypatch, when):
     recovered = _make_archive_mp4(archive_root, '.staging/recovered/front.mp4', mtime=OLD_MTIME)
     recent = os.path.join(archive_root, 'RecentClips')
-    os.symlink(os.path.dirname(recovered), recent)
+    if when == 'before_scan':
+        os.symlink(os.path.dirname(recovered), recent)
+    else:
+        os.mkdir(recent)
+        if when == 'waiting_for_slot':
+            module, name = task_coordinator, 'acquire_task'
+        else:
+            module, name = archive_watchdog, '_collect_indexed_recent_paths'
+        original = getattr(module, name)
+
+        def redirect(*args, **kwargs):
+            monkeypatch.setattr(module, name, original)
+            os.rename(recent, recent + '.prior')
+            os.symlink(os.path.dirname(recovered), recent)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, redirect)
     _index(db, os.path.join(recent, 'front.mp4'))
     summary = archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
     assert summary['deleted_count'] == 0
-    assert os.path.exists(recovered)
+    assert summary['freed_bytes'] == 0
+    with open(recovered, 'rb') as clip:
+        assert clip.read() == b'X' * 100
 
 
 @pytest.mark.parametrize('cleanup', ['stationary', 'age'])
