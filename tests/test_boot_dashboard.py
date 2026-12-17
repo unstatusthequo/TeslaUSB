@@ -1,0 +1,180 @@
+from configparser import ConfigParser
+from pathlib import Path
+import threading
+
+import pytest
+
+
+def test_dashboard_waits_for_attempt_without_requiring_success():
+    unit = ConfigParser()
+    unit.read(Path(__file__).parents[1] / 'templates/gadget_web.service')
+    assert 'present_usb_on_boot.service' in unit['Unit']['After'].split()
+    assert unit['Unit']['Requires'] == 'teslausb-session.service'
+    assert unit['Unit']['Wants'] == 'network.target'
+    assert unit['Unit']['ConditionPathExists'] == '!/run/teslausb-safe-mode'
+
+
+@pytest.mark.parametrize('arrival', ['boot', 'retry', 'automatic', 'unreadable', 'transient', 'watch-failed'])
+def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from blueprints import mode_control
+    import runpy
+    import signal
+    import waitress
+    import config
+    from services import (archive_producer, archive_watchdog, archive_worker, cleanup_service,
+                          cloud_archive_service, file_watcher_service, indexing_worker, mapping_service, media_health,
+                          pipeline_queue_service, video_service, wal_checkpoint_service)
+
+    events = []
+    cloud = threading.Event()
+    mounted = threading.Event()
+    if arrival == 'boot':
+        mounted.set()
+
+    def observe(name):
+        def record(*args, **kwargs):
+            events.append(name)
+            if name == 'cloud':
+                cloud.set()
+            if name == 'scan':
+                return dict(scanned=0, already_indexed=0, enqueued=0)
+            return {}
+        return record
+
+    monkeypatch.setattr(config, 'MAPPING_ENABLED', True)
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_ENABLED', True)
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_PROVIDER', 'test')
+    monkeypatch.setattr(config, 'CLOUD_PROVIDER_CREDS_PATH', str(__file__))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'ARCHIVE_DIR', str(tmp_path / 'missing'))
+
+    reads = []
+
+    def active_path():
+        if mounted.is_set():
+            reads.append(True)
+            if arrival == 'transient' and len(reads) == 2:
+                return None
+            return str(tmp_path)
+        if arrival == 'unreadable':
+            raise OSError('mode temporarily unavailable')
+        return None
+
+    monkeypatch.setattr(video_service, 'get_teslacam_path', active_path)
+    monkeypatch.setattr(cleanup_service, 'migrate_legacy_cleanup_config', lambda _: {})
+    watched = []
+    callbacks = []
+    attempts_watch = []
+    archive = tmp_path / 'archive'
+    if arrival == 'watch-failed':
+        archive.mkdir()
+        monkeypatch.setattr(config, 'ARCHIVE_ENABLED', True)
+        monkeypatch.setattr(config, 'ARCHIVE_DIR', str(archive))
+
+    def attach(paths):
+        attempts_watch.append(list(paths))
+        if arrival == 'watch-failed' and len(attempts_watch) == 2:
+            watched.clear()
+            return False
+        if arrival == 'watch-failed' and len(attempts_watch) == 4:
+            watched[:] = [str(archive)]
+            return True
+        if arrival == 'watch-failed' and len(attempts_watch) == 5:
+            watched[:] = [str(tmp_path)]
+            return True
+        watched[:] = paths
+        return True
+
+    monkeypatch.setattr(file_watcher_service, 'restart_watcher', attach)
+    monkeypatch.setattr(file_watcher_service, 'start_watcher', attach)
+    monkeypatch.setattr(file_watcher_service, 'get_watcher_status',
+                        lambda: dict(running=bool(watched), watch_paths=watched))
+    for name in ('register_callback', 'register_delete_callback', 'register_event_json_callback',
+                 'register_archive_callback'):
+        monkeypatch.setattr(file_watcher_service, name, callbacks.append)
+    for module, func, name in [
+        (pipeline_queue_service, 'recover_stale_claims_pipeline', 'recovery'),
+        (media_health, 'start', 'health'),
+        (wal_checkpoint_service, 'start', 'wal'),
+        (mapping_service, 'boot_catchup_scan', 'scan'),
+        (mapping_service, 'start_daily_stale_scan', 'daily'),
+        (indexing_worker, 'start_worker', 'index'),
+        (archive_producer, 'start_producer', 'producer'),
+        (archive_worker, 'start_worker', 'archive'),
+        (archive_watchdog, 'start_watchdog', 'retention'),
+        (cloud_archive_service, 'start', 'cloud'),
+        (pipeline_queue_service, 'backfill_legacy_queues', 'backfill'),
+    ]:
+        monkeypatch.setattr(module, func, observe(name))
+
+    monkeypatch.setattr(mode_control, 'GADGET_DIR', str(tmp_path))
+    attempts = iter([75, 0])
+    in_switch = []
+
+    def run(*args, **kwargs):
+        rc = next(attempts)
+        if rc == 0:
+            mounted.set()
+            in_switch.append((cloud.wait(1.2), list(watched)))
+        return SimpleNamespace(returncode=rc)
+
+    monkeypatch.setattr(mode_control, 'subprocess', SimpleNamespace(run=run, STDOUT=-2))
+    for worker in (indexing_worker, archive_worker):
+        monkeypatch.setattr(worker, 'ensure_worker_started', lambda: True)
+        monkeypatch.setattr(worker, 'resume_worker', lambda: None)
+        monkeypatch.setattr(worker, 'is_running', lambda: False)
+
+    def serve(app, **kwargs):
+        app.secret_key = 'test'
+        assert 'health' in events and 'recovery' in events and 'archive' in events
+        if arrival != 'boot':
+            assert watched == ([str(archive)] if archive.exists() else [])
+            assert 'index' not in events and 'cloud' not in events
+            if arrival == 'retry':
+                client = app.test_client()
+                assert client.post('/settings/present_usb').status_code == 302
+                assert not watched and 'index' not in events
+                assert client.post('/settings/present_usb').status_code == 302
+                assert in_switch == [(False, [])]
+            else:
+                mounted.set()
+        assert cloud.wait(6), events
+        expected = [str(tmp_path)] + ([str(archive)] if archive.exists() else [])
+        assert watched == expected
+        if arrival == 'watch-failed':
+            assert attempts_watch == [[str(archive)], expected, [str(archive)], expected, expected, expected]
+        assert len(callbacks) == 4
+        for name in ('scan', 'index', 'daily', 'archive', 'cloud'):
+            assert events.count(name) == 1, events
+
+    monkeypatch.setattr(waitress, 'serve', serve)
+    original = signal.getsignal(signal.SIGTERM)
+    try:
+        runpy.run_path(str(Path(config.__file__).with_name('web_control.py')), run_name='__main__')
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+def test_shutdown_cancels_pending_mount(monkeypatch):
+    from blueprints import mode_control
+    from services import video_service
+
+    checking = threading.Event()
+    release = threading.Event()
+    started = []
+    monkeypatch.setattr(mode_control, '_stopping', threading.Event())
+    monkeypatch.setattr(mode_control, '_waiting_for_mount', threading.Event())
+
+    def late_path():
+        checking.set()
+        release.wait(5)
+        return '/late'
+
+    monkeypatch.setattr(video_service, 'get_teslacam_path', late_path)
+    mode_control.watch_for_mount(started.append)
+    assert checking.wait(4)
+    mode_control.stop_mount_watch()
+    release.set()
+    with mode_control._mode_lock:
+        assert not started

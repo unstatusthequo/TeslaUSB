@@ -689,3 +689,70 @@ class TestPR126Regressions:
             f"False (which only means 'someone else already "
             f"started it'). Failures: {failures}"
         )
+
+
+def test_edit_first_worker_tracks_recording_mount_across_drains(
+    tmp_path, monkeypatch, _enable_cloud, _stub_recover, _stub_wifi_up, _stub_no_archive_running,
+):
+    from queue import Queue
+    import config
+    from services import video_service
+
+    for module in (config, video_service):
+        monkeypatch.setattr(module, 'MNT_DIR', str(tmp_path))
+        monkeypatch.setattr(module, 'RO_MNT_DIR', str(tmp_path))
+    edit = tmp_path / 'part1/TeslaCam'
+    recording = tmp_path / 'part1-ro/TeslaCam'
+    edit.mkdir(parents=True)
+    recording.mkdir(parents=True)
+    mode = 'edit'
+    mounted = edit.parent
+    drains = Queue()
+
+    def is_mounted(path):
+        return str(path) == str(mounted)
+
+    def discover(root, db, trigger):
+        drains.put((root, [event[1] for event in svc._discover_events(root)]))
+
+    def save(name):
+        event = recording / 'SavedClips' / name
+        event.mkdir(parents=True)
+        (event / 'front.mp4').write_bytes(b'synthetic')
+        (event / 'event.json').write_text('{"reason":"saved"}')
+
+    monkeypatch.setattr(video_service, 'current_mode', lambda: mode)
+    monkeypatch.setattr(svc.os.path, 'ismount', is_mounted)
+    folders = ['SavedClips']
+    monkeypatch.setattr(svc, '_read_sync_folders_setting', lambda: folders)
+    monkeypatch.setattr(svc, '_drain_once', discover)
+    db = str(tmp_path / 'cloud.db')
+    assert svc.start(str(edit), db)
+    assert drains.get(timeout=3) == (str(edit), [])
+    mode = 'present'
+    mounted = recording.parent
+    save('automatic')
+    svc.wake()
+    assert drains.get(timeout=3) == (str(recording), ['SavedClips/automatic'])
+
+    mounted = None
+    archive = tmp_path / 'archive'
+    archive.mkdir()
+    (archive / 'local.mp4').write_bytes(b'local')
+    monkeypatch.setattr(config, 'ARCHIVE_DIR', str(archive))
+    monkeypatch.setattr(config, 'ARCHIVE_ENABLED', True)
+    monkeypatch.setattr(svc, '_read_sync_non_event_setting', lambda: True)
+    folders.append('ArchivedClips')
+    svc.wake()
+    assert drains.get(timeout=3) == (None, ['ArchivedClips/local.mp4'])
+    with monkeypatch.context() as unavailable:
+        def unreadable():
+            raise OSError('mode file unavailable')
+        unavailable.setattr(video_service, 'get_teslacam_path', unreadable)
+        svc.wake()
+        assert drains.get(timeout=3) == (None, ['ArchivedClips/local.mp4'])
+    folders.remove('ArchivedClips')
+    mounted = recording.parent
+    save('manual')
+    assert svc.start_sync(str(recording), db)[0]
+    assert drains.get(timeout=3) == (str(recording), ['SavedClips/automatic', 'SavedClips/manual'])
