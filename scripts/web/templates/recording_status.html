@@ -1,0 +1,145 @@
+<details class="settings-section" id="recording-status-section" open
+         data-poll-url="{{ url_for('api.recording_status') }}">
+    <summary>Recording Status</summary>
+    <div class="section-content">
+        <strong id="recording-state" role="status">Checking cameras…</strong>
+        <div id="recording-observation"></div>
+        <table aria-label="Camera recording status" hidden>
+            <thead><tr><th scope="col">Camera</th><th scope="col">Last closed clip (camera time)</th></tr></thead>
+            <tbody id="recording-angles"></tbody>
+        </table>
+    </div>
+</details>
+<style>
+    #recording-status-section .section-content { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #recording-observation { color: var(--text-secondary); margin-top: 4px; }
+    #recording-status-section table { width: 100%; border-collapse: collapse; margin-top: 8px; text-align: left; }
+    #recording-status-section th, #recording-status-section td { padding: 6px 0; }
+    #recording-status-section tr > :last-child { text-align: right; }
+    #recording-angles tr { border-top: 1px solid var(--border-color); }
+    #recording-angles th { font-weight: 400; padding-right: 8px; }
+    #recording-angles strong { display: inline-block; min-width: 10rem; color: var(--text-primary); }
+    #recording-angles [data-state="current"] th { color: var(--msg-success-text); }
+    #recording-angles [data-state="gap"] td, #recording-angles [data-state="gap"] th, #recording-angles [data-state="pending"] th { color: var(--msg-warning-text); }
+    @media (max-width: 600px) {
+        #recording-status-section .section-content { font-size: .875rem; line-height: 1.35; }
+        #recording-status-section table { table-layout: fixed; font-size: inherit; }
+        #recording-status-section th:first-child { width: 44%; }
+        #recording-angles td { word-break: keep-all; }
+        #recording-angles .gap-time { display: block; }
+        #recording-angles strong { display: block; min-width: 0; }
+    }
+</style>
+<script>
+(() => {
+    const panel = document.getElementById('recording-status-section');
+    const summary = document.getElementById('recording-state');
+    const observation = document.getElementById('recording-observation');
+    const rows = document.getElementById('recording-angles');
+    const messages = {
+        waiting: 'Waiting for verified clips',
+        sleeping: 'USB suspended. The car may be sleeping.',
+        inaccessible: 'Camera files are inaccessible.',
+        stale: 'Stale view. Recording may be idle or the clocks may differ.',
+        expired: 'Stale observation. Waiting for an update.',
+        offline: 'Recording status unavailable. Retrying automatically.'
+    };
+    const labels = {
+        current: 'Current', pending: 'Pending', gap: 'Gap', unverified: 'Unverified', unknown: 'Unknown'
+    };
+    let sample, requestedAt, displayedState;
+    let pollTimer, ageTimer, request;
+
+    function clipTime(stamp) {
+        return stamp ? stamp.slice(0, 10) + ' ' + stamp.slice(11).replace(/-/g, ':') : 'None observed';
+    }
+
+    function render(state) {
+        displayedState = state;
+        const angles = sample ? sample.angles : [];
+        let message = messages[state];
+        if (state === 'active') {
+            const gaps = angles.filter(angle => angle.state === 'gap').length;
+            const current = angles.filter(angle => angle.state === 'current').length;
+            message = gaps ? `Recording gap on ${gaps} of ${angles.length} cameras`
+                           : `Closed clips match on ${current} of ${angles.length} cameras`;
+        }
+        if (summary.textContent !== message) summary.textContent = message;
+        rows.replaceChildren();
+        for (const angle of angles) {
+            const row = rows.insertRow();
+            row.dataset.camera = angle.camera;
+            row.dataset.state = state === sample.state ? angle.state : 'unverified';
+            const header = document.createElement('th');
+            header.scope = 'row';
+            const camera = document.createElement('strong');
+            camera.textContent = angle.camera[0].toUpperCase() + angle.camera.slice(1).replace('_', ' ');
+            header.append(camera, ' ', labels[row.dataset.state]);
+            row.append(header);
+            const clip = row.insertCell();
+            clip.textContent = clipTime(angle.last_closed_clip);
+            if (row.dataset.state === 'gap' && angle.gap_at) {
+                const time = document.createElement('span');
+                time.className = 'gap-time';
+                time.textContent = clipTime(angle.gap_at);
+                clip.append(document.createElement('br'), 'Gap at ', time);
+            }
+        }
+        rows.closest('table').hidden = !angles.length;
+    }
+
+    function updateAge() {
+        if (!sample) return;
+        const elapsed = Math.floor((Date.now() - requestedAt) / 1000);
+        const age = Number.isInteger(sample.observation_age_seconds) && elapsed >= 0
+            ? sample.observation_age_seconds + elapsed : null;
+        const when = sample.observed_at ? sample.observed_at.slice(0, 19).replace('T', ' ') + ' UTC' : '';
+        observation.textContent = when ? 'Observed ' + when + (age === null ? '' : ' (' + age + 's ago)')
+                                       : 'No observation available';
+        const needsClips = sample.state === 'active' || sample.state === 'waiting';
+        const expired = elapsed >= 90 || elapsed < 0 || (needsClips && (!when || age === null || age >= 90));
+        if (expired && displayedState === sample.state) render('expired');
+    }
+
+    async function poll() {
+        if (request) return;
+        request = new AbortController();
+        const timeout = setTimeout(() => request.abort(), 8000);
+        const started = Date.now();
+        try {
+            const response = await fetch(panel.dataset.pollUrl, { cache: 'no-store', signal: request.signal });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            if ((data.state !== 'active' && !messages[data.state]) || !Array.isArray(data.angles) ||
+                !data.angles.every(angle => angle.camera && labels[angle.state])) {
+                throw new Error('Invalid recording status');
+            }
+            sample = data;
+            requestedAt = started;
+            render(data.state);
+            updateAge();
+        } catch {
+            render('offline');
+        } finally {
+            clearTimeout(timeout);
+            request = null;
+        }
+    }
+
+    function syncPolling() {
+        if (document.hidden || !panel.open) {
+            clearInterval(pollTimer);
+            clearInterval(ageTimer);
+            pollTimer = null;
+        } else if (!pollTimer) {
+            updateAge();
+            poll();
+            pollTimer = setInterval(poll, 30000);
+            ageTimer = setInterval(updateAge, 1000);
+        }
+    }
+    panel.addEventListener('toggle', syncPolling);
+    document.addEventListener('visibilitychange', syncPolling);
+    syncPolling();
+})();
+</script>

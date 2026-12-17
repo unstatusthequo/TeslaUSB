@@ -16,6 +16,24 @@ If your checkout uses port 5000 and has no `config.yaml`, use the [guide for the
 
 On the map, each Saved or Sentry event shows one clip per recording timestamp. Camera angles with the same timestamp count together, even if some angles are missing. The grid video (`event.mp4`) and metadata files add no clips.
 
+## Check the cameras
+
+Open **Settings** > **Recording Status**. The panel checks the existing read-only `RecentClips` view every 30 seconds while open. It works independently of the video browser, map, archive and cloud sync. **Observed** shows when the Pi last read the directory, in UTC. Each clip time comes from the car's filename and can differ from the Pi clock.
+
+TeslaUSB expects front, back and both repeaters. Once it sees either pillar camera, it expects both until the web app restarts. If both pillars could be missing at startup, set `recording_cameras: 6` under `web` in `config.yaml` and restart the web app. Use `4` to limit checks to the four standard angles.
+
+| Status | What it means |
+| --- | --- |
+| Current | The camera has a closed clip for each recent timestamp checked. |
+| Pending | A file may still arrive or finish. A gap stays pending until the panel sees the camera timestamps advance across checks. |
+| Gap | The angle has no file at the listed time. A later camera timestamp has a closed clip at least 45 seconds newer by file time. A late file can clear the gap. |
+| Unverified | TeslaUSB could not confirm closure. The file may be incomplete, encrypted or unreadable. |
+| Sleeping, inaccessible or stale | USB suspension suggests possible sleep. An unavailable recording mount, old view or clock error also prevents a reliable comparison. Check again when recording resumes. |
+
+The check reads MP4 headers for the four most recently modified files per camera that have settled for 90 seconds. If none passes, the panel keeps the last closed clip it observed for that camera until the web app restarts. The header check looks for the file type, movie metadata and media data. It cannot confirm playback.
+
+The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
+
 ## Download an event
 
 On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.
