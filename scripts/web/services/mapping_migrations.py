@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 # Database Schema & Management
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 18
+_SCHEMA_VERSION = 19
 _BACKUP_RETENTION = 3  # Keep this many migration backups before pruning oldest
 
 # Schema version that introduced ``pipeline_queue.claimed_by`` and
@@ -242,6 +242,31 @@ CREATE TABLE IF NOT EXISTS archive_mount_conflicts (
     second_path TEXT NOT NULL,
     PRIMARY KEY (first_path, second_path)
 );
+CREATE TABLE IF NOT EXISTS archive_reviews (
+    first_id INTEGER NOT NULL,
+    second_id INTEGER NOT NULL,
+    first_path TEXT NOT NULL,
+    second_path TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    token TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    PRIMARY KEY (first_path, second_path)
+);
+CREATE TABLE IF NOT EXISTS archive_decisions (
+    revision TEXT PRIMARY KEY,
+    relative TEXT NOT NULL,
+    action TEXT NOT NULL,
+    manifest TEXT NOT NULL,
+    requested_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    result TEXT,
+    outputs TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS archive_decisions_waiting ON archive_decisions(requested_at)
+    WHERE result IS NULL;
+INSERT OR IGNORE INTO archive_reviews(first_id,second_id,first_path,second_path,reason)
+    SELECT a.id,b.id,a.source_path,b.source_path,'A previous check found a source conflict.'
+      FROM archive_mount_conflicts c
+      JOIN archive_queue a ON a.source_path=c.first_path
+      JOIN archive_queue b ON b.source_path=c.second_path;
 -- Worker pick-next index: partial over only ready rows, ordered by
 -- priority then mtime (closest-to-TTL first within each priority band).
 -- The worker's pick query is ``SELECT ... WHERE status='pending' ORDER

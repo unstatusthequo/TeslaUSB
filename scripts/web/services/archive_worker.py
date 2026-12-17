@@ -702,8 +702,7 @@ def _partial_files(root: int):
         raise error
 
     for directory, dirs, files, fd in os.fwalk('.', dir_fd=root, onerror=scan_error):
-        if '.dead_letter' in dirs:
-            dirs.remove('.dead_letter')
+        dirs[:] = [d for d in dirs if d not in ('.dead_letter', '.conflicts')]
         if directory == os.path.join('.', _STAGING_DIRNAME) and 'recovered' in dirs:
             dirs.remove('recovered')
         for name in files:
@@ -2119,6 +2118,10 @@ def _same_clip_bytes(first: str, second: str) -> bool:
                 and _stamp(os.fstat(right.fileno())) == b)
 
 
+class _SourceConflict(OSError):
+    pass
+
+
 class _MountPairCopy:
     def __init__(self, jobs: tuple[dict, dict], db_path: str, archive_root: str,
                  source_path: str, dest_path: str):
@@ -2142,7 +2145,13 @@ class _MountPairCopy:
         current, peer = self.jobs
         logger.warning('Archive mount jobs %s and %s unresolved for %s: %s',
                        current['id'], peer['id'], current['source_path'], reason)
-        archive_queue.release_mount_claim(current, db_path=self.db_path)
+        explanation = None
+        if isinstance(reason, FileNotFoundError):
+            explanation = 'A mounted clip or archive file went missing during verification.'
+        elif isinstance(reason, _SourceConflict):
+            explanation = str(reason).capitalize().rstrip('.') + '.'
+        archive_queue.release_mount_claim(current, db_path=self.db_path, peer=peer,
+                                          reason=explanation)
         if state:
             state.deferred[current['source_path']] = None
         return 'pending'
@@ -2159,7 +2168,7 @@ class _MountPairCopy:
                 if os.path.realpath(path) != os.path.join(
                     os.path.realpath(mount), os.path.relpath(path, mount),
                 ):
-                    raise OSError('unexpected source symlink')
+                    raise _SourceConflict('unexpected source symlink')
                 stamps[path] = _stamp(os.lstat(path))
         return stamps
 
@@ -2167,21 +2176,21 @@ class _MountPairCopy:
         if os.path.realpath(self.dest_path) != os.path.join(
             os.path.realpath(self.archive_root), os.path.relpath(self.dest_path, self.archive_root),
         ):
-            raise OSError('unexpected archive symlink')
+            raise _SourceConflict('unexpected archive symlink')
 
     def prepare(self, st: os.stat_result):
         self.check_destination_path()
         self.source = _stamp(st)
         self.sources = self.source_stamps()
         if self.sources.get(self.source_path) != self.source:
-            raise OSError('recording mount or source changed')
+            raise _SourceConflict('recording mount or source changed')
         if self.compare_aliases:
             if len(self.sources) < 2 and archive_queue.mount_conflict(self.jobs, db_path=self.db_path):
-                raise OSError('both aliases must be available after a source conflict')
+                raise _SourceConflict('both aliases must be available after a source conflict')
             for path in self.sources:
                 if path != self.source_path and not _same_clip_bytes(self.source_path, path):
                     self.record_conflict()
-                    raise OSError('the mounted aliases contain different clips')
+                    raise _SourceConflict('the mounted aliases contain different clips')
             current, peer = self.jobs
             version = st.st_size, st.st_mtime
             self.current_matches = (current['expected_size'], current['expected_mtime']) == version
@@ -2305,6 +2314,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         return 'error'
 
     pair = _MountPairCopy(jobs, db_path, archive_root, source_path, dest_path) if jobs else None
+    if jobs and jobs[1]['status'] == 'preserved':
+        return pair.defer(state, _SourceConflict('The other version was preserved. Review this source separately.'))
     if jobs and (jobs[1]['status'] == 'claimed' or any(job['foreign_claim'] for job in jobs)):
         return pair.defer(state, 'another reader has an active claim')
 
@@ -2352,20 +2363,20 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 checkpoint = None
                 if st is not None:
                     pair.record_conflict()
-                    return pair.defer(state, 'the suspended source was replaced')
+                    return pair.defer(state, _SourceConflict('the suspended source was replaced'))
             elif _stamp(os.lstat(checkpoint.partial)) != checkpoint.staged:
                 _preserve_checkpoint(state, archive_root)
-                return pair.defer(state, 'the staged copy changed')
+                return pair.defer(state, _SourceConflict('the staged copy changed'))
         except FileNotFoundError:
             state.checkpoint = None
-            return pair.defer(state, 'the staged copy is unavailable')
+            return pair.defer(state, _SourceConflict('the staged copy is unavailable'))
         except (OSError, sqlite3.Error) as error:
             return pair.defer(state, error)
     if pair and st is None:
         if ((pair.compare_aliases and jobs[1]['expected_size'] is not None)
                 or all(map(os.path.ismount, archive_queue.recording_mounts()))
                 or archive_queue.mount_conflict(jobs, db_path=db_path)):
-            return pair.defer(state, 'cannot confirm which queued source is missing')
+            return pair.defer(state, _SourceConflict('cannot confirm which queued source is missing'))
     outcome = _check_recording_source(row_id, job_path, source_path, db_path, state, missing=st is None)
     if outcome:
         return outcome
@@ -2415,9 +2426,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 if checkpoint and checkpoint.row_id == row_id:
                     _preserve_checkpoint(state, archive_root)
                 if not pair.current_matches:
-                    return pair.defer(state, 'the mounted clip differs from the queued version')
+                    return pair.defer(state, _SourceConflict('the mounted clip differs from the queued version'))
                 if not pair.complete():
-                    return pair.defer(state, 'the existing archive cannot satisfy the queued version')
+                    return pair.defer(state, _SourceConflict('the existing archive cannot satisfy the queued version'))
                 _enqueue_indexed(dest_path, db_path)
                 return 'reconciled'
         except (OSError, sqlite3.Error) as error:
@@ -2440,7 +2451,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         gps_signal = _clip_has_gps_signal(source_path)
         if gps_signal is False:
             if pair and not pair.current_matches:
-                return pair.defer(state, 'the mounted clip differs from the queued version')
+                return pair.defer(state, _SourceConflict('the mounted clip differs from the queued version'))
             archive_queue.mark_skipped_stationary(row_id, db_path=db_path)
             logger.info(
                 "archive_worker: skipped stationary RecentClips %s "
@@ -2552,6 +2563,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 if any(path in mounted and mounted[path] != stamp
                        for path, stamp in pair.sources.items()):
                     pair.record_conflict()
+                    return pair.defer(state, _SourceConflict('A source changed during copying.'))
             except OSError:
                 pass
             return pair.defer(state, e)
@@ -2657,9 +2669,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             if not pair.current_matches:
                 pair.sync_archive_directories()
                 _enqueue_indexed(dest_path, db_path)
-                return pair.defer(state, 'archived the mounted clip, but the queued version differs')
+                return pair.defer(state, _SourceConflict('archived the mounted clip, but the queued version differs'))
             if not pair.complete():
-                return pair.defer(state, 'source, archive or queue changed during copy')
+                return pair.defer(state, _SourceConflict('source, archive or queue changed during copy'))
         except (OSError, sqlite3.Error) as error:
             return pair.defer(state, error)
     else:
@@ -3207,6 +3219,15 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         new_status: Optional[str] = None
         claim_failed = False
         try:
+            if not retry:
+                from services import archive_conflicts
+                try:
+                    requested = archive_conflicts.run_next(db_path, archive_root, state.checkpoint)
+                    if requested:
+                        exclude = _OtherPaths(requested)
+                        state.deferred.pop(requested, None)
+                except (sqlite3.Error, OSError, archive_conflicts.Stale):
+                    logger.exception('Archive decision deferred')
             # Wave 4 PR-F1 (issue #184): when the cutover flag is on,
             # claim from pipeline_queue and mirror to archive_queue.
             # Skip the shadow comparison — we ARE the pipeline reader

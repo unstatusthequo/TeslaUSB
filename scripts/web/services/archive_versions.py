@@ -1,0 +1,280 @@
+"""Read-only conflict evidence and worker-only, no-replace version copies."""
+import errno
+import os
+import re
+from contextlib import ExitStack
+from pathlib import Path
+
+import config
+from services import archive_queue, archive_worker
+
+_DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
+_CHUNK = 256 * 1024
+
+
+def _open(stack, parent, name, flags):
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def _directory(stack, path, parent=None):
+    for part in Path(path).parts:
+        if part == '..':
+            raise OSError('invalid directory')
+        parent = _open(stack, parent, part, _DIRECTORY)
+    return parent
+
+
+def _mount_id(fd):
+    with open(f'/proc/self/fdinfo/{fd}') as info:
+        for line in info:
+            if line.startswith('mnt_id:'):
+                return int(line.split()[1])
+    raise OSError('cannot identify mount')
+
+
+def _inspect_clip(stack, root, relative, name, files):
+    info = os.fstat(root)
+    mount = _mount_id(root)
+    evidence = {'mount': [info.st_dev, info.st_ino, mount]}
+    try:
+        parent = _directory(stack, os.path.dirname(relative), root)
+        fd = _open(stack, parent, os.path.basename(relative), os.O_PATH | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return dict(evidence, status='missing', size=None)
+    stamp = archive_worker._stamp(os.fstat(fd))
+    if _mount_id(fd) != mount:
+        raise OSError('unexpected nested mount')
+    files[name] = fd, stamp
+    return dict(evidence, status='available', size=stamp.size, stamp=list(stamp))
+
+
+def _file_stamp(root, relative):
+    with ExitStack() as stack:
+        try:
+            parent = _directory(stack, os.path.dirname(relative), root)
+            info = os.stat(os.path.basename(relative), dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return list(archive_worker._stamp(info))
+
+
+def _partials(root, dest, relative, view):
+    staged = archive_worker._staging_partial_path(archive_worker._STAGING_DIRNAME, dest)
+    legacy = relative + '.partial'
+    for name in (staged, legacy):
+        if stamp := _file_stamp(root, name):
+            view['active_partial'] = True
+            view['partials'].append(f'{name} (may be active)')
+            view['partial_stamps'].append(stamp)
+
+    with ExitStack() as stack:
+        try:
+            recovered = _directory(stack, '.staging/recovered', root)
+        except FileNotFoundError:
+            return
+        for bucket in sorted(os.listdir(recovered)):
+            for name in (os.path.basename(staged), os.path.basename(legacy)):
+                if stamp := _file_stamp(recovered, f'{bucket}/{name}'):
+                    view['partials'].append(f'recovered/{bucket}/{name} (name match only)')
+                    view['partial_stamps'].append(stamp)
+
+
+def _inspect(stack, paths, archive_root):
+    mounts = archive_queue.recording_mounts()
+    files = {}
+    sources = [dict(alias=os.path.basename(m), status='unsafe', size=None) for m in mounts]
+    view = dict(sources=sources, archive=dict(status='unsafe', size=None),
+                partials=[], partial_stamps=[], active_partial=False, eligible=False)
+    location = archive_queue.recording_location(paths[0], mounts)
+    if not location:
+        return view, None, files
+    relative = location[1]
+    if (relative.startswith('.') or '\x00' in relative or not os.path.isabs(archive_root)
+            or paths != tuple(os.path.join(m, 'TeslaCam', relative) for m in mounts)):
+        return view, None, files
+
+    for mount, source in zip(mounts, sources):
+        try:
+            mounted = os.path.ismount(mount)
+            root = _directory(stack, mount)
+        except FileNotFoundError:
+            source.update(status='unmounted')
+            continue
+        except OSError:
+            continue
+        if not mounted:
+            source.update(status='unmounted')
+            continue
+        try:
+            source.update(_inspect_clip(stack, root, 'TeslaCam/' + relative,
+                                        source['alias'], files))
+        except OSError:
+            continue
+
+    try:
+        dest = archive_worker.compute_dest_path(paths[0], archive_root, None)
+        root = _directory(stack, archive_root)
+        view['archive'] = _inspect_clip(stack, root, relative, 'archive', files)
+        _partials(root, dest, relative, view)
+    except OSError:
+        view['archive']['status'] = 'unsafe'
+        return view, None, files
+    view['eligible'] = (any(s['status'] == 'available' for s in sources)
+                        and not view['active_partial']
+                        and all(s['status'] != 'unsafe' for s in sources))
+    return view, root, files
+
+
+def snapshot(paths: tuple[str, str], archive_root: str) -> dict:
+    with ExitStack() as stack:
+        return _inspect(stack, paths, archive_root)[0]
+
+
+def _check_running():
+    if archive_worker._pause_event.is_set() or archive_worker._stop_event.is_set():
+        raise InterruptedError('preservation interrupted')
+
+
+def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
+    fullness = archive_worker._disk_fullness_pct(archive_root)
+    delay, always = archive_worker._adaptive_chunk_pause(config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS, fullness)
+    limit = archive_worker._adaptive_load_threshold(config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD, fullness)
+    interval = max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+    until_pause = interval
+    os.lseek(src, 0, os.SEEK_SET)
+    os.lseek(dst, 0, os.SEEK_SET)
+    remaining = size
+    while remaining:
+        _check_running()
+        data = os.read(src, min(_CHUNK, remaining))
+        if not data:
+            raise OSError('source shortened')
+        if copy:
+            if os.write(dst, data) != len(data):
+                raise OSError('short conflict write')
+        elif os.read(dst, len(data)) != data:
+            raise OSError('conflict copy differs')
+        remaining -= len(data)
+        until_pause -= len(data)
+        if remaining and until_pause <= 0:
+            if delay > 0 and (always or (limit > 0 and os.getloadavg()[0] > limit)):
+                archive_worker._stop_event.wait(delay)
+            until_pause = interval
+    if os.read(src, 1) or os.read(dst, 1):
+        raise OSError('version length changed')
+
+
+def _check_space(archive_root, size):
+    if size and archive_worker._check_disk_space_guard(archive_root, size) in (
+        'critical', 'insufficient',
+    ):
+        raise OSError(errno.ENOSPC, 'insufficient space for conflict copies')
+
+
+def _preserve_one(stack, target, name, fd, source, archive_root):
+    src = _open(stack, None, f'/proc/self/fd/{fd}', os.O_RDONLY)
+    if archive_worker._stamp(os.fstat(src)) != source:
+        raise OSError('version changed before copying')
+    try:
+        dst = _open(stack, target, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        _check_space(archive_root, source.size)
+        # Linux removes an interrupted anonymous copy on close. linkat publishes
+        # the finished inode without replacing a concurrent or previous result.
+        dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
+        _copy_or_verify(src, dst, source.size, archive_root, copy=True)
+        os.fsync(dst)
+        publish = True
+    else:
+        publish = False
+    before = archive_worker._stamp(os.fstat(dst))
+    _copy_or_verify(src, dst, source.size, archive_root)
+    _check_running()
+    if (archive_worker._stamp(os.fstat(src)) != source
+            or archive_worker._stamp(os.fstat(dst)) != before):
+        raise OSError('version changed during verification')
+    if publish:
+        os.link(f'/proc/self/fd/{dst}', name, dst_dir_fd=target)
+    info = os.fstat(dst)
+    after = archive_worker._stamp(info)
+    if publish:
+        # Publishing changes ctime on the linked inode.
+        before = before._replace(ctime_ns=after.ctime_ns)
+    if after != before or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise OSError('changed or unprotected conflict copy')
+    os.fsync(dst)
+    return [os.fstat(target).st_ino, _mount_id(target), *after]
+
+
+def _output_directory(stack, root, revision, *, create=False):
+    target = root
+    for component in ('.conflicts', revision):
+        if create:
+            target = stack.enter_context(archive_worker._recovery_dir(target, component))
+        else:
+            target = _open(stack, target, component, _DIRECTORY)
+        info = os.fstat(target)
+        if (info.st_uid != os.geteuid() or info.st_mode & 0o077
+                or _mount_id(target) != _mount_id(root)):
+            raise OSError('unsafe conflict directory')
+    return target
+
+
+def published(archive_root, directory):
+    with ExitStack() as stack:
+        try:
+            root = _directory(stack, archive_root)
+            target = _output_directory(stack, root, directory)
+            return [os.path.join('.conflicts', directory, name)
+                    for name in ('part1-ro.clip', 'part1.clip', 'archive.clip')
+                    if _file_stamp(target, name) is not None]
+        except OSError:
+            return []
+
+
+def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
+    if not outputs:
+        raise OSError('missing conflict copies')
+    directory = os.path.dirname(next(iter(outputs)))
+    if not re.fullmatch(r'\.conflicts/[0-9a-f]{64}', directory):
+        raise OSError('invalid conflict directory')
+    with ExitStack() as stack:
+        root = _directory(stack, archive_root)
+        target = _output_directory(stack, root, os.path.basename(directory))
+        identity = [os.fstat(target).st_ino, _mount_id(target)]
+        for path, expected in outputs.items():
+            parent, name = os.path.split(path)
+            if parent != directory or name not in ('archive.clip', 'part1-ro.clip', 'part1.clip'):
+                raise OSError('invalid conflict output')
+            stamp = _file_stamp(target, name)
+            if stamp is None or identity + stamp != expected:
+                raise OSError('conflict copy replaced')
+
+
+def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
+             revision: str) -> dict[str, list[int]]:
+    if not re.fullmatch('[0-9a-f]{64}', revision):
+        raise OSError('invalid conflict revision')
+    _check_running()
+    with ExitStack() as stack:
+        view, root, files = _inspect(stack, paths, archive_root)
+        if not view['eligible'] or view != snapshot_dict:
+            raise OSError('conflict evidence changed or unavailable')
+        target = _output_directory(stack, root, revision, create=True)
+        required = sum(stamp.size for alias, (_, stamp) in files.items()
+                       if _file_stamp(target, alias + '.clip') is None)
+        _check_space(archive_root, required)
+        outputs = {}
+        for alias, (fd, stamp) in files.items():
+            _check_running()
+            name = alias + '.clip'
+            path = os.path.join('.conflicts', revision, name)
+            outputs[path] = _preserve_one(stack, target, name, fd, stamp, archive_root)
+        os.fsync(target)
+        if snapshot(paths, archive_root) != view:
+            raise OSError('conflict evidence changed during preservation')
+        verify_outputs(archive_root, outputs)
+        _check_running()
+        return outputs

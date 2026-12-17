@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Dict, Tuple
@@ -286,6 +287,12 @@ def _archive_block() -> Dict[str, Any]:
 
     paused = bool(worker.get('paused'))
     running = bool(worker.get('worker_running'))
+    from services import archive_conflicts
+    from config import MAPPING_DB_PATH
+    try:
+        conflicts = archive_conflicts.count(MAPPING_DB_PATH)
+    except (OSError, sqlite3.Error):
+        conflicts = None
     pending = int(counts.get('pending', 0))
     dead = int(counts.get('dead_letter', 0))
     # Phase 4.4 — drain-rate ETA. ``get_status`` returns ``None`` when
@@ -374,6 +381,9 @@ def _archive_block() -> Dict[str, Any]:
         sev = SEV_WARN
         msg = (f'{dead} job{"s" if dead != 1 else ""} need attention '
                '— open Failed Jobs') + queue_tail
+    elif conflicts:
+        sev = SEV_WARN
+        msg = f'Archive conflicts to review ({conflicts})'
     elif recovery.get('partials'):
         sev = SEV_WARN
         msg = f"Incomplete archive copies saved for review ({recovery['partials']})" + queue_tail
@@ -421,6 +431,7 @@ def _archive_block() -> Dict[str, Any]:
         'paused': paused_effective,
         'queue_depth': pending,
         'dead_letter_count': dead,
+        'conflict_count': conflicts,
         'lost_24h': lost_24h,
         'eta_seconds': eta_seconds,
         'eta_human': eta_human,

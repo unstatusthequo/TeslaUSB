@@ -127,6 +127,8 @@ PRIORITY_OTHER = 3            # Default for anything else (e.g. ArchivedClips ba
 _KNOWN_STATUSES = (
     'pending',
     'claimed',
+    'reviewing',
+    'preserved',
     'copied',
     'source_gone',
     'skipped_stationary',
@@ -213,7 +215,7 @@ def _open_archive_conn(db_path: str) -> sqlite3.Connection:
 
 
 @contextmanager
-def _atomic_archive_op(db_path: str) -> Iterator[sqlite3.Connection]:
+def _atomic_archive_op(db_path: str, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
     """Open an autocommit conn, wrap the body in an explicit transaction.
 
     On enter: opens the connection via :func:`_open_archive_conn`,
@@ -240,6 +242,8 @@ def _atomic_archive_op(db_path: str) -> Iterator[sqlite3.Connection]:
     """
     conn = _open_archive_conn(db_path)
     try:
+        if durable:
+            conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
@@ -471,7 +475,19 @@ def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
         conn.close()
 
 
-def release_mount_claim(row: dict, *, db_path: str) -> None:
+def _record_review(conn, pair, reason):
+    first, second = sorted(pair, key=lambda job: job['source_path'])
+    conn.execute("""
+        INSERT INTO archive_reviews(first_id, second_id, first_path, second_path, reason)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(first_path, second_path) DO UPDATE SET
+            first_id=excluded.first_id, second_id=excluded.second_id,
+            reason=excluded.reason, token=excluded.token
+        WHERE (first_id,second_id,reason) != (excluded.first_id,excluded.second_id,excluded.reason)
+    """, (first['id'], second['id'], first['source_path'], second['source_path'], reason))
+
+
+def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None) -> None:
     """Defer this claim without releasing another reader's newer claim."""
     identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
     with _atomic_archive_op(db_path) as conn:
@@ -481,6 +497,8 @@ def release_mount_claim(row: dict, *, db_path: str) -> None:
                AND status='claimed'
         """, identity).rowcount
         if released:
+            if reason and peer:
+                _record_review(conn, (row, peer), reason)
             conn.execute("""
                 UPDATE pipeline_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
                  WHERE legacy_id=? AND source_path=? AND (claimed_by IS NULL OR claimed_by IS ?)
@@ -561,7 +579,13 @@ def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
              WHERE legacy_table='archive_queue' AND stage='archive_pending'
                AND source_path IN (?, ?)
         """, completed)
+        if not finish_peer and peer['status'] == 'pending':
+            _record_review(conn, pair, 'The verified archive differs from the other queued version.')
         if finish_peer:
+            conn.execute(
+                'DELETE FROM archive_reviews WHERE first_path=? AND second_path=?',
+                _conflict_key(pair),
+            )
             conn.execute(
                 'DELETE FROM archive_mount_conflicts WHERE first_path=? AND second_path=?',
                 _conflict_key(pair),
@@ -652,7 +676,7 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
                 WHERE NOT EXISTS (
                     SELECT 1 FROM archive_queue
                     WHERE source_path = ?6
-                      AND status IN ('pending', 'claimed', 'copied', 'skipped_stationary')
+                      AND status IN ('pending', 'claimed', 'copied', 'skipped_stationary', 'reviewing', 'preserved')
                 )
                 """,
                 rows,
@@ -2041,6 +2065,24 @@ def get_last_copied_at(db_path: Optional[str] = None) -> Optional[str]:
                 pass
 
 
+def restore_pending_mirrors(conn, row_id=None):
+    return conn.execute("""
+        INSERT INTO pipeline_queue
+            (source_path, stage, priority, attempts, last_error, enqueued_at,
+             payload_json, legacy_id, legacy_table)
+        SELECT source_path, 'archive_pending', priority, attempts, last_error,
+               COALESCE(strftime('%s', enqueued_at) + 0, 0),
+               json_object('expected_size', expected_size, 'expected_mtime', expected_mtime),
+               id, 'archive_queue'
+          FROM archive_queue AS a
+         WHERE status='pending' AND (? IS NULL OR id=?) AND NOT EXISTS (
+             SELECT 1 FROM pipeline_queue AS p
+              WHERE p.source_path=a.source_path AND p.stage='archive_pending'
+                AND p.legacy_table='archive_queue'
+         )
+    """, (row_id, row_id)).rowcount
+
+
 def recover_archive_claims(db_path: str) -> Dict[str, int]:
     """Reconcile both readers before the sole archive worker takes a claim."""
     with _atomic_archive_op(db_path) as conn:
@@ -2073,7 +2115,7 @@ def recover_archive_claims(db_path: str) -> Dict[str, int]:
               FROM archive_queue AS a
              WHERE p.stage='archive_pending' AND p.legacy_table='archive_queue'
                AND p.legacy_id=a.id AND p.source_path=a.source_path
-               AND a.status IN ('copied', 'source_gone', 'skipped_stationary', 'dead_letter')
+               AND a.status IN ('copied', 'source_gone', 'skipped_stationary', 'dead_letter', 'preserved')
         """).rowcount
         released = conn.execute("""
             UPDATE pipeline_queue AS p
@@ -2083,20 +2125,6 @@ def recover_archive_claims(db_path: str) -> Dict[str, int]:
                AND a.id=p.legacy_id AND a.status='pending'
                AND (p.status!='pending' OR p.claimed_by IS NOT NULL OR p.claimed_at IS NOT NULL)
         """).rowcount
-        restored = conn.execute("""
-            INSERT INTO pipeline_queue
-                (source_path, stage, priority, attempts, last_error, enqueued_at,
-                 payload_json, legacy_id, legacy_table)
-            SELECT source_path, 'archive_pending', priority, attempts, last_error,
-                   COALESCE(strftime('%s', enqueued_at) + 0, 0),
-                   json_object('expected_size', expected_size, 'expected_mtime', expected_mtime),
-                   id, 'archive_queue'
-              FROM archive_queue AS a
-             WHERE status='pending' AND NOT EXISTS (
-                 SELECT 1 FROM pipeline_queue AS p
-                  WHERE p.source_path=a.source_path AND p.stage='archive_pending'
-                    AND p.legacy_table='archive_queue'
-             )
-        """).rowcount
+        restored = restore_pending_mirrors(conn)
     return dict(requeued=requeued, mirrors_completed=completed,
                 mirrors_released=released, mirrors_restored=restored, mirrors_removed=obsolete)

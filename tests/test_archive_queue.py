@@ -633,7 +633,7 @@ class TestGetQueueStatus:
     def test_empty_returns_zero_for_every_known_status(self, db):
         counts = get_queue_status(db_path=db)
         assert counts == {
-            'pending': 0, 'claimed': 0, 'copied': 0,
+            'pending': 0, 'claimed': 0, 'copied': 0, 'reviewing': 0, 'preserved': 0,
             'source_gone': 0, 'skipped_stationary': 0,
             'error': 0, 'dead_letter': 0,
             'total': 0,
@@ -644,7 +644,7 @@ class TestGetQueueStatus:
         conn = sqlite3.connect(db)
         for i, status in enumerate(
             ['pending', 'pending', 'claimed', 'copied',
-             'source_gone', 'error', 'dead_letter']
+             'source_gone', 'error', 'dead_letter', 'reviewing', 'preserved']
         ):
             conn.execute(
                 """
@@ -663,7 +663,8 @@ class TestGetQueueStatus:
         assert counts['source_gone'] == 1
         assert counts['error'] == 1
         assert counts['dead_letter'] == 1
-        assert counts['total'] == 7
+        assert counts['reviewing'] == counts['preserved'] == 1
+        assert counts['total'] == 9
 
     def test_unknown_status_folded_into_total_only(self, db):
         # Defensive: a stray status value doesn't blow up the API.

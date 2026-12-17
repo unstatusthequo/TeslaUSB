@@ -1542,18 +1542,19 @@ def _backfill_archive_queue(pipeline_db: str) -> int:
             INSERT OR IGNORE INTO pipeline_queue
                 (source_path, dest_path, stage, status, priority,
                  attempts, last_error, enqueued_at, payload_json,
-                 legacy_id, legacy_table)
+                 legacy_id, legacy_table, claimed_by)
             SELECT
                 source_path,
                 dest_path,
                 CASE
-                    WHEN status IN ('copied') THEN 'archive_done'
+                    WHEN status IN ('copied', 'preserved') THEN 'archive_done'
                     ELSE 'archive_pending'
                 END,
                 CASE
                     WHEN status = 'pending'  THEN 'pending'
                     WHEN status = 'claimed'  THEN 'in_progress'
                     WHEN status = 'copied'   THEN 'done'
+                    WHEN status IN ('reviewing', 'preserved') THEN status
                     ELSE 'failed'
                 END,
                 COALESCE(priority, 3),
@@ -1563,7 +1564,8 @@ def _backfill_archive_queue(pipeline_db: str) -> int:
                 json_object('expected_size', expected_size,
                             'expected_mtime', expected_mtime),
                 id,
-                'archive_queue'
+                'archive_queue',
+                CASE WHEN status = 'reviewing' THEN claimed_by END
             FROM archive_queue
             """,
             (_now_epoch(),),

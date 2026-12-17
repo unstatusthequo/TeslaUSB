@@ -25,6 +25,8 @@ Routes:
 * ``GET  /api/jobs/failed?subsystem=&limit=``   — JSON list (combined or per-subsystem)
 * ``GET  /api/jobs/counts``                     — JSON ``{archive, indexer, cloud_sync,
                                                   total}``
+* ``GET  /api/jobs/conflicts``                  — public count or owner report
+* ``POST /api/jobs/conflicts``                  — owner recheck or preservation request
 * ``POST /api/jobs/retry``                      — body ``{subsystem, id}`` (id is omitted
                                                   to retry every row); returns
                                                   ``{rows_reset}``
@@ -56,12 +58,17 @@ ones. Same redaction pipeline applies.
 """
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import re
+import stat
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from flask import Blueprint, jsonify, render_template, request
+from flask import Blueprint, jsonify, make_response, render_template, request
 
+import config
 from config import (
     CLOUD_ARCHIVE_ENABLED,
     MAPPING_DB_PATH,
@@ -605,7 +612,10 @@ def failed_jobs_page():
     ctx = get_base_context()
     ctx['page'] = 'jobs'
     ctx['subsystems'] = list(_SUBSYSTEMS)
-    return render_template('failed_jobs.html', **ctx)
+    response = make_response(render_template('failed_jobs.html', **ctx))
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.cache_control.no_store = True
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +646,89 @@ def api_counts():
     }
     counts['total'] = sum(counts.values())
     return jsonify(counts)
+
+
+_ARCHIVE_REVIEW_KEY = Path('/etc/teslausb/archive-review.key')
+_ROOT_UID = 0
+_HEX_256 = re.compile(r'[0-9a-f]{64}')
+
+
+def _archive_owner(key: str) -> bool:
+    if not _HEX_256.fullmatch(key):
+        return False
+    if not request.is_secure:
+        # SSH forwarding terminates on loopback. Never trust forwarded headers.
+        if request.remote_addr not in ('127.0.0.1', '::1'):
+            return False
+        if not re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?', request.host):
+            return False
+    if request.headers.get('Sec-Fetch-Site') not in (None, 'same-origin'):
+        return False
+    if request.headers.get('Origin') not in (None, f'{request.scheme}://{request.host}'):
+        return False
+
+    try:
+        directory = _ARCHIVE_REVIEW_KEY.parent.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != _ROOT_UID
+                or directory.st_mode & 0o022):
+            return False
+        fd = os.open(_ARCHIVE_REVIEW_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != _ROOT_UID
+                    or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)):
+                return False
+            expected = os.read(fd, 66).removesuffix(b'\n')
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    return hmac.compare_digest(key.encode('ascii'), expected)
+
+
+def _conflict_response(status=200, **data):
+    response = jsonify(data)
+    response.cache_control.no_store = True
+    return response, status
+
+
+@jobs_bp.route('/api/jobs/conflicts', methods=['GET', 'POST'])
+def api_conflicts():
+    from services import archive_conflicts, archive_worker
+
+    key = request.headers.get('X-Archive-Key')
+    db = config.MAPPING_DB_PATH
+    root = config.ARCHIVE_DIR
+    try:
+        if request.method != 'POST' and key is None:
+            return _conflict_response(count=archive_conflicts.count(db))
+        if not _archive_owner(key or ''):
+            return _conflict_response(403, error='Use the owner key over HTTPS or an SSH tunnel.')
+        if request.method != 'POST':
+            return _conflict_response(**archive_conflicts.report(db, root))
+
+        if not request.content_length or request.content_length > 1024:
+            return _conflict_response(400, error='Send one conflict decision at a time.')
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or data.keys() - {'action', 'revision', 'confirmed'}:
+            return _conflict_response(400, error='Send a JSON decision for one conflict.')
+        action = data.get('action')
+        revision = data.get('revision')
+        if (action not in ('recheck', 'preserve') or not isinstance(revision, str)
+                or not _HEX_256.fullmatch(revision)):
+            return _conflict_response(400, error='Select a valid action and conflict revision.')
+        if action == 'preserve' and data.get('confirmed') is not True:
+            return _conflict_response(400, error='Confirm preservation before submitting.')
+
+        message = archive_conflicts.submit(db, root, revision, action)
+        archive_worker.wake()
+        return _conflict_response(message=message)
+    except archive_conflicts.Stale:
+        return _conflict_response(409, error='The conflict changed. Refresh before trying again.')
+    except Exception as exc:
+        logger.error('Archive conflict request failed (%s)', type(exc).__name__)
+        return _conflict_response(
+            503, error='Archive review is unavailable. Refresh to check the result.')
 
 
 @jobs_bp.route('/api/jobs/failed', methods=['GET'])
