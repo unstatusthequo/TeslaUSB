@@ -391,6 +391,10 @@ If cleanup cannot check the conflict records, it skips the file. A partial prese
 
 Protected files use the `.clip` extension and keep their original bytes. Copy them off the card and use the original extension to inspect a copy. These files stay outside automatic video cleanup and still consume space. Preservation needs an existing archive directory on Linux with procfs, anonymous temporary files and hard links, as on a typical ext4 installation. Unsupported storage leaves the jobs pending.
 
+## Use a phone hotspot
+
+On a checkout with [network_policy.py](scripts/web/services/network_policy.py), configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Recording, local archiving and lightweight status stay available.
+
 ## Set up a spare card
 
 Use a dedicated Pi with USB device mode, a USB data cable, and enough space for the OS, disk images, and archive. The reference setup is a Pi Zero 2 W with Raspberry Pi OS Desktop, 64-bit Debian Trixie. Treat other boards and OS images as experimental.

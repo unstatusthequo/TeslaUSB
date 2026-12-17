@@ -36,16 +36,18 @@ import threading
 import pytest
 
 from services import cloud_archive_service as svc
+from services import network_policy
 from services import task_coordinator as tc
 
 
 @pytest.fixture(autouse=True)
-def _reset_coordinator():
+def _reset_coordinator(monkeypatch):
     """Each test starts with a clean coordinator state.
 
     Without this fixture, leakage from one test (e.g., a leaked
     cloud_sync hold) would mask the very bug we're testing.
     """
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("unmetered"))
     with tc._lock:
         tc._current_task = None
         tc._task_started = 0.0

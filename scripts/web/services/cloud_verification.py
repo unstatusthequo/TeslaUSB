@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from helpers.config_yaml import load_config_yaml
+from services import network_policy
 
 
 @dataclass(frozen=True)
@@ -168,8 +169,11 @@ class Remote:
         self.root = f"teslausb:{remote_path}"
         self.flags = ["--config", config, *flags]
         self.hashless = None
+        self.link = network_policy.require_upload()
 
     def _run(self, args, paths=None, *, allow_absent=False):
+        if network_policy.current() != self.link:
+            raise network_policy.Paused("Network changed during verification")
         try:
             result = subprocess.run(
                 ["rclone", *args, *self.flags],

@@ -372,7 +372,7 @@
                 </div>
                 <div style="margin-bottom:8px">
                     <label for="newWifiPassword" style="display:block;font-size:0.85em;font-weight:500;color:var(--text-primary);margin-bottom:4px">Password</label>
-                    <input type="password" id="newWifiPassword" minlength="8" maxlength="63" placeholder="Password (empty for open)"
+                    <input type="password" id="newWifiPassword" minlength="8" maxlength="63" placeholder="Password (8 to 63 characters)"
                            class="settings-form-input" style="max-width:300px">
                 </div>
                 <button class="edit-btn" onclick="addWifiNetwork()" id="addWifiBtn" style="padding:4px 10px;font-size:0.85em">Connect</button>
@@ -1145,6 +1145,7 @@ function addWifiNetwork() {
     const ssid = document.getElementById('newWifiSSID').value.trim();
     const password = document.getElementById('newWifiPassword').value;
     if (!ssid) { alert('Please enter an SSID'); return; }
+    if (password.length < 8) { alert('Enter a Wi-Fi password of at least 8 characters'); return; }
     const btn = document.getElementById('addWifiBtn');
     btn.disabled = true; btn.textContent = 'Connecting...';
 

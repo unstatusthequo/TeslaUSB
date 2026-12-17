@@ -7,6 +7,8 @@ import threading
 import time
 from datetime import datetime
 
+from services.network_policy import secure_station
+
 logger = logging.getLogger(__name__)
 
 # File to store WiFi change history/status
@@ -130,6 +132,8 @@ def _get_current_connection_name():
 
 def _activate_connection(connection_name: str, timeout: int = 30):
     """Try to activate a NetworkManager connection. Returns success boolean."""
+    if not secure_station("id", connection_name):
+        return False
     import time
     try:
         result = subprocess.run(
@@ -185,8 +189,8 @@ def _promote_new_connection(connection_name: str):
                          "connection.autoconnect-priority", str(new_pri)],
                         capture_output=True, text=True, check=False, timeout=5,
                     )
-    except Exception as e:
-        logger.warning("Failed to promote connection priority: %s", e)
+    except Exception:
+        logger.warning("Failed to promote connection priority")
 
 
 def _start_fallback_ap():
@@ -218,8 +222,8 @@ def update_wifi_credentials(ssid: str, password: str):
     if not ssid or len(ssid) > 32:
         raise ValueError("SSID must be 1-32 characters")
 
-    if password and (len(password) < 8 or len(password) > 63):
-        raise ValueError("Password must be 8-63 characters (or empty for open network)")
+    if not password or not 8 <= len(password) <= 63:
+        raise ValueError("Password must be 8-63 characters")
 
     # Store the current working connection before making changes
     previous_connection = get_current_wifi_connection()
@@ -240,10 +244,10 @@ def update_wifi_credentials(ssid: str, password: str):
                 parts = line.split(":")
                 if len(parts) >= 2 and "wireless" in parts[1].lower():
                     ssid_check = subprocess.run(
-                        ["nmcli", "-t", "-f", "802-11-wireless.ssid", "connection", "show", parts[0]],
+                        ["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", parts[0]],
                         capture_output=True, text=True, check=False, timeout=5,
                     )
-                    if ssid_check.returncode == 0 and ssid in ssid_check.stdout:
+                    if ssid_check.returncode == 0 and ssid == ssid_check.stdout.rstrip("\n"):
                         existing_conn = parts[0]
                         break
 
@@ -251,24 +255,14 @@ def update_wifi_credentials(ssid: str, password: str):
         if existing_conn:
             connection_name = existing_conn
 
-        initial_error = None  # Track initial errors for failsafe messages
-
         if connection_exists:
             # Modify existing connection
-            if password:
-                modify_cmd = [
-                    "sudo", "-n", "nmcli", "connection", "modify", connection_name,
-                    "wifi.ssid", ssid,
-                    "wifi-sec.key-mgmt", "wpa-psk",
-                    "wifi-sec.psk", password,
-                ]
-            else:
-                # Open network
-                modify_cmd = [
-                    "sudo", "-n", "nmcli", "connection", "modify", connection_name,
-                    "wifi.ssid", ssid,
-                    "wifi-sec.key-mgmt", "none",
-                ]
+            modify_cmd = [
+                "nmcli", "connection", "modify", connection_name,
+                "wifi.ssid", ssid,
+                "wifi-sec.key-mgmt", "wpa-psk",
+                "wifi-sec.psk", password,
+            ]
 
             result = subprocess.run(
                 modify_cmd,
@@ -279,21 +273,14 @@ def update_wifi_credentials(ssid: str, password: str):
             )
 
             if result.returncode != 0:
-                raise RuntimeError(f"Failed to modify connection: {result.stderr}")
+                raise RuntimeError("Failed to modify connection")
         else:
             # Create new connection
-            if password:
-                add_cmd = [
-                    "sudo", "-n", "nmcli", "device", "wifi", "connect", ssid,
-                    "password", password,
-                    "name", connection_name,
-                ]
-            else:
-                # Open network
-                add_cmd = [
-                    "sudo", "-n", "nmcli", "device", "wifi", "connect", ssid,
-                    "name", connection_name,
-                ]
+            add_cmd = [
+                "nmcli", "connection", "add", "type", "wifi", "ifname", "wlan0",
+                "con-name", connection_name, "ssid", ssid,
+                "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password,
+            ]
 
             result = subprocess.run(
                 add_cmd,
@@ -303,29 +290,13 @@ def update_wifi_credentials(ssid: str, password: str):
                 timeout=30,
             )
 
-            # Store the initial connection attempt error for later use in failsafe
-            if result.returncode != 0:
-                initial_error = result.stderr
+            if result.returncode:
+                raise ValueError("Could not add secured Wi-Fi profile")
 
-            if result.returncode != 0:
-                # Connection might have been created but activation failed
-                # Check if it's a critical creation failure (not just activation failure)
-                if "Error: Failed to add/activate new connection" in result.stderr:
-                    # Connection was created, just failed to activate immediately - continue to failsafe
-                    pass
-                elif "Secrets were required" in result.stderr:
-                    # Wrong password - continue to failsafe handling instead of raising exception
-                    pass
-                elif "No network with SSID" in result.stderr:
-                    # Network not found - this is a user error, raise it
-                    raise ValueError(f"Network '{ssid}' not found")
-                else:
-                    # Other errors - continue to failsafe handling
-                    pass
-
-        # Try to activate the connection
-        activate_result = subprocess.run(
-            ["sudo", "-n", "nmcli", "connection", "up", connection_name],
+        if not secure_station("id", connection_name):
+            raise ValueError("Secured Wi-Fi profile unavailable")
+        subprocess.run(
+            ["nmcli", "connection", "up", "id", connection_name],
             capture_output=True,
             text=True,
             check=False,
@@ -373,7 +344,7 @@ def update_wifi_credentials(ssid: str, password: str):
                 # Check if NetworkManager auto-reconnected to the previous network
                 if current.get("connected") and previous_ssid and current_connected_ssid == previous_ssid:
                     # We're back on the previous network
-                    error_msg = initial_error if initial_error else (activate_result.stderr if activate_result.returncode != 0 else "Connection verification failed")
+                    error_msg = "Connection verification failed"
                     status = {
                         "success": False,
                         "message": f"Failed to connect to '{ssid}'. Reverted to previous network '{previous_ssid}'.",
@@ -391,7 +362,7 @@ def update_wifi_credentials(ssid: str, password: str):
 
             # Final check for auto-reconnection
             if current.get("connected") and previous_ssid and current_connected_ssid == previous_ssid:
-                error_msg = initial_error if initial_error else (activate_result.stderr if activate_result.returncode != 0 else "Connection verification failed")
+                error_msg = "Connection verification failed"
                 status = {
                     "success": False,
                     "message": f"Failed to connect to '{ssid}'. Reverted to previous network '{previous_ssid}'.",
@@ -418,7 +389,7 @@ def update_wifi_credentials(ssid: str, password: str):
                 ap_started = _start_fallback_ap()
 
             # Build the failure status
-            error_msg = initial_error if initial_error else (activate_result.stderr if activate_result.returncode != 0 else "Connection verification failed")
+            error_msg = "Connection verification failed"
 
             if reverted:
                 status = {
@@ -505,8 +476,8 @@ def update_wifi_credentials(ssid: str, password: str):
 
     except ValueError as e:
         raise e
-    except Exception as e:
-        raise RuntimeError(f"Unexpected error updating WiFi: {str(e)}")
+    except Exception:
+        raise RuntimeError("Could not update Wi-Fi credentials") from None
 
 
 def get_saved_networks():
@@ -570,16 +541,10 @@ def get_saved_networks():
         networks = []
         for conn in wireless_conns:
             ssid_result = subprocess.run(
-                ["nmcli", "-t", "-f", "802-11-wireless.ssid", "connection", "show", conn["name"]],
+                ["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", conn["name"]],
                 capture_output=True, text=True, check=False, timeout=5,
             )
-            ssid = ""
-            if ssid_result.returncode == 0:
-                for line in ssid_result.stdout.splitlines():
-                    if ":" in line:
-                        ssid = line.split(":", 1)[1].strip()
-                        break
-
+            ssid = ssid_result.stdout.rstrip("\n") if ssid_result.returncode == 0 else ""
             in_range = ssid in visible
             signal = visible.get(ssid, "0") if in_range else "0"
 
@@ -596,8 +561,8 @@ def get_saved_networks():
         networks.sort(key=lambda n: n["priority"], reverse=True)
         return networks
 
-    except Exception as e:
-        logger.error("Error getting saved networks: %s", e)
+    except Exception:
+        logger.error("Error getting saved networks")
         return []
 
 
@@ -701,7 +666,7 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
     final_active = None
     try:
         if ap_was_up:
-            logger.info("connect_to_network: dropping AP for STA reconnect to %r", connection_name)
+            logger.info("Dropping AP for Wi-Fi reconnect")
             _set_runtime_force_mode("force_off")
             if not _wait_for_ap_down(timeout_s=15):
                 error_msg = "AP did not stop within 15s; aborting"
@@ -709,7 +674,7 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
                 return
             time.sleep(1)  # brief settle so the radio releases the channel
 
-        logger.info("connect_to_network: nmcli connection up id %r ifname wlan0", connection_name)
+        logger.info("Reconnecting saved Wi-Fi profile")
         try:
             result = subprocess.run(
                 ["sudo", "-n", "nmcli", "connection", "up",
@@ -717,8 +682,7 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
                 capture_output=True, text=True, check=False, timeout=45,
             )
             if result.returncode != 0:
-                logger.warning("nmcli connection up returned %d: %s",
-                               result.returncode, (result.stderr or "").strip())
+                logger.warning("Wi-Fi activation returned %d", result.returncode)
         except subprocess.TimeoutExpired:
             logger.warning("nmcli connection up timed out (45s)")
 
@@ -726,9 +690,9 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
         if _wait_for_target_connection(connection_name, timeout_s=60):
             success = True
         final_active = _get_active_wlan0_connection_name()
-    except Exception as e:
-        error_msg = str(e)
-        logger.exception("connect_to_network worker failed: %s", e)
+    except Exception:
+        error_msg = "Wi-Fi reconnect failed"
+        logger.warning(error_msg)
     finally:
         # Always restore the user's original force mode so a worker crash cannot
         # leave the AP permanently disabled.
@@ -777,6 +741,9 @@ def connect_to_network(connection_name: str) -> dict:
             "success": False, "started": False,
             "message": f"Network '{connection_name}' is not in the saved list",
         }
+
+    if not secure_station("id", connection_name):
+        return {"success": False, "started": False, "message": "Choose a secured Wi-Fi profile"}
 
     # 2. Already connected to this network and IP is live? No-op.
     if target.get("active") and _wlan0_has_ipv4():

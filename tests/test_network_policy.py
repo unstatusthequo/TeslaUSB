@@ -1,0 +1,256 @@
+import concurrent.futures
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+from werkzeug.test import Client
+
+from services import network_policy as policy, wifi_service
+from services import cloud_rclone_service, bandwidth_test_service
+from services.status_service import StatusService
+
+
+HOME = "11111111-1111-4111-8111-111111111111"
+PHONE = "22222222-2222-4222-8222-222222222222"
+OPEN = "33333333-3333-4333-8333-333333333333"
+PRIVATE = "private:network"
+ROOT = Path(__file__).parents[1]
+
+
+class Radio:
+    active = HOME
+    metering = "no (guessed)"
+    ipv4 = "default via 192.0.2.1 dev wlan0 metric 600"
+    ipv6 = ""
+    nearby = {HOME: PRIVATE, PHONE: "phone", OPEN: "public"}
+
+    def __init__(self):
+        self.failed = set()
+        self.attempts = []
+
+    def command(self, *args, timeout):
+        if args[0] == "ip":
+            return self.ipv4 if args[1] == "-4" else self.ipv6
+        assert args[0] == "nmcli"
+        if args[-3:] == ("device", "show", "wlan0"):
+            if not self.active:
+                return "GENERAL.STATE:30 (disconnected)\n"
+            return (f"GENERAL.CON-UUID:{self.active}\nGENERAL.STATE:100 (connected)\n"
+                    f"GENERAL.METERED:{self.metering}\n")
+        if "list" in args:
+            return "\n".join(self.nearby.values())
+        if "up" in args:
+            assert args[-4] == "uuid"
+            uid = args[-3]
+            self.attempts.append(uid)
+            self.active = None if uid in self.failed else uid
+            return "connected" if self.active else None
+        if "-g" in args:
+            return self.nearby[args[-1]]
+        key = "none" if args[-1] == OPEN else "sae"
+        return f"802-11-wireless.mode:infrastructure\n802-11-wireless-security.key-mgmt:{key}\n"
+
+
+@pytest.fixture
+def radio(tmp_path, monkeypatch):
+    device = Radio()
+    monkeypatch.setattr(policy, "POLICY", tmp_path / "networks.json")
+    monkeypatch.setattr(policy, "LEDGER", tmp_path / "metered.db")
+    monkeypatch.setattr(policy, "_command", lambda *a, timeout=3: device.command(*a, timeout=timeout))
+    policy.POLICY.write_text(json.dumps([
+        dict(uuid=OPEN, metered=False), dict(uuid=HOME, metered=False),
+        dict(uuid=PHONE, metered=True),
+    ]))
+    return device
+
+
+def test_only_visible_secured_profiles_in_order_after_auth_failure(radio, caplog, capsys):
+    radio.active = None
+    radio.failed.add(HOME)
+    assert policy.reconnect()
+    assert radio.attempts == [HOME, PHONE]
+    assert policy.current().kind == "metered"
+    radio.failed.clear()
+    assert policy.reconnect()
+    assert radio.attempts == [HOME, PHONE, HOME]
+    assert policy.current().kind == "unmetered"
+    radio.active = None
+    radio.failed.update([HOME, PHONE])
+    assert not policy.reconnect()
+    assert policy.current().kind == "offline"
+    assert radio.attempts[-2:] == [HOME, PHONE]
+    assert PRIVATE not in caplog.text + str(capsys.readouterr())
+
+
+@pytest.mark.parametrize("bad", [
+    "not json", "{}", "[]", '[{"uuid":"bad","metered":false}]',
+    json.dumps([dict(uuid=HOME, metered="false")]),
+    json.dumps([dict(uuid=HOME, metered=True, upload_bytes=True)]),
+    json.dumps([dict(uuid=HOME, metered=False)] * 2),
+    json.dumps([dict(uuid=HOME, metered=False, password=PRIVATE)]),
+])
+def test_invalid_policy_denies_bulk_and_reconnect(radio, bad):
+    policy.POLICY.write_text(bad)
+    assert not policy.reconnect()
+    with pytest.raises(policy.Paused):
+        policy.require_upload()
+    assert radio.attempts == []
+
+
+def test_unknown_open_ambiguous_and_metered_routes_deny_bulk(radio):
+    for uid in [OPEN, "unknown", None]:
+        radio.active = uid
+        with pytest.raises(policy.Paused):
+            policy.require_upload()
+    radio.active = HOME
+    radio.ipv6 = "default dev usb0"
+    assert policy.current().kind == "restricted"
+    radio.ipv6 = ""
+    radio.metering = "yes (guessed)"
+    with pytest.raises(policy.Paused):
+        policy.require_upload()
+    radio.metering = "no"
+    radio.ipv4 = ""
+    assert policy.current().kind == "offline"
+
+
+def test_budget_is_atomic_and_persistent_across_flaps(radio):
+    radio.active = PHONE
+    policy.POLICY.write_text(json.dumps([dict(uuid=PHONE, metered=True, upload_bytes=100)]))
+    link = policy.require_upload()
+
+    def reserve(_):
+        try:
+            policy.reserve_upload(60, link)
+            return True
+        except policy.Paused:
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+        assert sum(workers.map(reserve, range(4))) == 1
+    radio.active = None
+    assert policy.status()["link"] == "offline"
+    radio.active = PHONE
+    assert policy.status() == dict(link="metered", upload_bytes_remaining=40, bulk_allowed=False)
+    policy.reserve_upload(40, link)
+    with pytest.raises(policy.Paused):
+        policy.require_upload()
+
+
+def test_ledger_failure_denies_metered_traffic(radio):
+    policy.POLICY.write_text(json.dumps([dict(uuid=HOME, metered=True, upload_bytes=500)]))
+    policy.LEDGER.write_bytes(b"broken accounting")
+    with pytest.raises(policy.Paused):
+        policy.require_upload()
+    assert policy.status()["upload_bytes_remaining"] == 0
+
+
+def test_no_unbounded_jobs_on_budgeted_link(radio, tmp_path):
+    policy.POLICY.write_text(json.dumps([dict(uuid=HOME, metered=True, upload_bytes=500)]))
+    marker = tmp_path / "unexpected"
+    with pytest.raises(policy.Paused):
+        policy.run_unmetered(["touch", marker], timeout=5)
+    assert not marker.exists()
+    assert not cloud_rclone_service.archive_event("SavedClips", "event", str(tmp_path))[0]
+    assert not bandwidth_test_service.start_bandwidth_test("fake", "test")[0]
+
+
+def test_running_download_stops_when_link_changes(radio, tmp_path, monkeypatch):
+    seen = []
+    real = policy.current
+
+    def change():
+        if seen:
+            radio.active = PHONE
+        seen.append(real())
+        return seen[-1]
+
+    monkeypatch.setattr(policy, "current", change)
+    marker = tmp_path / "started"
+    with pytest.raises(policy.Paused):
+        policy.run_unmetered([sys.executable, "-c",
+                              "import time,sys; open(sys.argv[1],'w').close(); time.sleep(15)",
+                              str(marker)], timeout=10)
+    assert marker.exists() and len(seen) == 2
+
+
+def test_probe_errors_do_not_disclose_network_secrets(monkeypatch, caplog, capsys):
+    def fail(*a, **kw):
+        raise subprocess.TimeoutExpired([PRIVATE], 3, stderr=PRIVATE)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert policy.status()["link"] == "restricted"
+    with pytest.raises(ValueError):
+        wifi_service.update_wifi_credentials(PRIVATE, "")
+    assert PRIVATE not in caplog.text + str(capsys.readouterr())
+
+
+def test_settings_status_omits_identifiers(radio, monkeypatch):
+    from services.recording_status import monitor
+    health = dict(state="active", age_seconds=2, gaps=0)
+    monkeypatch.setattr(monitor, "cached_health", lambda: dict(health, location=PRIVATE))
+    from flask import Flask
+    from blueprints.mode_control import mode_control_bp
+    app = Flask(__name__)
+    app.register_blueprint(mode_control_bp)
+    radio.active = PHONE
+    response = app.test_client().get("/settings/api/wifi/policy")
+    assert response.cache_control.no_store
+    assert response.json == dict(link="metered", upload_bytes_remaining=0, bulk_allowed=False, recording=health)
+
+
+def test_paired_status_through_hotspot_flapping(radio):
+    owner = StatusService()
+    _, token = owner.pair(scope="status", ttl_seconds=90)
+    client = Client(owner.app)
+    for i, uid in enumerate([HOME, PHONE, None, PHONE, None, HOME]):
+        radio.active = uid
+        assert policy.status()["bulk_allowed"] == (uid == HOME)
+        owner.publish(dict(state="active", ssid=PRIVATE), dict(pending_files=i))
+        response = client.get("/v1/status", headers={"Authorization": f"Bearer {token}"})
+        assert response.json["recording"]["state"] == "active"
+        assert response.json["queue"]["pending_files"] == i
+        assert PRIVATE.encode() not in response.data
+
+
+@pytest.mark.parametrize("script", ["upgrade.sh", "setup_usb.sh"])
+def test_install_refuses_unknown_wifi_before_fetch(tmp_path, script):
+    import os
+    import shutil
+
+    shutil.copy(ROOT / script, tmp_path)
+    services = tmp_path / "scripts/web/services"
+    services.mkdir(parents=True)
+    shutil.copy(policy.__file__, services)
+    (tmp_path / ".git").mkdir()
+    for command in ["git", "curl", "nmcli", "systemctl", "apt-get"]:
+        path = tmp_path / command
+        path.write_text("#!/bin/sh\ntouch attempted-" + command + "\nexit 1\n")
+        path.chmod(0o755)
+    result = subprocess.run(["bash", script], cwd=tmp_path, text=True,
+                            env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+                            capture_output=True, timeout=5)
+    assert result.returncode and "Transfer paused" in result.stderr
+    assert (tmp_path / "attempted-nmcli").exists()
+    assert list(tmp_path.glob("attempted-*")) == [tmp_path / "attempted-nmcli"]
+
+
+def test_new_profile_requires_encryption_and_redacts_failure(monkeypatch, caplog):
+    password = "synthetic-password"
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if "add" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", password)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(ValueError) as error:
+        wifi_service.update_wifi_credentials(PRIVATE, password)
+    add = commands[-1]
+    assert add[:3] == ["nmcli", "connection", "add"]
+    assert add[add.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
+    assert password not in caplog.text + str(error.value)

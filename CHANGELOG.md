@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Metered hotspots
+
+- [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. The settings page requires a password for new Wi-Fi networks.
+
 ### Offline incident preservation
 
 - [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](readme.md#preserve-an-incident-offline) before use.

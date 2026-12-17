@@ -4,6 +4,17 @@ set -euo pipefail
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+POLICY="$SCRIPT_DIR/scripts/web/services/network_policy.py"
+download() {
+  python3 "$POLICY" download "$@"
+}
+
+# Stop only the network phase if the link changes. Never interrupt dpkg.
+install_packages() {
+  download apt-get install --download-only -y "$@" || return 1
+  apt-get install --no-download -y "$@"
+}
+
 # ===== Early memory optimization (critical for Pi Zero/2W) =====
 # Enable swap and free memory BEFORE any package installations
 early_memory_optimization() {
@@ -35,14 +46,15 @@ if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
   mv /var/swap /var/swap.old
 fi
 
-# Run early optimization before any package installs
+# Check before changing services, swap or boot configuration.
+python3 "$POLICY"
 early_memory_optimization
 
 # Check if yq is installed (required to read config.yaml)
 if ! command -v yq &> /dev/null; then
   echo "yq is not installed. Installing yq and python3-yaml..."
-  apt-get update -qq
-  apt-get install -y yq python3-yaml
+  download apt-get update -qq
+  install_packages yq python3-yaml
   echo "✓ yq and python3-yaml installed"
 fi
 
@@ -613,7 +625,8 @@ apt_update_safe() {
   local max_attempts=3
   while [ $attempt -le $max_attempts ]; do
     echo "Running apt-get update (attempt $attempt/$max_attempts)..."
-    if apt-get update \
+    python3 "$POLICY" || return 1
+    if download apt-get update \
       -o Acquire::Retries=3 \
       -o Acquire::http::No-Cache=true \
       -o Acquire::Languages=none \
@@ -622,6 +635,7 @@ apt_update_safe() {
       -o Acquire::http::Pipeline-Depth=0; then
       return 0
     fi
+    python3 "$POLICY" || return 1
     echo "apt-get update failed (attempt $attempt). Cleaning lists and retrying..."
     rm -rf /var/lib/apt/lists/*
     attempt=$((attempt + 1))
@@ -634,11 +648,11 @@ apt_update_safe() {
 install_pkg_safe() {
   local pkg="$1"
   echo "Installing $pkg (no-recommends)..."
-  if apt-get install -y --no-install-recommends "$pkg"; then
+  if install_packages --no-install-recommends "$pkg"; then
     return 0
   fi
   echo "Retrying $pkg with default recommends..."
-  apt-get install -y "$pkg"
+  install_packages "$pkg"
 }
 
 enable_install_swap() {
@@ -834,16 +848,20 @@ done
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
 
+  python3 "$POLICY"
   # Prepare for low-memory install
   stop_nonessential_services
   enable_install_swap || { echo "ERROR: Failed to enable swap. Cannot proceed."; exit 1; }
 
   # Run apt-get update
-  apt_update_safe
+  apt_update_safe || { disable_install_swap; start_nonessential_services; exit 1; }
 
   # Install packages one at a time to avoid OOM on low-memory systems
   for pkg in "${MISSING_PACKAGES[@]}"; do
-    install_pkg_safe "$pkg" || echo "Warning: install of $pkg reported an error"
+    if ! install_pkg_safe "$pkg"; then
+      python3 "$POLICY" || { disable_install_swap; start_nonessential_services; exit 1; }
+      echo "Warning: install of $pkg reported an error"
+    fi
   done
 
   # Cleanup
@@ -863,9 +881,9 @@ RCLONE_MIN_VERSION="1.65.0"
 RCLONE_CURRENT=$(rclone version 2>/dev/null | head -1 | grep -oP 'v\K[0-9.]+' || echo "0.0.0")
 if [ "$(printf '%s\n' "$RCLONE_MIN_VERSION" "$RCLONE_CURRENT" | sort -V | head -1)" != "$RCLONE_MIN_VERSION" ]; then
   echo "Installing rclone from official source (current: v${RCLONE_CURRENT}, need >= v${RCLONE_MIN_VERSION})..."
-  curl -sL https://rclone.org/install.sh | bash 2>/dev/null || {
+  download bash -o pipefail -c 'curl -fsSL https://rclone.org/install.sh | bash' || {
     echo "Warning: rclone install from official source failed, falling back to apt"
-    apt-get install -y rclone 2>/dev/null || true
+    install_packages rclone
   }
   echo "  ✓ rclone $(rclone version 2>/dev/null | head -1 | grep -oP 'v[0-9.]+' || echo 'installed')"
 else

@@ -149,6 +149,10 @@ class TestManualUploadCoordination:
     @pytest.fixture(autouse=True)
     def _reset_coordinator_and_status(self, tmp_path, monkeypatch):
         """Reset task_coordinator + _archive_status between tests."""
+        from services import network_policy
+        import subprocess
+        monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("unmetered"))
+        monkeypatch.setattr(network_policy, "run_unmetered", lambda *a, **kw: subprocess.run(*a, **kw))
         from services import task_coordinator
         config = tmp_path / "config.yaml"
         config.write_text("cloud_archive: {provider: onedrive, remote_path: OldFolder}")
