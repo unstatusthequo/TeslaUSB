@@ -12,6 +12,12 @@ with redirect_stdout(sys.stderr):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('init-key', help='create a new incident key without replacing an existing key')
+    commands.add_parser('public-key', help='display the incident signing public key')
+    verify = commands.add_parser('verify', help='check local evidence against an external checkpoint')
+    verify.add_argument('id')
+    verify.add_argument('--public-key', required=True)
+    verify.add_argument('--head', required=True)
     commands.add_parser('list', help='show space and recorded incident IDs')
     commands.add_parser('plan', help='preview exact files and space').add_argument('paths', nargs='+')
     lock = commands.add_parser('lock', help='copy the previewed selection')
@@ -24,7 +30,13 @@ def main(argv=None):
     release.add_argument('--confirm', required=True, metavar='REPEAT_ID')
     args = parser.parse_args(argv)
     try:
-        if args.command == 'plan':
+        if args.command == 'init-key':
+            report = vault.init_key()
+        elif args.command == 'public-key':
+            report = vault.public_key()
+        elif args.command == 'verify':
+            report = vault.verify(args.id, args.public_key, args.head)
+        elif args.command == 'plan':
             report = vault.plan(args.paths)
         elif args.command == 'lock':
             report = vault.lock(args.id, args.paths)

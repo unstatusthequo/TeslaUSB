@@ -37,6 +37,7 @@ def archive(tmp_path, monkeypatch):
             clip = directory / (camera + '.mp4')
             clip.write_bytes((event + camera).encode())
             os.utime(clip, (1000, 1000))
+    vault.init_key()
     return root
 
 
@@ -100,7 +101,7 @@ def test_cut(archive, monkeypatch, when):
         fault.setattr(os, 'link', interrupt)
         with pytest.raises(SystemExit):
             vault.lock(key, paths)
-    assert vault.status(key)['state'] == dict(intent='pending', first='partial', second='protected')[when]
+    assert vault.status(key)['state'] == dict(intent='pending', first='partial', second='seal_pending')[when]
     copies = {p: p.stat().st_ino for p in file_safety.VAULT.glob('*.clip')}
     result = vault.resume(key)
     assert result['state'] == 'protected'
@@ -420,11 +421,200 @@ def test_budget_includes_allocation_and_future_receipts(archive, monkeypatch):
     with pytest.raises(ValueError):
         vault.lock(preview['id'], [EVENT])
     assert not list(file_safety.VAULT.iterdir())
-    monkeypatch.setattr(vault, '_LIMIT', vault._MARGIN + 5 * block)
+    monkeypatch.setattr(vault, '_LIMIT', vault._MARGIN + 6 * block)
     preview = vault.plan([EVENT])
     assert preview['fits']
-    assert preview['allocation_bytes'] == 5 * block
+    assert preview['allocation_bytes'] == 6 * block
     assert vault.lock(preview['id'], [EVENT])['state'] == 'protected'
     assert vault.inventory()['available_bytes'] == 0
     assert vault.release(preview['id'], confirm=preview['id'])['state'] == 'released'
     assert vault.inventory()['available_bytes'] >= 2 * block
+
+
+def test_signed_evidence(archive):
+    key = vault.plan([OTHER])['id']
+    report = vault.lock(key, [OTHER])
+    assert report['state'] == 'protected'
+    assert report['evidence']['preserved_ns'] >= report['requested_ns']
+    assert vault.verify(key, report['public_key'], report['evidence']['head'])['state'] == 'protected'
+
+
+def test_clock_and_camera_hints(archive):
+    filename = '2026-10-03_17-22-11-left_repeater.mp4'
+    clip = archive / filename
+    clip.write_bytes(b'synthetic')
+    os.utime(clip, (1000, 1000))
+    paths = ['archive/' + filename, OTHER]
+    key = vault.plan(paths)['id']
+    report = vault.lock(key, paths)
+    first, second = report['items']
+    assert first['angle'] == 'left_repeater'
+    assert first['filename_time'] == '2026-10-03T17:22:11'
+    assert first['filename_zone'] is None
+    assert first['mtime_ns'] == 1000 * 10**9
+    assert first['sha256'] == hashlib.sha256(b'synthetic').hexdigest()
+    assert second['filename_time'] is None
+    assert report['requested_ns'] <= report['observed_ns'] <= report['evidence']['preserved_ns']
+    assert report['clock'] == report['evidence']['events'][0]['clock'] == {
+        'source': 'CLOCK_REALTIME', 'zone': 'UTC', 'synchronized': 'unknown', 'uncertainty_ns': None}
+
+
+@pytest.mark.parametrize('change', ['space', 'field', 'signature', 'duplicate', 'downgrade'])
+def test_manifest_tampering(archive, change):
+    key = vault.plan([OTHER])['id']
+    report = vault.lock(key, [OTHER])
+    path = file_safety.VAULT / (key + '.json')
+    raw = path.read_bytes()
+    envelope = json.loads(raw)
+    body = envelope['body']
+    assert raw == json.dumps(envelope, sort_keys=True, separators=(',', ':')).encode()
+    if change == 'space':
+        path.write_bytes(raw + b' ')
+    elif change == 'duplicate':
+        path.write_bytes(raw.replace(b'"version":2', b'"version":2,"version":2'))
+    else:
+        if change == 'signature':
+            envelope['signature'] = '00' * 64
+        elif change == 'field':
+            body['observed_ns'] += 1
+        else:
+            envelope = dict(body, version=1)
+        path.write_bytes(json.dumps(envelope, sort_keys=True, separators=(',', ':')).encode())
+    with pytest.raises(ValueError):
+        vault.verify(key, report['public_key'], report['evidence']['head'])
+    with pytest.raises(ValueError):
+        vault.resume(key)
+    with pytest.raises(ValueError):
+        vault.release(key, confirm=key)
+    assert (file_safety.VAULT / (key + '-0.clip')).read_bytes() == b'twofront'
+
+
+@pytest.mark.parametrize('damage', ['missing', 'modified'])
+def test_sealed_copy_loss_is_not_repaired(archive, damage):
+    key = vault.plan([EVENT])['id']
+    result = vault.lock(key, [EVENT])
+    clip = file_safety.VAULT / (key + '-0.clip')
+    if damage == 'missing':
+        clip.unlink()
+    else:
+        clip.write_bytes(b'changed')
+    with pytest.raises(ValueError):
+        vault.verify(key, result['public_key'], result['evidence']['head'])
+    assert vault.resume(key)['items'][0]['state'] == 'failed'
+    with pytest.raises(OSError):
+        vault.release(key, confirm=key)
+    assert (file_safety.VAULT / (key + '-1.clip')).exists()
+
+
+def test_key_custody_and_offline_cli(archive, capsys):
+    path = file_safety.incident_key()
+    seed = path.read_bytes()
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert not file_safety.safe_remove(str(path))
+    assert incident.main(['init-key']) == 1
+    assert path.read_bytes() == seed
+    assert incident.main(['public-key']) == 0
+    public = json.loads(capsys.readouterr().out)['public_key']
+    key = vault.plan([OTHER])['id']
+    result = vault.lock(key, [OTHER])
+    assert seed.hex() not in json.dumps(result)
+    path.chmod(0o644)
+    with pytest.raises(OSError):
+        vault.public_key()
+    path.chmod(0o600)
+    path.write_bytes(os.urandom(32))
+    with pytest.raises(ValueError):
+        vault.release(key, confirm=key)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        vault.record_export(key, 'a' * 64)
+    args = ['verify', key, '--head', result['evidence']['head'], '--public-key']
+    assert incident.main(args + ['0' * 64]) == 1
+    assert incident.main(args + [public]) == 0
+    assert json.loads(capsys.readouterr().out)['state'] == 'protected'
+    assert not path.exists()
+
+
+def test_signed_history_and_tail_loss(archive):
+    key = vault.plan([OTHER])['id']
+    result = vault.lock(key, [OTHER])
+    pub = result['public_key']
+    protection = result['evidence']['head']
+    log = vault.record_export(key, 'a' * 64)
+    assert log['events'][-1]['previous'] == protection
+    assert log['events'][-1]['artifact_sha256'] == 'a' * 64
+    path = file_safety.VAULT / (key + '.export-0')
+    raw = path.read_bytes()
+    path.unlink()
+    with pytest.raises(ValueError):
+        vault.verify(key, pub, log['head'])
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    second = vault.record_export(key, 'b' * 64)
+    path.unlink()
+    with pytest.raises(ValueError):
+        vault.release(key, confirm=key)
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    final = vault.release(key, confirm=key)
+    assert final['release']['previous'] == second['head']
+    assert vault.verify(key, pub, final['evidence']['head'])['state'] == 'released'
+    with pytest.raises(ValueError):
+        vault.record_export(key, 'a' * 64)
+
+
+@pytest.mark.parametrize('event', ['protected', 'released'])
+def test_receipt_readback_before_success_or_removal(archive, monkeypatch, event):
+    key = vault.plan([OTHER])['id']
+    record = vault._record
+
+    def corrupt(directory, name, data):
+        record(directory, name, data)
+        if name.endswith('.' + event):
+            (file_safety.VAULT / name).write_bytes(b'{}')
+
+    monkeypatch.setattr(vault, '_record', corrupt)
+    if event == 'released':
+        vault.lock(key, [OTHER])
+        with pytest.raises(ValueError):
+            vault.release(key, confirm=key)
+    else:
+        with pytest.raises(ValueError):
+            vault.lock(key, [OTHER])
+    assert (file_safety.VAULT / (key + '-0.clip')).exists()
+    with pytest.raises(ValueError):
+        vault.resume(key)
+
+
+def test_no_space_for_signature_then_restart(archive, monkeypatch):
+    key = vault.plan([OTHER])['id']
+    record = vault._record
+
+    def fail(directory, name, data):
+        if name.endswith('.protected'):
+            raise OSError(28, 'full')
+        record(directory, name, data)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(vault, '_record', fail)
+        with pytest.raises(OSError):
+            vault.lock(key, [OTHER])
+    assert vault.status(key)['state'] == 'seal_pending'
+    assert vault.resume(key)['state'] == 'protected'
+    assert vault.status(key) == vault.resume(key)
+
+
+def test_unsigned_v1_stays_unsigned(archive):
+    item, = vault.plan([OTHER])['items']
+    for field in ('angle', 'filename_time', 'filename_zone'):
+        del item[field]
+    prefix = '0' * 16
+    raw = json.dumps([item], sort_keys=True, separators=(',', ':')).encode()
+    key = prefix + hashlib.sha256(prefix.encode() + raw).hexdigest()
+    data = dict(id=key, version=1, selection=[OTHER], items=[item], requested_ns=1)
+    with vault._session(create=True) as directory:
+        vault._record(directory, key + '.json', data)
+    assert vault.resume(key)['evidence'] is None
+    with pytest.raises(ValueError):
+        vault.verify(key, '0' * 64, '0' * 64)
+    assert vault.release(key, confirm=key)['state'] == 'released'

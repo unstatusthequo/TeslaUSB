@@ -36,6 +36,10 @@ def _resolve(path: Path) -> Path:
         return path.resolve()
 
 
+def incident_key():
+    return VAULT.with_suffix('.ed25519')
+
+
 def _reserved(path: Path, vault: Path) -> bool:
     return ".conflicts" in path.parts or path.is_relative_to(vault)
 
@@ -46,7 +50,7 @@ def is_protected_file(path: str) -> bool:
         candidate = Path(path).absolute()
         vault = _resolve(VAULT)
         real = _resolve(candidate)
-        if _reserved(candidate, VAULT) or _reserved(real, vault):
+        if incident_key() in (candidate, real) or _reserved(candidate, VAULT) or _reserved(real, vault):
             return True
         # unlink removes the directory entry even when the link points outside.
         if candidate.is_symlink() and _reserved(_resolve(candidate.parent), vault):
