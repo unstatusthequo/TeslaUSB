@@ -386,29 +386,9 @@ def _resolve_retention_days() -> int:
 
 
 def _resolve_delete_unsynced() -> bool:
-    """Return whether the retention prune may delete clips that aren't yet
-    backed up to the cloud (Phase 1 item 1.3 — "retention respects cloud").
-
-    * ``True``  → age-only deletion. A clip past the retention cutoff is
-      eligible for deletion regardless of its cloud-sync status.
-    * ``False`` → "keep until backed up". A clip past the retention
-      cutoff is **kept** if it has not yet been confirmed uploaded to
-      the current destination.
-
-    Default behavior when the config key is unset (``None`` /
-    ``CLOUD_ARCHIVE_DELETE_UNSYNCED is None``):
-
-    * Cloud configured (provider non-empty AND credentials file present)
-      → return ``False`` (protect un-uploaded clips by default).
-    * Cloud not configured → return ``True`` (no upload mechanism, so
-      age-based deletion is the only option).
-
-    Resolved fresh on every prune so a config-yaml change takes effect
-    on the next pass without restarting the service.
-    """
+    """Automatic cleanup depends on provider selection, even if credentials fail."""
     from services.cloud_verification import cloud_settings
-    policy = cloud_settings().delete_unsynced
-    return not _is_cloud_configured() if policy is None else policy
+    return cloud_settings().allow_unverified_cleanup
 
 
 def _resolve_free_space_target_pct() -> int:
@@ -460,20 +440,9 @@ def _resolve_max_archive_size_gb() -> int:
 
 
 def _is_cloud_configured() -> bool:
-    """Return True iff a cloud provider is set AND its creds file exists.
-
-    Used by :func:`_resolve_delete_unsynced` to decide the auto-default,
-    and by :func:`_run_retention_prune` to short-circuit the cloud
-    check when there's no cloud anyway. Never raises.
-    """
-    try:
-        from config import CLOUD_PROVIDER_CREDS_PATH
-        from services.cloud_verification import cloud_settings
-        return bool(cloud_settings().provider) and os.path.isfile(
-            CLOUD_PROVIDER_CREDS_PATH
-        )
-    except Exception:  # noqa: BLE001
-        return False
+    """Report backup intent separately from connection health."""
+    from services.cloud_verification import cloud_settings
+    return bool(cloud_settings().provider)
 
 
 def _resolve_cloud_db_path() -> Optional[str]:
@@ -791,12 +760,16 @@ class _CloudProtection:
         self.destination = PruneDestination()
 
     @contextmanager
-    def verified(self, path):
+    def allowed(self, path):
+        from config import CLOUD_PROVIDER_CREDS_PATH
         from helpers.config_updater import config_update_lock
         from services.cloud_rclone_service import _credential_lock
 
         with _credential_lock, config_update_lock:
-            yield _is_synced_to_cloud(path, self.root, self.db, self.destination)
+            yield _resolve_delete_unsynced() or (
+                os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
+                and _is_synced_to_cloud(path, self.root, self.db, self.destination)
+            )
 
 
 def _delete_one_mp4(path: str, guard: archive_queue.CleanupGuard, archive_root: str,
@@ -806,8 +779,8 @@ def _delete_one_mp4(path: str, guard: archive_queue.CleanupGuard, archive_root: 
     from services.file_safety import safe_delete_archive_video, DeleteOutcome
 
     relative = os.path.relpath(path, archive_root)
-    with protection.verified(path) if protection else nullcontext(True) as verified:
-        if not verified:
+    with protection.allowed(path) if protection else nullcontext(True) as cloud_allows:
+        if not cloud_allows:
             return None
         try:
             with guard.allowed(relative) as allowed:
@@ -893,8 +866,7 @@ def _run_retention_prune(archive_root: str, db_path: str,
     cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
     delete_unsynced = _resolve_delete_unsynced()
     cloud_configured = _is_cloud_configured()
-    cloud_db_path = _resolve_cloud_db_path() if cloud_configured else None
-    protection = None if delete_unsynced else _CloudProtection(archive_root, cloud_db_path)
+    protection = _CloudProtection(archive_root, _resolve_cloud_db_path())
     summary: Dict[str, Any] = {
         'deleted_count': 0,
         'freed_bytes': 0,
@@ -1157,12 +1129,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
         _retention_running = True
 
     try:
-        delete_unsynced = _resolve_delete_unsynced()
-        cloud_configured = _is_cloud_configured()
-        cloud_db_path = (
-            _resolve_cloud_db_path() if cloud_configured else None
-        )
-        protection = None if delete_unsynced else _CloudProtection(archive_root, cloud_db_path)
+        protection = _CloudProtection(archive_root, _resolve_cloud_db_path())
 
         # Snapshot before. Walk the tree once so a 5000-clip archive
         # doesn't statvfs+walk twice.

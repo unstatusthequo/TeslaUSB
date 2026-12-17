@@ -16,32 +16,44 @@ class CloudSettings:
     remote_path: str
     delete_unsynced: bool | None
 
+    @property
+    def allow_unverified_cleanup(self) -> bool:
+        if self.delete_unsynced is None:
+            return self.provider == ""
+        return self.delete_unsynced
+
 
 def cloud_settings():
     """Use the same live destination for sync, verification and retention."""
     from config import CONFIG_YAML
     try:
-        path = Path(CONFIG_YAML)
-        info = path.stat()
-        return _read_settings(path, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        return parse_cloud_settings(Path(CONFIG_YAML).read_bytes().decode())
     except (OSError, ValueError, yaml.YAMLError):
         return CloudSettings("", "", False)
 
 
+class _CloudSettingsLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        # PyYAML otherwise lets a second key silently override protection.
+        seen = set()
+        for key, _ in node.value:
+            if key.value in ("cloud_archive", "provider", "remote_path", "delete_unsynced"):
+                if key.value in seen:
+                    raise ValueError("Duplicate cloud setting")
+                seen.add(key.value)
+        return super().construct_mapping(node, deep=deep)
+
+
 @lru_cache(maxsize=1)
-def _read_settings(path, inode, mtime, ctime):
-    return parse_cloud_settings(path.read_text())
-
-
 def parse_cloud_settings(text: str) -> CloudSettings:
-    config = yaml.safe_load(text)
-    if not isinstance(config, dict) or not isinstance(config.get("cloud_archive", {}), dict):
+    config = yaml.load(text, Loader=_CloudSettingsLoader)
+    if not isinstance(config, dict) or not isinstance(config.get("cloud_archive"), dict):
         raise ValueError("Invalid cloud settings")
-    cloud = config.get("cloud_archive", {})
-    provider = cloud.get("provider", "")
+    cloud = config["cloud_archive"]
+    provider = cloud.get("provider")
     remote_path = cloud.get("remote_path", "TeslaUSB")
     policy = cloud.get("delete_unsynced")
-    if not isinstance(provider, str) or not isinstance(remote_path, str):
+    if not isinstance(provider, str) or provider != provider.strip() or not isinstance(remote_path, str):
         raise ValueError("Invalid destination")
     return CloudSettings(provider, remote_path, None if policy is None else policy is True)
 

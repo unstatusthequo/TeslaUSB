@@ -1144,6 +1144,9 @@ class TestNoUSBGadgetCalls:
 
 
 def _make_cloud_db(tmp_path, monkeypatch):
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr("config.CLOUD_PROVIDER_CREDS_PATH", str(credentials))
     settings = tmp_path / "cloud.yaml"
     settings.write_text("cloud_archive: {provider: simulated}")
     monkeypatch.setattr("config.CONFIG_YAML", str(settings))
