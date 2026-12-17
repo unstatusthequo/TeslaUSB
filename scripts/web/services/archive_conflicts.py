@@ -1,4 +1,4 @@
-"""Owner review of unresolved local TeslaCam archive pairs."""
+"""Owner review of unresolved local TeslaCam archive jobs."""
 
 import errno
 import hashlib
@@ -48,16 +48,21 @@ def _manifest(conn, review, root):
         raise Stale
     relative = location[1]
     paths = tuple(os.path.join(m, 'TeslaCam', relative) for m in mounts)
-    if sorted(paths) != list(raw) or not relative or relative.startswith('.'):
-        raise Stale
     ids = dict(zip(raw, (review['first_id'], review['second_id'])))
-    jobs = [dict(conn.execute('SELECT * FROM archive_queue WHERE id=? AND source_path=?',
-                              (ids[path], path)).fetchone()) for path in paths]
+    if (raw[0] == raw[1]) != (review['first_id'] == review['second_id']):
+        raise Stale
+    if not ids.keys() <= set(paths) or not relative or relative.startswith('.'):
+        raise Stale
+    jobs = [dict(row) for row in conn.execute(
+        'SELECT * FROM archive_queue WHERE source_path IN (?,?) ORDER BY source_path=? DESC',
+        (*paths, paths[0]))]
+    if {job['source_path']: job['id'] for job in jobs} != ids:
+        raise Stale
     mirrors = [dict(row) for row in conn.execute("""
         SELECT * FROM pipeline_queue
          WHERE legacy_table='archive_queue' AND stage IN ('archive_pending','archive_done')
            AND (source_path IN (?,?) OR legacy_id IN (?,?)) ORDER BY id
-    """, (*paths, *[job['id'] for job in jobs]))]
+    """, (*paths, review['first_id'], review['second_id']))]
     hazard = conn.execute("""
         SELECT 1 FROM archive_mount_conflicts WHERE first_path=? AND second_path=?
     """, raw).fetchone() is not None
@@ -95,6 +100,10 @@ def _storage_id(manifest):
 
 
 def _covered(manifest):
+    if len(manifest['jobs']) == 1:
+        job, = manifest['jobs']
+        available = any(s['status'] == 'available' for s in manifest['files']['sources'])
+        return [job['id']] if job['status'] == 'pending' and available else []
     return [job['id'] for job, source in zip(manifest['jobs'], manifest['files']['sources'])
             if job['status'] == 'pending' and source['status'] == 'available']
 
@@ -103,9 +112,11 @@ def _case(token, manifest):
     files = manifest['files']
     sources = [{key: item[key] for key in ('alias', 'status', 'size')}
                for item in files['sources']]
-    jobs = [dict(id=job['id'], alias=src['alias'], status=job['status'],
+    aliases = {os.path.join(mount, 'TeslaCam', manifest['relative']): source['alias']
+               for mount, source in zip(archive_queue.recording_mounts(), sources)}
+    jobs = [dict(id=job['id'], alias=aliases[job['source_path']], status=job['status'],
                  size=job['expected_size'], mtime=job['expected_mtime'])
-            for job, src in zip(manifest['jobs'], sources)]
+            for job in manifest['jobs']]
     available = sum(s['status'] == 'available' for s in sources)
     recheck = preserve = False
     if not _ready(manifest):
@@ -139,8 +150,9 @@ def report(db_path, archive_root):
             try:
                 cases.append(_case(review['token'], _manifest(conn, review, archive_root)))
             except Stale:
-                jobs = [dict(id=review[key], alias='unknown', status='unavailable',
-                             size=None, mtime=None) for key in ('first_id', 'second_id')]
+                ids = dict.fromkeys((review['first_id'], review['second_id']))
+                jobs = [dict(id=job_id, alias='unknown', status='unavailable',
+                             size=None, mtime=None) for job_id in ids]
                 cases.append(dict(path='Unrecognized recording location', jobs=jobs,
                                   reason='The saved paths do not match the current recording mounts.',
                                   next_step='Check the mount configuration and refresh.',
@@ -219,17 +231,22 @@ def _validate_reservation(conn, root, revision, manifest):
         raise Stale
 
 
-def run_next(db_path, archive_root, checkpoint):
+def run_next(db_path, archive_root, checkpoint, progress=None):
     with closing(_reader(db_path)) as conn:
         request = conn.execute("""
             SELECT * FROM archive_decisions WHERE result IS NULL ORDER BY requested_at LIMIT 1
         """).fetchone()
         if request is None:
+            if progress:
+                progress.close()
             return None
         archive_worker._record_active('Archive review')
         if archive_worker._pause_event.is_set() or archive_worker._stop_event.is_set():
             return None
         revision = request['revision']
+        if progress and progress.revision != revision:
+            progress.close()
+            progress.revision = revision
         manifest = json.loads(request['manifest'])
         try:
             if checkpoint and any(j['id'] == checkpoint.row_id for j in manifest['jobs']):
@@ -243,16 +260,25 @@ def run_next(db_path, archive_root, checkpoint):
     directory = _storage_id(manifest)
     result = 'Evidence changed. Refresh and review the available versions.'
     if valid and request['action'] == 'preserve':
-        paths = tuple(job['source_path'] for job in manifest['jobs'])
+        paths = tuple(os.path.join(m, 'TeslaCam', manifest['relative'])
+                      for m in archive_queue.recording_mounts())
         try:
-            outputs = archive_versions.preserve(paths, archive_root, manifest['files'], directory)
+            if progress:
+                progress.worked = True
+            outputs = archive_versions.preserve(paths, archive_root, manifest['files'], directory, progress)
+        except archive_worker._CopyTimeBudgetExceeded:
+            return None
         except InterruptedError:
+            if progress:
+                progress.close()
             return None
         except OSError as error:
             result = ('Insufficient space. Check storage and try again.' if error.errno == errno.ENOSPC
                       else 'Preservation stopped. Check storage and refresh the evidence.')
             valid = False
 
+    if progress:
+        progress.close()
     recheck = None
     with archive_queue._atomic_archive_op(db_path, durable=True) as conn:
         if valid:

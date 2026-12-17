@@ -505,7 +505,12 @@ class CleanupGuard:
                 raise OSError('archive database changed during cleanup')
             # Saved mount roots can change. Match the full TeslaCam path literally.
             # A source conflict can commit before the worker records its review.
+            # Publication can survive a crash before the worker opens a review.
+            aliases = [os.path.join(m, 'TeslaCam', relative) for m in recording_mounts()]
             protected = self._conn.execute("""
+                SELECT 1 FROM archive_queue
+                 WHERE source_path IN (:recording, :edit) AND status IN ('claimed','pending')
+                UNION ALL
                 SELECT 1 FROM archive_decisions WHERE result IS NULL AND relative=:relative
                 UNION ALL
                 SELECT 1 FROM archive_reviews r
@@ -520,7 +525,8 @@ class CleanupGuard:
                    AND NOT EXISTS (SELECT 1 FROM archive_reviews r
                                     WHERE (r.first_path,r.second_path)=(c.first_path,c.second_path))
                 LIMIT 1
-            """, dict(relative=relative, suffix='/TeslaCam/' + relative)).fetchone()
+            """, dict(relative=relative, suffix='/TeslaCam/' + relative,
+                      recording=aliases[0], edit=aliases[1])).fetchone()
             yield protected is None
 
 
@@ -540,7 +546,7 @@ def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None, obse
     """Defer this claim without releasing another reader's newer claim."""
     identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
     refresh = (observed.st_size, observed.st_mtime) if observed else (None, None)
-    with _atomic_archive_op(db_path) as conn:
+    with _atomic_archive_op(db_path, durable=bool(reason)) as conn:
         released = conn.execute("""
             UPDATE archive_queue SET status='pending', claimed_by=NULL, claimed_at=NULL,
                    expected_size=COALESCE(?, expected_size), expected_mtime=COALESCE(?, expected_mtime)
@@ -548,14 +554,16 @@ def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None, obse
                AND status='claimed'
         """, (*refresh, *identity)).rowcount
         if released:
-            if reason and peer:
-                _record_review(conn, (row, peer), reason)
+            if reason:
+                # A single job occupies both slots. Cleanup and reservations use
+                # the same identity even before a second mount has ever existed.
+                _record_review(conn, (row, peer or row), reason)
             conn.execute("""
                 UPDATE pipeline_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
-                 WHERE legacy_id=? AND source_path=? AND (claimed_by IS NULL OR claimed_by IS ?)
+                 WHERE legacy_id=? AND source_path=? AND claimed_by IS ? AND claimed_at IS ?
                    AND legacy_table='archive_queue' AND stage='archive_pending'
                    AND status='in_progress'
-            """, identity[:3])
+            """, (*identity[:2], row.get('pipeline_claimed_by'), row.get('pipeline_claimed_at')))
 
 
 def _conflict_key(pair: tuple[dict, dict]) -> tuple[str, str]:
@@ -630,6 +638,55 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
     return True
 
 
+def _commit_copied(conn, completed, dest_path):
+    conn.execute("""
+        UPDATE archive_queue
+           SET status='copied', last_error=NULL, copied_at=?, dest_path=?, claimed_by=NULL, claimed_at=NULL
+         WHERE source_path IN (?, ?) AND status!='copied'
+    """, (_iso_now(), dest_path, *completed))
+    # A rescan can leave both stages. Keep the highest claim count for
+    # the same job, without adding attempts from stale or repeated mirrors.
+    conn.execute("""
+        INSERT INTO pipeline_queue
+            (source_path, dest_path, stage, status, priority, attempts, last_error,
+             enqueued_at, completed_at, payload_json, legacy_id, legacy_table)
+        SELECT a.source_path, a.dest_path, 'archive_done', 'done', a.priority,
+               COALESCE(MAX(p.attempts), a.attempts), a.last_error,
+               COALESCE(strftime('%s', a.enqueued_at) + 0, 0),
+               strftime('%s', a.copied_at) + 0,
+               json_object('expected_size', a.expected_size, 'expected_mtime', a.expected_mtime),
+               a.id, 'archive_queue'
+          FROM archive_queue AS a
+          LEFT JOIN pipeline_queue AS p
+            ON p.source_path=a.source_path AND p.legacy_id=a.id
+           AND p.legacy_table='archive_queue' AND p.stage IN ('archive_pending', 'archive_done')
+         WHERE a.source_path IN (?, ?)
+         GROUP BY a.id
+        ON CONFLICT(source_path, stage, legacy_table) DO UPDATE SET
+            legacy_id=excluded.legacy_id, status='done', dest_path=excluded.dest_path,
+            priority=excluded.priority, attempts=excluded.attempts, last_error=excluded.last_error,
+            enqueued_at=excluded.enqueued_at, completed_at=excluded.completed_at,
+            payload_json=excluded.payload_json, claimed_by=NULL, claimed_at=NULL, next_retry_at=NULL
+    """, completed)
+    conn.execute("""
+        DELETE FROM pipeline_queue
+         WHERE legacy_table='archive_queue' AND stage='archive_pending'
+           AND source_path IN (?, ?)
+    """, completed)
+    matched = conn.execute("""
+        SELECT COUNT(*) FROM archive_queue a JOIN pipeline_queue p
+          ON p.source_path=a.source_path AND p.legacy_id=a.id
+         AND p.legacy_table='archive_queue' AND p.stage='archive_done'
+         WHERE a.source_path IN (?, ?) AND a.status='copied' AND p.status='done'
+           AND a.dest_path=? AND p.dest_path=a.dest_path
+           AND NOT EXISTS (SELECT 1 FROM pipeline_queue pending
+                            WHERE pending.source_path=a.source_path AND pending.stage='archive_pending'
+                              AND pending.legacy_table='archive_queue')
+    """, (*completed, dest_path)).fetchone()[0]
+    if matched != len(set(completed)):
+        raise sqlite3.IntegrityError('archive completion did not reach both queues')
+
+
 def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
                         still_verified: Callable[[], bool], *,
                         finish_peer: bool, db_path: str) -> bool:
@@ -639,46 +696,13 @@ def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
         return False
     paths = current['source_path'], peer['source_path']
     completed = paths if finish_peer else (paths[0], paths[0])
-    with _atomic_archive_op(db_path) as conn:
+    with _atomic_archive_op(db_path, durable=True) as conn:
         if _mount_pair(conn, *paths) != pair:
             return False
         if not still_verified():
             return False
 
-        conn.execute("""
-            UPDATE archive_queue
-               SET status='copied', copied_at=?, dest_path=?, claimed_by=NULL, claimed_at=NULL
-             WHERE source_path IN (?, ?) AND status!='copied'
-        """, (_iso_now(), dest_path, *completed))
-        # A rescan can leave both stages. Keep the highest claim count for
-        # the same job, without adding attempts from stale or repeated mirrors.
-        conn.execute("""
-            INSERT INTO pipeline_queue
-                (source_path, dest_path, stage, status, priority, attempts, last_error,
-                 enqueued_at, completed_at, payload_json, legacy_id, legacy_table)
-            SELECT a.source_path, a.dest_path, 'archive_done', 'done', a.priority,
-                   COALESCE(MAX(p.attempts), a.attempts), a.last_error,
-                   COALESCE(strftime('%s', a.enqueued_at) + 0, 0),
-                   strftime('%s', a.copied_at) + 0,
-                   json_object('expected_size', a.expected_size, 'expected_mtime', a.expected_mtime),
-                   a.id, 'archive_queue'
-              FROM archive_queue AS a
-              LEFT JOIN pipeline_queue AS p
-                ON p.source_path=a.source_path AND p.legacy_id=a.id
-               AND p.legacy_table='archive_queue' AND p.stage IN ('archive_pending', 'archive_done')
-             WHERE a.source_path IN (?, ?)
-             GROUP BY a.id
-            ON CONFLICT(source_path, stage, legacy_table) DO UPDATE SET
-                legacy_id=excluded.legacy_id, status='done', dest_path=excluded.dest_path,
-                priority=excluded.priority, attempts=excluded.attempts, last_error=excluded.last_error,
-                enqueued_at=excluded.enqueued_at, completed_at=excluded.completed_at,
-                payload_json=excluded.payload_json, claimed_by=NULL, claimed_at=NULL, next_retry_at=NULL
-        """, completed)
-        conn.execute("""
-            DELETE FROM pipeline_queue
-             WHERE legacy_table='archive_queue' AND stage='archive_pending'
-               AND source_path IN (?, ?)
-        """, completed)
+        _commit_copied(conn, completed, dest_path)
         if not finish_peer and peer['status'] == 'pending':
             _record_review(conn, pair, 'The verified archive differs from the other queued version.')
         if finish_peer:
@@ -1652,61 +1676,47 @@ def claim_specific_pending(row_id: int, claimed_by: str, *,
     return claimed
 
 
-def mark_copied(row_id: int, dest_path: str, *,
-                db_path: Optional[str] = None) -> bool:
-    """Mark a claimed row as successfully copied.
-
-    Terminal transition. Sets ``status='copied'``, fills ``copied_at``
-    and ``dest_path``, and clears ``last_error``. Returns True iff a
-    row was updated (False on SQLite error or unknown id).
-    """
+def mark_copied(row_id: int, dest_path: str, *, db_path: Optional[str] = None,
+                claim: Optional[dict] = None,
+                still_verified: Optional[Callable[[], bool]] = None) -> bool:
+    """Commit the archive and its mirror together. Workers must supply their claim."""
     if not row_id:
         return False
-    db_path = _resolve_db_path(db_path)
-    copied_at = _iso_now()
-    # Wave 4 PR-B (review #191 Info #7): capture pipeline_queue's
-    # completed_at BEFORE the legacy UPDATE so the mirror reflects
-    # the moment the legacy commit happened, not the moment the
-    # mirror call finally runs (which can drift by tens of ms behind
-    # the legacy fsync).
-    completed_at = time.time()
-    conn = None
     try:
-        conn = _open_archive_conn(db_path)
-        cur = conn.execute(
-            """
-            UPDATE archive_queue
-               SET status = 'copied',
-                   copied_at = ?,
-                   dest_path = ?,
-                   last_error = NULL
-             WHERE id = ?
-            """,
-            (copied_at, dest_path, int(row_id)),
-        )
-        ok = cur.rowcount == 1
-        if ok:
-            _dual_write_pipeline_archive_state_by_id(
-                int(row_id),
-                new_stage='archive_done',
-                status='done',
-                completed_at=completed_at,
-                last_error='',
-                db_path=db_path,
-            )
-        return ok
-    except sqlite3.Error as e:
-        logger.warning("mark_copied failed for id=%s: %s", row_id, e)
+        with _atomic_archive_op(_resolve_db_path(db_path), durable=True) as conn:
+            row = conn.execute('SELECT * FROM archive_queue WHERE id=?', (row_id,)).fetchone()
+            if not row:
+                return False
+            path = row['source_path']
+            if claim is not None:
+                peer = other_mount_path(path, recording_mounts())
+                if (row['status'] != 'claimed' or any(row[k] != claim[k] for k in (
+                        'id', 'source_path', 'claimed_by', 'claimed_at', 'expected_size', 'expected_mtime'))
+                        or conn.execute('SELECT 1 FROM archive_queue WHERE source_path=?', (peer,)).fetchone()):
+                    return False
+                mirror = conn.execute("""
+                    SELECT * FROM pipeline_queue WHERE source_path=? AND stage='archive_pending'
+                      AND legacy_table='archive_queue'
+                """, (path,)).fetchone()
+                # Legacy rows can predate the mirror. The upsert below repairs
+                # that gap. A pipeline reader must still own its exact claim.
+                if mirror is None:
+                    if 'pipeline_claimed_at' in claim:
+                        return False
+                elif (mirror['legacy_id'] != row_id or mirror['status'] != 'in_progress'
+                      or mirror['claimed_by'] != claim.get('pipeline_claimed_by')
+                      or mirror['claimed_at'] != claim.get('pipeline_claimed_at')):
+                    return False
+                if still_verified is None or not still_verified():
+                    return False
+            _commit_copied(conn, (path, path), dest_path)
+        return True
+    except sqlite3.Error as error:
+        logger.warning("mark_copied failed for id=%s: %s", row_id, error)
         return False
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
 
 
-def mark_source_gone(row_id: int, *,
+def mark_source_gone(row_id: int, *, claim: Optional[dict] = None,
                      db_path: Optional[str] = None) -> bool:
     """Mark a row as ``source_gone``.
 
@@ -1742,8 +1752,10 @@ def mark_source_gone(row_id: int, *,
                    last_error = NULL
              WHERE id = ?
                AND status = 'claimed'
+               AND (? OR (source_path=? AND claimed_by IS ? AND claimed_at IS ?))
             """,
-            (int(row_id),),
+            (int(row_id), claim is None, (claim or {}).get('source_path'),
+             (claim or {}).get('claimed_by'), (claim or {}).get('claimed_at')),
         )
         ok = cur.rowcount == 1
         if ok:
@@ -1767,7 +1779,7 @@ def mark_source_gone(row_id: int, *,
                 pass
 
 
-def mark_skipped_stationary(row_id: int, *,
+def mark_skipped_stationary(row_id: int, *, claim: Optional[dict] = None,
                             db_path: Optional[str] = None) -> bool:
     """Mark a row as ``skipped_stationary``.
 
@@ -1807,8 +1819,10 @@ def mark_skipped_stationary(row_id: int, *,
                    last_error = NULL
              WHERE id = ?
                AND status = 'claimed'
+               AND (? OR (source_path=? AND claimed_by IS ? AND claimed_at IS ?))
             """,
-            (int(row_id),),
+            (int(row_id), claim is None, (claim or {}).get('source_path'),
+             (claim or {}).get('claimed_by'), (claim or {}).get('claimed_at')),
         )
         ok = cur.rowcount == 1
         if ok:

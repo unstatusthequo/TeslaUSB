@@ -18,14 +18,14 @@ Drains the ``archive_queue`` table one file at a time. For each row:
    ``TeslaCam/<sub>/<file>`` layout.
 5. Stage the copy under ``.staging``. One partial can survive across
    claims while this worker runs. Sync and validate the complete file
-   before publishing it with ``os.replace``.
+   before linking it into an empty destination. Verify any existing copy.
 6. On success, mark the row ``copied`` and enqueue the **destination**
    path into ``indexing_queue`` via
    ``indexing_queue_service.enqueue_for_indexing`` so the indexer
    picks it up next.
 7. Failure handling:
    * A missing drive defers the claim. A missing clip on an available
-     drive becomes ``source_gone``. A copy that yields
+     drive with no archive becomes ``source_gone``. A copy that yields
      returns to ``pending`` without penalty. If the checkpoint is
      missing or stale, the next copy starts at byte zero.
    * Any other ``OSError`` / ``shutil.Error`` / ``sqlite3.Error`` →
@@ -73,7 +73,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Container, Deque, Dict, NamedTuple, Optional, Tuple
 
@@ -988,6 +988,7 @@ class _CopyState:
     def __init__(self):
         self.deferred: dict[str, None] = {}
         self.checkpoint: Optional[_Checkpoint] = None
+        self.comparison = None
         self.pause_due = 0.0
         self.opaque = None
 
@@ -1001,6 +1002,7 @@ class _CopyState:
 
     def discard(self) -> None:
         self.discard_opaque()
+        self.comparison = None
         if self.checkpoint:
             _remove_partial(self.checkpoint.partial)
             self.checkpoint = None
@@ -1040,19 +1042,12 @@ def _atomic_copy(source_path: str, dest_path: str,
                  resume: Optional[_Checkpoint] = None,
                  verified_source: Optional[_FileStamp] = None,
                  now_fn: Callable[[], float] = time.monotonic,
-                 sleep_fn: Callable[[float], None] = time.sleep) -> int:
-    """Copy ``source_path`` → ``dest_path`` atomically. Returns size.
+                 sleep_fn: Callable[[float], None] = time.sleep) -> _FileStamp:
+    """Copy ``source_path`` → ``dest_path`` without replacement. Return the published identity.
 
-    Pattern (Phase H, issue #184 Wave 3): write to a uniquely-named
-    ``.partial`` file inside ``staging_root`` (a single ``.staging``
-    directory under the archive root), fsync, then ``os.replace``
-    into the final destination. The staging dir lives on the same
-    filesystem as the destination so the rename is atomic.
-
-    When ``staging_root`` is ``None`` (back-compat for direct test
-    callers), partials still go to ``dest_path + '.partial'`` — the
-    old in-tree pattern. Production callers always pass
-    ``staging_root`` so partials never appear in the archive tree.
+    Stage on the archive filesystem. A hard link publishes the validated inode
+    only if the destination is absent, even when another writer wins the race.
+    Direct callers without a staging root use a sibling partial.
 
     Verifies the rendered size matches the source's stat() size; any
     mismatch raises ``OSError`` so the caller bumps attempts.
@@ -1088,12 +1083,6 @@ def _atomic_copy(source_path: str, dest_path: str,
     if parent:
         os.makedirs(parent, exist_ok=True)
     if staging_root:
-        # Phase H: stage the .partial under <archive_root>/.staging/
-        # using a hash-prefixed basename so two simultaneous copies
-        # of the same destination (legacy migration scenarios) cannot
-        # collide. Must be on the same filesystem as ``dest_path`` for
-        # ``os.replace`` to be atomic; ``staging_root`` is always a
-        # subdir of the archive root so this holds.
         os.makedirs(staging_root, exist_ok=True)
         if not stat.S_ISDIR(os.lstat(staging_root).st_mode):
             raise NotADirectoryError(staging_root)
@@ -1161,64 +1150,60 @@ def _atomic_copy(source_path: str, dest_path: str,
             save_progress = (yielding and state is not None
                              and (_stop_event.is_set()
                                   or state.oldest() in (None, job_path or source_path)))
-            if not yielding or (save_progress and elapsed < budget):
-                try:
-                    os.fsync(dst.fileno())
-                except OSError as e:
-                    if verified_source is not None or e.errno not in (errno.EINVAL, errno.ENOTSUP):
-                        raise
+            if save_progress and elapsed < budget:
+                os.fsync(dst.fileno())
             staged = _stamp(os.fstat(dst.fileno()))
             if staged.size != written or _stamp(os.fstat(src.fileno())) != source:
                 raise _CopyDeferred("file changed during copy")
-        if _stamp(os.lstat(source_path)) != source or _stamp(os.lstat(partial)) != staged:
-            raise _CopyDeferred("file replaced during copy")
-        if yielding:
-            if save_progress:
-                state.checkpoint = _Checkpoint(
-                    row_id, source_path, dest_path, partial, source, staged,
+            if _stamp(os.lstat(source_path)) != source or _stamp(os.lstat(partial)) != staged:
+                raise _CopyDeferred("file replaced during copy")
+            if yielding:
+                if save_progress:
+                    state.checkpoint = _Checkpoint(
+                        row_id, source_path, dest_path, partial, source, staged,
+                    )
+                raise _CopyTimeBudgetExceeded(
+                    f"yielding within {time_budget_seconds:.1f}s budget "
+                    f"after {written}/{expected} bytes"
                 )
-            raise _CopyTimeBudgetExceeded(
-                f"yielding within {time_budget_seconds:.1f}s budget "
-                f"after {written}/{expected} bytes"
-            )
-        if written != expected:
-            raise OSError(
-                f"size mismatch: wrote {written}, expected {expected}"
-            )
-        # Phase 2.4 — verify the copied destination is a complete MP4
-        # (has both ftyp and moov atoms). A "successful" size-matching
-        # copy of an unplayable file is worse than a failed copy: the
-        # bad file looks complete, gets indexed (with errors), shows
-        # up in the UI, and refuses to play. Only run on .mp4 files
-        # so .ts segments and other non-MP4 archives are unaffected.
-        if dest_path.lower().endswith('.mp4'):
-            if not _verify_destination_complete(partial):
-                raise _CopyMoovIncomplete(
-                    f"destination MP4 missing moov or mdat box — "
-                    f"source may still be writing: {source_path}"
+            if written != expected:
+                raise OSError(
+                    f"size mismatch: wrote {written}, expected {expected}"
                 )
-        if _stamp(os.lstat(source_path)) != source or _stamp(os.lstat(partial)) != staged:
-            raise _CopyDeferred("file replaced during validation")
-        try:
-            shutil.copystat(source_path, partial, follow_symlinks=False)
-        except OSError:
-            pass
-        # copystat changes both timestamps. Check the file identity again.
-        final = _stamp(os.lstat(partial))
-        if (final.device != staged.device or final.inode != staged.inode
-                or final.size != staged.size or _stamp(os.lstat(source_path)) != source):
-            raise _CopyDeferred("file replaced before promotion")
-        if verified_source is not None:
+            if dest_path.lower().endswith('.mp4') and not _verify_destination_complete(partial):
+                raise _CopyMoovIncomplete(f"destination MP4 missing moov or mdat box: {source_path}")
+            info = os.fstat(src.fileno())
+            fd = dst.fileno()
+            if _stamp(info) != source or _stamp(os.fstat(fd)) != staged:
+                raise _CopyDeferred('file changed during validation')
+            # Sync metadata on the writing descriptor so writeback errors are visible.
+            os.fchmod(fd, stat.S_IMODE(info.st_mode))
+            os.utime(fd, ns=(info.st_atime_ns, source.mtime_ns))
+            final = _stamp(os.fstat(fd))
+            os.fsync(fd)
+            if (final.mtime_ns != source.mtime_ns or final.size != written
+                    or _stamp(os.lstat(partial)) != final or _stamp(os.lstat(source_path)) != source):
+                raise _CopyDeferred('file changed before publication')
+
+            root = os.path.dirname(staging_root) if staging_root else parent
+            _link_archive(fd, dest_path, root)
+            owned = False
             try:
-                os.link(partial, dest_path)
-            except FileExistsError as e:
-                raise _CopyDeferred("archive appeared during copy") from e
-            _remove_partial(partial)
-        else:
-            os.replace(partial, dest_path)
-        return written
+                linked = os.fstat(fd)
+                if not os.path.samestat(linked, os.lstat(partial)) or linked.st_nlink != 2:
+                    raise _CopyDeferred('staged name changed during publication')
+                os.unlink(partial)
+                published = _stamp(os.fstat(fd))
+                if published != final._replace(ctime_ns=published.ctime_ns):
+                    raise _CopyDeferred('archive changed during publication')
+                _sync_publication(dest_path, root, staging_root)
+                if _stamp(os.lstat(dest_path)) != published or _stamp(os.lstat(source_path)) != source:
+                    raise _CopyDeferred('file changed after publication')
+                return published
+            except OSError as error:
+                raise _CopyDeferred('archive publication needs verification') from error
     except Exception:
-        if resume and verified_source is not None and state.checkpoint is None:
+        if owned and resume and verified_source is not None and state.checkpoint is None:
             try:
                 _preserve_partial_copies(os.path.dirname(staging_root),
                                          staged_name=os.path.basename(partial))
@@ -2088,17 +2073,36 @@ def _drive_unavailable(source_path):
     return drive is not None and not drive.is_dir()
 
 
-def _check_recording_source(row_id, job_path, source_path, db_path, state, *, missing):
-    if source_path is None or _drive_unavailable(source_path):
-        archive_queue.release_claim(row_id, db_path=db_path)
-        if state:
-            state.deferred[job_path] = None
-        _set_state(source_unavailable=True)
-        return 'pending'
-    _set_state(source_unavailable=False)
+def _defer_claim(row, db_path, state, reason=None):
+    archive_queue.release_mount_claim(row, db_path=db_path, reason=reason)
+    if state:
+        state.deferred[row['source_path']] = None
+    return 'pending'
+
+
+def _archive_may_exist(path: str) -> bool:
+    """Only a missing name rules out a previous publication."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _check_recording_source(row, source_path, dest_path, db_path, state, *, missing):
+    unavailable = _drive_unavailable(source_path)
+    _set_state(source_unavailable=unavailable)
+    if unavailable:
+        return _defer_claim(row, db_path, state)
     if missing:
-        archive_queue.mark_source_gone(row_id, db_path=db_path)
-        return 'source_gone'
+        if _archive_may_exist(dest_path):
+            return _defer_claim(row, db_path, state,
+                                'The source is missing. The existing archive identity is unverified.')
+        if archive_queue.mark_source_gone(row['id'], db_path=db_path, claim=row):
+            return 'source_gone'
+        return 'pending'
     return None
 
 
@@ -2133,20 +2137,43 @@ def _check_destination_path(dest, root):
         raise _SourceConflict('unexpected archive symlink or path')
 
 
-def _sync_archive_directories(dest, root):
-    directory = os.path.dirname(os.path.abspath(dest))
-    root = os.path.abspath(root)
-    while True:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _link_archive(fd, dest, root):
+    from services import archive_versions
+
+    _check_destination_path(dest, root)
+    with ExitStack() as stack:
+        parent = archive_versions._directory(stack, os.path.dirname(os.path.abspath(dest)))
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if directory == root:
-            return
-        if directory == os.path.dirname(directory):
+            # linkat follows this procfs descriptor even if the staging name moves.
+            os.link(f'/proc/self/fd/{fd}', os.path.basename(dest), dst_dir_fd=parent)
+        except FileExistsError as error:
+            raise _CopyDeferred('archive appeared during copy') from error
+
+
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_publication(dest, root, staging):
+    if staging:
+        try:
+            _sync_directory(staging)
+        except FileNotFoundError:
+            # A pre-existing archive may have no staging directory.
+            pass
+    directory = Path(dest).absolute().parent
+    root = Path(root).absolute()
+    while directory != root:
+        if directory == directory.parent:
             raise _SourceConflict('destination outside archive')
-        directory = os.path.dirname(directory)
+        _sync_directory(directory)
+        directory = directory.parent
+    _sync_directory(root)
+    _sync_directory(root.parent)
 
 
 def _verify_existing_archive(source, dest, root, *, expected=None, policy=None):
@@ -2156,20 +2183,48 @@ def _verify_existing_archive(source, dest, root, *, expected=None, policy=None):
         archive_versions.verify_playable(source, dest, stamp, expected, policy)
     elif not _same_clip_bytes(source, dest):
         return None
-    if dest.lower().endswith('.mp4') and not _verify_destination_complete(dest):
-        return None
     with open(dest, 'rb', opener=_open_nofollow) as existing:
-        if _stamp(os.fstat(existing.fileno())) != stamp:
+        fd = existing.fileno()
+        if _stamp(os.fstat(fd)) != stamp:
+            raise _CopyDeferred('archive changed after comparison')
+        if dest.lower().endswith('.mp4') and not _verify_destination_complete(f'/proc/self/fd/{fd}'):
             return None
-        os.fsync(existing.fileno())
-    _sync_archive_directories(dest, root)
+        os.fsync(fd)
+    _sync_publication(dest, root, _staging_root(root))
     _check_destination_path(dest, root)
     return stamp
 
 
+def _compare_archive(row, source, dest, root, expected, state, comparison, **limits):
+    """Resume only the verified prefix of the same two open-file identities."""
+    from services import archive_versions
+
+    _check_destination_path(dest, root)
+    stamp = _stamp(os.lstat(dest))
+    key = row['id'], source, expected, dest, stamp
+    prior = comparison[1] if comparison and comparison[0] == key else None
+    policy = archive_versions.CopySlice(root, prior=prior, **limits)
+    try:
+        verified = _verify_existing_archive(source, dest, root, expected=expected, policy=policy)
+    except archive_versions.DifferentBytes:
+        verified = None
+    except _CopyTimeBudgetExceeded:
+        if state and state.oldest() in (None, row['source_path']):
+            state.comparison = key, policy
+            state.pause_due = policy.pause_due
+        raise
+    if (_stamp(os.lstat(source)) != expected or _stamp(os.lstat(dest)) != stamp
+            or _drive_unavailable(source)):
+        raise _CopyDeferred('source or destination changed during comparison')
+    if verified is None:
+        raise _SourceConflict('The existing archive differs or is not a complete recording.')
+    return verified
+
+
 class _MountPairCopy:
-    def __init__(self, jobs: tuple[dict, dict], db_path: str, archive_root: str,
+    def __init__(self, claim: dict, jobs: tuple[dict, dict], db_path: str, archive_root: str,
                  source_path: str, dest_path: str):
+        self.claim = claim
         self.jobs = jobs
         self.db_path = db_path
         self.archive_root = archive_root
@@ -2195,7 +2250,7 @@ class _MountPairCopy:
             explanation = 'A mounted clip or archive file went missing during verification.'
         elif isinstance(reason, _SourceConflict):
             explanation = str(reason).capitalize().rstrip('.') + '.'
-        archive_queue.release_mount_claim(current, db_path=self.db_path, peer=peer,
+        archive_queue.release_mount_claim(self.claim, db_path=self.db_path, peer=peer,
                                           reason=explanation)
         if state:
             state.deferred[current['source_path']] = None
@@ -2305,6 +2360,10 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     """
     row_id = int(row['id'])
     job_path = row['source_path']
+    comparison = None
+    if state and state.comparison and state.comparison[0][0] == row_id:
+        # Only a fresh yield can reserve another turn for this comparison.
+        comparison, state.comparison = state.comparison, None
     try:
         jobs = archive_queue.get_mount_pair(row, db_path=db_path)
     except archive_queue.MountClaimLost:
@@ -2316,23 +2375,18 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         if os.path.ismount(job_mount):
             source_path = job_path
     if source_path is None:
-        if jobs:
-            archive_queue.release_mount_claim(jobs[0], db_path=db_path)
-            if state:
-                state.deferred[job_path] = None
-            _set_state(source_unavailable=True)
-            return 'pending'
-        return _check_recording_source(row_id, job_path, None, db_path, state, missing=False)
+        _set_state(source_unavailable=True)
+        return _defer_claim(row, db_path, state)
 
     try:
         dest_path = compute_dest_path(source_path, archive_root, teslacam_root)
     except ValueError as e:
         archive_queue.mark_failed(
-            row_id, f"compute_dest: {e!r}", max_attempts=max_attempts, db_path=db_path,
+            row_id, f"compute_dest: {e!r}", claim=row, max_attempts=max_attempts, db_path=db_path,
         )
         return 'error'
 
-    pair = _MountPairCopy(jobs, db_path, archive_root, source_path, dest_path) if jobs else None
+    pair = _MountPairCopy(row, jobs, db_path, archive_root, source_path, dest_path) if jobs else None
     if jobs and jobs[1]['status'] == 'preserved':
         return pair.defer(state, _SourceConflict('The other version was preserved. Review this source separately.'))
     if jobs and (jobs[1]['status'] == 'claimed' or any(job['foreign_claim'] for job in jobs)):
@@ -2342,12 +2396,10 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if checkpoint and checkpoint.dest_path == dest_path and checkpoint.row_id != row_id:
         if pair:
             return pair.defer(state, 'the other job owns a suspended copy')
-        archive_queue.release_claim(row_id, db_path=db_path)
-        state.deferred[job_path] = None
-        return 'pending'
+        return _defer_claim(row, db_path, state)
 
     if checkpoint and checkpoint.row_id == row_id and checkpoint.source_path != source_path:
-        outcome = _check_recording_source(row_id, job_path, source_path, db_path, state, missing=False)
+        outcome = _check_recording_source(row, source_path, dest_path, db_path, state, missing=False)
         if outcome:
             return outcome
         try:
@@ -2356,9 +2408,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             if pair:
                 return pair.defer(state, e)
             logger.warning("archive_worker: could not preserve %s: %s", checkpoint.partial, e)
-            archive_queue.release_claim(row_id, db_path=db_path)
-            state.deferred[job_path] = None
-            return 'pending'
+            return _defer_claim(row, db_path, state)
         checkpoint = None
 
     try:
@@ -2366,13 +2416,15 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     except OSError as e:
         if pair and _drive_unavailable(source_path):
             return pair.defer(state, e)
+        if not pair and (_drive_unavailable(source_path) or _archive_may_exist(dest_path)):
+            return _defer_claim(row, db_path, state)
         if pair and checkpoint and checkpoint.row_id == row_id:
             try:
                 _preserve_checkpoint(state, archive_root)
             except OSError as error:
                 return pair.defer(state, error)
         return archive_queue.mark_failed(
-            row_id, f"stat: {e!r}", max_attempts=max_attempts, db_path=db_path,
+            row_id, f"stat: {e!r}", claim=row, max_attempts=max_attempts, db_path=db_path,
         )
     if pair and checkpoint and checkpoint.row_id == row_id:
         try:
@@ -2396,7 +2448,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 or all(map(os.path.ismount, archive_queue.recording_mounts()))
                 or archive_queue.mount_conflict(jobs, db_path=db_path)):
             return pair.defer(state, _SourceConflict('cannot confirm which queued source is missing'))
-    outcome = _check_recording_source(row_id, job_path, source_path, db_path, state, missing=st is None)
+    outcome = _check_recording_source(row, source_path, dest_path, db_path, state, missing=st is None)
     if outcome:
         return outcome
     age = now_fn() - st.st_mtime
@@ -2429,19 +2481,13 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         if pair is None and state and state.oldest() == job_path:
             state.discard()
         # Update the snapshot so the next pick uses fresh values.
-        if pair is not None:
-            archive_queue.release_mount_claim(jobs[0], db_path=db_path)
-        else:
-            archive_queue.release_claim(
-                row_id, expected_size=st.st_size, expected_mtime=st.st_mtime,
-                db_path=db_path,
-            )
+        archive_queue.release_mount_claim(row, db_path=db_path, observed=None if pair else st)
         return 'pending'
 
     if pair:
         try:
             pair.prepare(st)
-            if os.path.lexists(dest_path):
+            if _archive_may_exist(dest_path):
                 if checkpoint and checkpoint.row_id == row_id:
                     _preserve_checkpoint(state, archive_root)
                 if not pair.current_matches:
@@ -2464,6 +2510,11 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     except OSError as error:
         if pair:
             return pair.defer(state, error)
+        if _drive_unavailable(source_path):
+            _set_state(source_unavailable=True)
+            return _defer_claim(row, db_path, state)
+        if _archive_may_exist(dest_path):
+            return _defer_claim(row, db_path, state)
         return archive_opaque.defer(row, db_path, state, max_attempts, error)
     if opaque:
         if pair:
@@ -2477,12 +2528,15 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             if state:
                 state.deferred[job_path] = None
             return 'pending'
-    elif _is_recent_clips_priority(row):
+    elif _is_recent_clips_priority(row) and not _archive_may_exist(dest_path):
         gps_signal = _clip_has_gps_signal(source_path)
         if gps_signal is False:
             if pair and not pair.current_matches:
                 return pair.defer(state, _SourceConflict('the mounted clip differs from the queued version'))
-            archive_queue.mark_skipped_stationary(row_id, db_path=db_path)
+            if _archive_may_exist(dest_path):
+                return _defer_claim(row, db_path, state)
+            if not archive_queue.mark_skipped_stationary(row_id, db_path=db_path, claim=row):
+                return 'pending'
             logger.info(
                 "archive_worker: skipped stationary RecentClips %s "
                 "(no GPS-bearing SEI in first %d KB / %d msgs)",
@@ -2495,9 +2549,14 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # gps_signal None → couldn't decide, fall through to copy
         # (data-preservation default).
 
-    resume = state.resume(row_id, source_path, dest_path, st) if state else None
     protect_mp4 = not pair and not opaque and row.get('opaque_seen')
-    existing = protect_mp4 and os.path.lexists(dest_path)
+    existing = not pair and not opaque and _archive_may_exist(dest_path)
+    if existing and checkpoint and checkpoint.row_id == row_id:
+        try:
+            _preserve_checkpoint(state, archive_root)
+        except OSError:
+            return _defer_claim(row, db_path, state)
+    resume = state.resume(row_id, source_path, dest_path, st) if state else None
     remaining = 0 if opaque or existing else st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
     disk_verdict = _check_disk_space_guard(archive_root, remaining)
@@ -2510,19 +2569,16 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if disk_verdict == 'insufficient':
         if pair:
             return pair.defer(state, 'insufficient space for the copy')
-        if state:
-            if resume:
-                state.discard()
-            state.deferred[job_path] = None
-        archive_queue.release_claim(row_id, db_path=db_path)
-        return 'pending'
+        if resume:
+            state.discard()
+        return _defer_claim(row, db_path, state)
     if disk_verdict == 'critical':
         if state and pair is None:
             state.discard()
         if pair:
             pair.defer(state, 'archive filesystem is critically low on space')
         else:
-            archive_queue.release_claim(row_id, db_path=db_path)
+            archive_queue.release_mount_claim(row, db_path=db_path)
         _disk_space_pause_until = (
             now_fn() + _resolve_disk_space_pause_seconds()
         )
@@ -2550,44 +2606,39 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             budget=time_budget_seconds,
         )
 
+    if existing and not protect_mp4:
+        try:
+            output = _compare_archive(
+                row, source_path, dest_path, archive_root, _stamp(st), state, comparison,
+                chunk_size=chunk_size, pause=chunk_pause_seconds, load=load_pause_threshold,
+                budget=time_budget_seconds,
+            )
+        except _SourceConflict as error:
+            return _defer_claim(row, db_path, state, str(error))
+        except OSError as error:
+            logger.debug('Archive comparison deferred: %s', error)
+            return _defer_claim(row, db_path, state)
+
     try:
-        # Issue #109 — derive adaptive throttling values from current
-        # SD-card fullness. ``shutil.disk_usage`` is one syscall; cheap
-        # to do once per file. At 80%+ we raise the always-apply flag;
-        # at 95%+ we both raise the flag AND double the chunk pause.
-        # The forwarded ``load_pause_threshold`` is also lowered so
-        # later iterations of the worker loop (which re-reads it
-        # per iteration) pause sooner — but inside _atomic_copy the
-        # always-apply chunk pause supersedes the load-gated path.
-        _fullness = _disk_fullness_pct(archive_root)
-        _adaptive_load = _adaptive_load_threshold(
-            load_pause_threshold, _fullness,
-        )
-        _adaptive_pause, _pause_always = _adaptive_chunk_pause(
-            chunk_pause_seconds, _fullness,
-        )
-        retry = state and state.oldest() == job_path
-        if (not retry and _pause_always and time_budget_seconds > 0
-                and chunk_size > 0 and st.st_size > 0):
-            pauses_before_last_chunk = (st.st_size - 1) // chunk_size
-            if pauses_before_last_chunk * _adaptive_pause >= time_budget_seconds:
-                raise _CopyTimeBudgetExceeded(
-                    f"{pauses_before_last_chunk} mandatory pauses of {_adaptive_pause}s "
-                    f"exhaust the {time_budget_seconds}s copy budget"
-                )
-        if protect_mp4:
-            _check_destination_path(dest_path, archive_root)
         if not existing:
-            verified_source = _stamp(st) if protect_mp4 else (pair.source if pair else None)
-            _atomic_copy(
+            fullness = _disk_fullness_pct(archive_root)
+            load = _adaptive_load_threshold(load_pause_threshold, fullness)
+            pause, always = _adaptive_chunk_pause(chunk_pause_seconds, fullness)
+            retry = state and state.oldest() == job_path
+            if not retry and always and time_budget_seconds > 0 and chunk_size > 0 and st.st_size:
+                pauses = (st.st_size - 1) // chunk_size
+                if pauses * pause >= time_budget_seconds:
+                    raise _CopyTimeBudgetExceeded(
+                        f"{pauses} mandatory pauses of {pause}s exhaust the {time_budget_seconds}s copy budget"
+                    )
+            _check_destination_path(dest_path, archive_root)
+            output = _atomic_copy(
                 source_path, dest_path, chunk_size,
-                load_pause_threshold=_adaptive_load,
-                chunk_pause_seconds=_adaptive_pause,
-                chunk_pause_always=_pause_always,
+                load_pause_threshold=load, chunk_pause_seconds=pause, chunk_pause_always=always,
                 time_budget_seconds=time_budget_seconds,
                 staging_root=_staging_root(archive_root),
                 state=state, row_id=row_id, job_path=job_path, resume=resume,
-                verified_source=verified_source,
+                verified_source=_stamp(st),
             )
         if protect_mp4:
             if not existing and time_budget_seconds > 0:
@@ -2606,11 +2657,10 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             return pair.defer(state, e)
         if ((e.filename is not None and e.filename != source_path)
                 or (state and _safe_stat(source_path) is not None)):
-            archive_queue.release_claim(row_id, db_path=db_path)
-            return 'pending'
+            return _defer_claim(row, db_path, state)
         # Tesla rotated the source between stat() and open() — normal,
         # not retryable.
-        return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
+        return _check_recording_source(row, source_path, dest_path, db_path, state, missing=True)
     except _CopyDeferred as e:
         if protect_mp4:
             return archive_opaque.defer(row, db_path, state, max_attempts, e)
@@ -2628,10 +2678,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             "archive_worker: deferring %s until the next retry round (%s)",
             source_path, e,
         )
-        archive_queue.release_claim(row_id, db_path=db_path)
-        if state:
-            state.deferred[job_path] = None
-        return 'pending'
+        return _defer_claim(row, db_path, state)
     except _CopyMoovIncomplete as e:
         # Tesla writes RecentClips in ~60-second segments and only
         # appends the moov atom when it closes the file. A copy
@@ -2666,7 +2713,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             new_status = archive_queue.mark_failed(
                 row_id,
                 f"copy: moov-incomplete after {defer_count} defers: {e!r}",
-                max_attempts=max_attempts, db_path=db_path, claim=row if protect_mp4 else None,
+                max_attempts=max_attempts, db_path=db_path, claim=row,
             )
             if new_status == 'dead_letter':
                 row_for_sidecar = dict(row)
@@ -2693,22 +2740,19 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         st = _safe_stat(source_path)
         if st is None:
             _reset_moov_defer_count(job_path)
-            return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
-        if protect_mp4:
-            archive_queue.release_mount_claim(row, db_path=db_path, observed=st)
-        elif pair:
-            archive_queue.release_mount_claim(jobs[0], db_path=db_path)
-        else:
-            archive_queue.release_claim(
-                row_id, expected_size=st.st_size, expected_mtime=st.st_mtime,
-                db_path=db_path,
-            )
+            return _check_recording_source(row, source_path, dest_path, db_path, state, missing=True)
+        archive_queue.release_mount_claim(row, db_path=db_path, observed=None if pair else st)
         return 'pending'
     except (OSError, shutil.Error) as e:
+        if _drive_unavailable(source_path):
+            _set_state(source_unavailable=True)
+            return _defer_claim(row, db_path, state)
         if protect_mp4:
             return archive_opaque.defer(row, db_path, state, max_attempts, e)
+        if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EINTR) or _archive_may_exist(dest_path):
+            return _defer_claim(row, db_path, state)
         new_status = archive_queue.mark_failed(
-            row_id, f"copy: {e!r}",
+            row_id, f"copy: {e!r}", claim=row,
             max_attempts=max_attempts, db_path=db_path,
         )
         if new_status == 'dead_letter':
@@ -2728,15 +2772,26 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if pair:
         try:
             if not pair.current_matches:
-                _sync_archive_directories(dest_path, archive_root)
-                _enqueue_indexed(dest_path, db_path)
                 return pair.defer(state, _SourceConflict('archived the mounted clip, but the queued version differs'))
             if not pair.complete():
                 return pair.defer(state, _SourceConflict('source, archive or queue changed during copy'))
         except (OSError, sqlite3.Error) as error:
             return pair.defer(state, error)
     elif not protect_mp4:
-        archive_queue.mark_copied(row_id, dest_path, db_path=db_path)
+        def unchanged():
+            _check_destination_path(dest_path, archive_root)
+            return (not _drive_unavailable(source_path)
+                    and _stamp(os.lstat(source_path)) == _stamp(st)
+                    and _stamp(os.lstat(dest_path)) == output)
+
+        try:
+            committed = archive_queue.mark_copied(
+                row_id, dest_path, db_path=db_path, claim=row, still_verified=unchanged,
+            )
+        except (OSError, sqlite3.Error):
+            committed = False
+        if not committed:
+            return _defer_claim(row, db_path, state)
     # Issue #197: while the just-copied file's pages are still hot
     # in the kernel page cache, parse SEI + mvhd inline and write
     # a sidecar JSON. The indexer's later pass reads the sidecar
@@ -3128,6 +3183,8 @@ def _claim_via_pipeline_reader(
         # Authoritative legacy_row fields override the adapted
         # snapshot for diagnostic correctness (claimed_at/by are
         # what the DB actually persisted).
+        adapted['pipeline_claimed_by'] = pipeline_row['claimed_by']
+        adapted['pipeline_claimed_at'] = pipeline_row['claimed_at']
         adapted['opaque_seen'] = legacy_row.get('opaque_seen')
         adapted['claimed_at'] = legacy_row.get('claimed_at')
         adapted['claimed_by'] = legacy_row.get('claimed_by')
@@ -3171,6 +3228,9 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         load_pause_threshold, load_pause_seconds, \
         chunk_pause_seconds, time_budget_seconds = _read_config_or_defaults()
 
+    from services import archive_conflicts, archive_versions
+    review = archive_versions.Preservation(chunk_size=chunk_size, pause=chunk_pause_seconds,
+                                           load=load_pause_threshold, budget=time_budget_seconds)
     retry_at: Optional[float] = None
     retry: Optional[str] = None
     while not _stop_event.is_set():
@@ -3281,10 +3341,13 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         new_status: Optional[str] = None
         claim_failed = False
         try:
-            if not retry:
-                from services import archive_conflicts
+            # Give ordinary claims a turn between bounded preservation slices.
+            check_review = not retry and not review.worked
+            review.worked = False
+            review.pause_due = 0
+            if check_review:
                 try:
-                    requested = archive_conflicts.run_next(db_path, archive_root, state.checkpoint)
+                    requested = archive_conflicts.run_next(db_path, archive_root, state.checkpoint, review)
                     if requested:
                         exclude = _OtherPaths(requested)
                         state.deferred.pop(requested, None)
@@ -3310,7 +3373,9 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
             # ``peek_top_n_paths_for_stage`` yet — would need a new
             # ``archive_queue.peek_next_for_worker`` helper. Track
             # via the relevant sub-PR (see issue body's Wave 4 plan).
-            if _use_pipeline_reader_enabled():
+            if review.worked:
+                new_status = 'pending'
+            elif _use_pipeline_reader_enabled():
                 try:
                     row = _claim_via_pipeline_reader(
                         worker_id, db_path, exclude=exclude,
@@ -3382,9 +3447,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                 # If pause arrived between claim and process, release
                 # the claim cleanly without burning an attempt.
                 if _pause_event.is_set():
-                    archive_queue.release_claim(
-                        int(row['id']), db_path=db_path,
-                    )
+                    archive_queue.release_mount_claim(row, db_path=db_path)
                     new_status = 'pending'
                 else:
                     _record_active(row['source_path'])
@@ -3411,9 +3474,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                             "releasing claim", row.get('source_path'),
                         )
                         try:
-                            archive_queue.release_claim(
-                                int(row['id']), db_path=db_path,
-                            )
+                            archive_queue.release_mount_claim(row, db_path=db_path)
                         except Exception:  # noqa: BLE001
                             logger.exception(
                                 "release_claim also failed; "
@@ -3429,7 +3490,8 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                 _record_idle()
 
         if retry and not claim_failed:
-            if row is None or new_status != 'pending' or not (state.checkpoint or state.opaque):
+            if (row is None or new_status != 'pending'
+                    or not (state.checkpoint or state.opaque or state.comparison)):
                 state.discard()
                 state.deferred.pop(retry)
             retry_at = None
@@ -3439,7 +3501,10 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
 
         # All sleeps happen AFTER the lock is released. Wake events
         # let producers shorten the idle wait without spinning.
-        if claim_failed:
+        if review.worked:
+            if _stop_event.wait(timeout=max(inter_file_sleep, review.pause_due)):
+                break
+        elif claim_failed:
             _wait_with_wake(_BACKOFF_SLEEP_SECONDS)
         elif row is None:
             if not state.deferred:
@@ -3458,6 +3523,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         if (not retry_scheduled_this_turn and retry_at is not None
                 and time.monotonic() >= retry_at):
             retry = state.oldest()
+    review.close()
 
 
 def _wait_with_wake(seconds: float) -> None:

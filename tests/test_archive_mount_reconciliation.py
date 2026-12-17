@@ -11,7 +11,7 @@ import pytest
 import config
 from services import archive_queue, archive_worker
 from services.mapping_service import _init_db
-from test_archive_worker import _build_minimal_mp4
+from test_archive_worker import _build_minimal_mp4, replay
 
 
 @pytest.fixture(params=['legacy', 'pipeline'])
@@ -1124,3 +1124,164 @@ def test_critical_cleanup_after_preservation_runs_out_of_space(historical_pair, 
     archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
     archive_conflicts.run_next(pair.db, str(root), None)
     assert {p.read_bytes() for p in root.rglob('*.clip')} == {old, pair.clip}
+
+
+def test_single_replay_review_survives_low_space_and_another_cut(replay, monkeypatch):
+    from hashlib import sha256
+    from services import archive_conflicts, archive_watchdog
+
+    job = replay
+    job.publish()
+    first = job.dest.read_bytes()
+    second = _build_minimal_mp4(b'BBBB')
+    job.src.write_bytes(second)
+    os.utime(job.src, ns=(job.dest.stat().st_mtime_ns,) * 2)
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+
+    def prune():
+        return archive_watchdog._run_retention_prune(job.root, job.db, 30)['deleted_count']
+
+    def reserve():
+        case, = job.report()['cases']
+        assert case['path'] == job.relative and case['covered'] == [case['jobs'][0]['id']]
+        args = job.db, job.root, case['revision'], 'preserve'
+        assert archive_conflicts.submit(*args) == archive_conflicts.submit(*args)
+        assert job.claim() is None
+
+    def copies():
+        return {p: (p.stat().st_ino, sha256(p.read_bytes()).digest()) for p in Path(job.root).rglob('*.clip')}
+
+    assert prune() == 0
+    assert job.run() == 'pending'
+    assert prune() == 0
+    reserve()
+    link = os.link
+
+    def full(src, dest, **kwargs):
+        if dest == 'archive.clip':
+            raise OSError(errno.ENOSPC, 'disk full')
+        return link(src, dest, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'link', full)
+        archive_conflicts.run_next(job.db, job.root, None)
+    assert 'Insufficient space' in job.report()['history'][0]['result']
+    partial = copies()
+    assert len(partial) == 1
+    for _ in range(2):
+        archive_queue.recover_archive_claims(job.db)
+        assert prune() == 0
+        assert job.dest.read_bytes() == first and job.src.read_bytes() == second
+        assert job.run() == 'pending'
+        assert copies() == partial
+    reserve()
+    with sqlite3.connect(job.db) as db:
+        db.execute("""CREATE TRIGGER cut BEFORE UPDATE OF result ON archive_decisions
+                      BEGIN SELECT RAISE(ABORT, 'power cut'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match='power cut'):
+        archive_conflicts.run_next(job.db, job.root, None)
+    with sqlite3.connect(job.db) as db:
+        db.execute('DROP TRIGGER cut')
+    full_set = copies()
+    assert partial.items() <= full_set.items()
+    assert len(full_set) == 2
+    assert {h for _, h in full_set.values()} == {sha256(data).digest() for data in (first, second)}
+    for _ in range(2):
+        archive_queue.recover_archive_claims(job.db)
+        assert prune() == 0
+    for _ in range(2):
+        archive_conflicts.run_next(job.db, job.root, None)
+        assert job.claim() is None
+    assert job.report()['count'] == 0
+    with sqlite3.connect(job.db) as db:
+        assert db.execute('SELECT status,attempts FROM archive_queue').fetchall() == [('preserved', 0)]
+        assert db.execute('SELECT stage,status FROM pipeline_queue').fetchall() == [('archive_done', 'preserved')]
+        assert db.execute('SELECT file_path FROM indexing_queue').fetchall() == []
+    assert job.dest.read_bytes() == first and job.src.read_bytes() == second
+    assert prune() == 1
+    assert copies() == full_set
+
+
+def test_single_replay_review_checks_edit_mount_at_decision_time(replay):
+    from services import archive_conflicts
+
+    job = replay
+    job.publish()
+    job.src.write_bytes(_build_minimal_mp4(b'edit'))
+    assert job.run() == 'pending'
+    case, = job.report()['cases']
+    mount, = job.mounted
+    edit = mount.with_name('part1')
+    mount.rename(edit)
+    job.mounted.clear()
+    job.mounted.add(edit)
+    with pytest.raises(archive_conflicts.Stale):
+        archive_conflicts.submit(job.db, job.root, case['revision'], 'preserve')
+    current, = job.report()['cases']
+    assert current['can_preserve'] and len(current['jobs']) == 1
+    archive_conflicts.submit(job.db, job.root, current['revision'], 'preserve')
+    archive_conflicts.run_next(job.db, job.root, None)
+    assert job.report()['count'] == 0
+    assert {p.name for p in Path(job.root).rglob('*.clip')} == {'part1.clip', 'archive.clip'}
+
+
+def test_single_replay_preservation_shares_worker_with_neighbor(replay, monkeypatch):
+    from services import archive_conflicts, archive_versions, task_coordinator
+
+    job = replay
+    job.src.write_bytes(_build_minimal_mp4(b'A' * 256))
+    job.publish()
+    job.src.write_bytes(_build_minimal_mp4(b'B' * 256))
+    assert job.run() == 'pending'
+    case, = job.report()['cases']
+    archive_conflicts.submit(job.db, job.root, case['revision'], 'preserve')
+    neighbor = job.src.with_name('neighbor.ts')
+    neighbor.write_bytes(b'neighbor')
+    assert archive_queue.enqueue_for_archive(str(neighbor), db_path=job.db)
+    now = 0
+    turns = []
+    pauses = []
+    stop = threading.Event()
+    acquire = task_coordinator.acquire_task
+    release = task_coordinator.release_task
+    started = None
+
+    def start(*args, **kwargs):
+        nonlocal started
+        assert acquire(*args, **kwargs)
+        started = now
+        return True
+
+    def finish(name):
+        nonlocal started
+        release(name)
+        turns.append(now - started)
+        started = None
+        if job.report()['count'] == 0 or len(turns) > 110:
+            stop.set()
+
+    def wait(timeout):
+        nonlocal now
+        if started is None:
+            pauses.append(timeout)
+        now += timeout
+        return stop.is_set()
+
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 10**10 + now)
+    monkeypatch.setattr(archive_versions, 'time', clock)
+    monkeypatch.setattr(archive_worker, 'time', clock)
+    monkeypatch.setattr(archive_versions, '_CHUNK', 32)
+    monkeypatch.setattr(config, 'ARCHIVE_QUEUE_COPY_CHUNK_BYTES', 32)
+    monkeypatch.setattr(archive_worker, '_read_config_or_defaults', lambda: (32, 3, 1, 0.1, 0, 1, 0.25, 1))
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 95)
+    monkeypatch.setattr(archive_worker, '_stop_event', stop)
+    monkeypatch.setattr(archive_worker, '_wait_with_wake', wait)
+    monkeypatch.setattr(stop, 'wait', wait)
+    monkeypatch.setattr(task_coordinator, 'acquire_task', start)
+    monkeypatch.setattr(task_coordinator, 'release_task', finish)
+    monkeypatch.setattr(archive_worker, '_use_pipeline_reader_enabled', lambda: job.pipeline)
+    archive_worker._drain_queue(job.db, job.root, None, 'worker', archive_worker._CopyState())
+    assert max(turns) <= 1 and 0.5 in pauses
+    assert job.report()['count'] == 0
+    assert job.dest.with_name(neighbor.name).read_bytes() == neighbor.read_bytes()
+    assert {p.read_bytes() for p in Path(job.root).rglob('*.clip')} == {job.src.read_bytes(), job.dest.read_bytes()}
