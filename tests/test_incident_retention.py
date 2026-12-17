@@ -5,6 +5,8 @@ from email.utils import formatdate
 import hashlib
 import io
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,7 @@ class Bucket:
         self.failure = None
 
     def head_bucket(self, **args):
+        self.calls.append(('head', args))
         return dict(BucketRegion='us-east-1')
 
     def list_object_versions(self, **args):
@@ -37,6 +40,9 @@ class Bucket:
 
     def put_object(self, **args):
         self.calls.append(('put', args))
+        if self.failure == 'race':
+            self.data = b'existing'
+            self.key = args['Key']
         if self.failure == 'expired':
             raise PermissionError('ExpiredToken private details')
         if self.data is not None and args.get('IfNoneMatch') == '*':
@@ -58,6 +64,8 @@ class Bucket:
 
     def get_object(self, **args):
         self.calls.append(('get', args))
+        if self.failure == 'read':
+            raise ConnectionError('private details')
         assert args['Key'] == self.key
         assert args['VersionId'] == 'v1' and args['ChecksumMode'] == 'ENABLED'
         result = dict(ResponseMetadata=dict(HTTPHeaders=dict(date=formatdate(usegmt=True))),
@@ -80,6 +88,7 @@ def copy(sealed, capsys, monkeypatch):
     monkeypatch.setattr(cli, '_client', lambda region: pytest.fail('preview contacted AWS'))
     assert cli.main(store) == 0
     plan = json.loads(capsys.readouterr().out)
+    assert plan['transfer_bytes'] == path.stat().st_size * 2
     assert plan['until'] == until and plan['owner'] == '123456789012'
     assert 'charges' in plan['cost'] and 'delete' in plan['control']
     assert plan['status'] == 'preview' and plan['bytes'] == path.stat().st_size
@@ -128,8 +137,6 @@ def test_attempted_overwrite_and_restore_without_pi(copy, capsys, tmp_path, monk
     source = Path(package['path'])
     expected = source.read_bytes()
     assert remote.data == expected
-    with pytest.raises(PermissionError, match='overwrite refused'):
-        remote.put_object(Key=remote.key, Body=io.BytesIO(b'changed'), IfNoneMatch='*')
     with pytest.raises(PermissionError, match='retained'):
         remote.delete_version(receipt['version'])
 
@@ -150,6 +157,8 @@ def test_attempted_overwrite_and_restore_without_pi(copy, capsys, tmp_path, monk
 
 @pytest.mark.parametrize('override', [
     dict(ResponseMetadata={}),
+    dict(ResponseMetadata=dict(HTTPHeaders=dict(date='garbage'))),
+    dict(ResponseMetadata=dict(HTTPHeaders=dict(date='Wed, 01 Jan 2025 00:00:00 -0000'))),
     dict(ResponseMetadata=dict(HTTPHeaders=dict(date='Wed, 01 Jan 2100 00:00:00 GMT'))),
     dict(ObjectLockMode=None), dict(ObjectLockMode='GOVERNANCE'),
     dict(ObjectLockRetainUntilDate=None),
@@ -159,9 +168,14 @@ def test_restore_does_not_imply_retention(copy, capsys, tmp_path, override):
     remote, store, flags, _ = copy
     remote.override = override
     assert cli.main(store) == 1
-    assert not capsys.readouterr().out
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt['version'] == 'v1' and receipt['status'] == 'retention_unverified'
+    assert receipt['observed_mode'] == override.get('ObjectLockMode', 'COMPLIANCE')
+    assert cli.main(store) == 1
+    assert sum(op == 'put' for op, _ in remote.calls) == 1
+    capsys.readouterr()
     destination = tmp_path / 'verified.zip'
-    assert cli.main(['restore', str(destination), *flags, '--version', 'v1']) == 0
+    assert cli.main(['restore', str(destination), *flags, '--version', 'v1']) == 3
     assert destination.read_bytes() == remote.data
     assert json.loads(capsys.readouterr().out)['status'] == 'restored_only'
 
@@ -194,6 +208,7 @@ def test_invalid_restore_never_published(copy, tmp_path, capsys, fault, monkeypa
 ])
 def test_ambiguous_history_blocks_write(copy, capsys, history, monkeypatch):
     remote, store, _, _ = copy
+
     def listing(**args):
         result = dict(Name=args['Bucket'], Prefix=args['Prefix'], IsTruncated=False)
         result.update(history)
@@ -201,7 +216,9 @@ def test_ambiguous_history_blocks_write(copy, capsys, history, monkeypatch):
 
     monkeypatch.setattr(remote, 'list_object_versions', listing)
     assert cli.main(store) == 1
-    assert not remote.calls and not capsys.readouterr().out
+    assert [op for op, _ in remote.calls] == ['head']
+    output = capsys.readouterr()
+    assert not output.out and ('ambiguous version history' in output.err or 'unexpected object' in output.err)
 
 
 def test_wrong_region_blocks_upload(copy, monkeypatch):
@@ -237,3 +254,104 @@ def test_race_does_not_replace_existing_restore(copy, tmp_path, monkeypatch):
     monkeypatch.setattr(remote, 'get_object', race)
     assert cli.main(['restore', str(destination), *flags, '--version', 'v1']) == 1
     assert destination.read_bytes() == b'keep'
+
+
+def test_concurrent_put_refuses_overwrite(copy, capsys):
+    remote, store, _, _ = copy
+    remote.failure = 'race'
+    assert cli.main(store) == 1
+    assert remote.data == b'existing' and not capsys.readouterr().out
+
+
+def test_failed_readback_keeps_version_for_recovery(copy, capsys):
+    remote, store, _, _ = copy
+    remote.failure = 'read'
+    assert cli.main(store) == 1
+    output = capsys.readouterr()
+    receipt = json.loads(output.out)
+    assert receipt['version'] == 'v1' and receipt['status'] == 'unverified'
+    assert receipt['key'] == remote.key and 'private details' not in output.err
+    remote.failure = None
+    assert cli.main(store) == 0
+    assert sum(op == 'put' for op, _ in remote.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['bytes', 'deadline', 'composite'])
+def test_retry_cannot_replace_or_bless_conflict(copy, capsys, fault):
+    remote, store, _, _ = copy
+    assert cli.main(store) == 0
+    capsys.readouterr()
+    if fault == 'bytes':
+        remote.data = b'other'
+    elif fault == 'deadline':
+        remote.until += timedelta(days=1)
+    else:
+        remote.override['ChecksumSHA256'] = base64.b64encode(hashlib.sha256(remote.data).digest()).decode() + '-2'
+    assert cli.main(store) == 1
+    assert json.loads(capsys.readouterr().out)['status'] != 'immutable'
+    assert sum(op == 'put' for op, _ in remote.calls) == 1
+
+
+def test_null_version_blocks_put(copy, monkeypatch, capsys):
+    remote, store, _, _ = copy
+
+    def listing(**args):
+        return dict(Name=args['Bucket'], Prefix=args['Prefix'], IsTruncated=False,
+                    Versions=[dict(Key=args['Prefix'], VersionId='null')])
+
+    monkeypatch.setattr(remote, 'list_object_versions', listing)
+    assert cli.main(store) == 1
+    assert not capsys.readouterr().out and remote.data is None
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'fifo', 'empty', 'growth'])
+def test_unsafe_source_never_contacts_bucket(copy, tmp_path, kind, monkeypatch):
+    remote, store, _, package = copy
+    path = tmp_path / 'input'
+    if kind == 'symlink':
+        path.symlink_to(package['path'])
+    elif kind == 'fifo':
+        os.mkfifo(path)
+    elif kind == 'growth':
+        path.write_bytes(Path(package['path']).read_bytes())
+        transfer = cli._transfer
+
+        def grow(source, target, length):
+            with path.open('ab') as writer:
+                writer.write(b'x')
+            transfer(source, target, length)
+
+        monkeypatch.setattr(cli, '_transfer', grow)
+    else:
+        path.touch()
+    store[1] = str(path)
+    assert cli.main(store) == 1 and not remote.calls
+
+
+def test_missing_sdk_hint(sealed, capsys, monkeypatch):
+    package = export(sealed, capsys)
+    monkeypatch.setitem(sys.modules, 'boto3', None)
+    assert cli.main(['restore', package['path'] + '.new', '--version', 'v1',
+                     '--bucket', 'example-copy', '--owner', '123456789012', '--region', 'us-east-1',
+                     '--until', '2030-01-01T00:00:00Z', '--public-key', sealed['public_key'],
+                     '--sha256', package['artifact_sha256']]) == 1
+    assert 'Install boto3' in capsys.readouterr().err
+
+
+def test_directory_sync_failure_never_reports_durable_restore(copy, tmp_path, monkeypatch, capsys):
+    remote, store, flags, _ = copy
+    assert cli.main(store) == 0
+    capsys.readouterr()
+    destination = tmp_path / 'restored.zip'
+    sync = os.fsync
+
+    def fail_on_directory(fd):
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            raise OSError('sync failed')
+        sync(fd)
+
+    monkeypatch.setattr(os, 'fsync', fail_on_directory)
+    assert cli.main(['restore', str(destination), *flags, '--version', 'v1']) == 1
+    assert not capsys.readouterr().out
+    assert destination.read_bytes() == remote.data
+    assert not list(tmp_path.glob('.teslausb-restore-*'))

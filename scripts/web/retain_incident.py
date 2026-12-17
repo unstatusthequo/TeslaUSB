@@ -24,6 +24,10 @@ STAMP = '%Y-%m-%dT%H:%M:%SZ'
 MAX_BYTES = 5 * 1024**3
 
 
+class RetentionError(ValueError):
+    """Only fixed, operator-safe messages may cross the CLI boundary."""
+
+
 @dataclass(frozen=True)
 class Copy:
     bucket: str
@@ -52,7 +56,7 @@ class Copy:
     def verify(self, stream):
         result = verify_incident.verify(stream, self.public_key)
         if result['artifact_sha256'] != self.sha256:
-            raise ValueError('ZIP differs from the saved export digest')
+            raise RetentionError('ZIP differs from the saved export digest')
         manifest = result['manifest']
         return dict(id=manifest['id'], previous=manifest['previous'],
                     bytes=os.fstat(stream.fileno()).st_size, **self.identity())
@@ -67,32 +71,35 @@ def _client(region):
     try:
         session = boto3.Session()
         if region not in session.get_available_regions('s3'):
-            raise ValueError('use a standard AWS region')
+            raise RetentionError('use a standard AWS region')
         config = Config(ignore_configured_endpoint_urls=True, retries={'total_max_attempts': 1})
         with closing(session.client('s3', region_name=region, config=config)) as client:
             yield client
     except (BotoCoreError, ClientError) as error:
+        if isinstance(error, ClientError) and error.response.get('Error', {}).get('Code') in (
+                'PreconditionFailed', 'ConditionalRequestConflict'):
+            raise RetentionError('concurrent change, inspect version history before retrying') from error
         raise OSError('AWS request failed') from error
 
 
 def _transfer(source, target, length):
     if type(length) is not int or not 0 < length <= MAX_BYTES:
-        raise ValueError('invalid ZIP length')
+        raise RetentionError('invalid ZIP length')
     while length:
         chunk = source.read(min(length, verify_incident.CHUNK))
         if not chunk:
-            raise ValueError('short ZIP')
+            raise RetentionError('short ZIP')
         target.write(chunk)
         length -= len(chunk)
     if source.read(1):
-        raise ValueError('unexpected trailing data')
+        raise RetentionError('unexpected trailing data')
     target.flush()
     target.seek(0)
 
 
 def _preview(copy, stream):
     plan = copy.verify(stream)
-    plan.update(status='preview', mode='COMPLIANCE',
+    plan.update(status='preview', mode='COMPLIANCE', transfer_bytes=2 * plan['bytes'],
                 control='The listed AWS account controls access. Even root cannot delete this '
                         'version or shorten its lock before the UTC deadline. New versions and '
                         'delete markers can hide it. Expiry does not delete it.',
@@ -110,19 +117,19 @@ def _preview(copy, stream):
 def _retain(client, copy, stream):
     bucket = client.head_bucket(**copy.destination)
     if bucket.get('BucketRegion') != copy.region:
-        raise ValueError('bucket region differs from preview')
+        raise RetentionError('bucket region differs from preview')
     listing = client.list_object_versions(**copy.destination, Prefix=copy.key, MaxKeys=2)
     versions = listing.get('Versions', [])
     if (listing.get('IsTruncated') is not False or listing.get('Name') != copy.bucket
             or listing.get('Prefix') != copy.key or listing.get('DeleteMarkers') or len(versions) > 1):
-        raise ValueError('ambiguous version history')
+        raise RetentionError('ambiguous version history, identify the exact version and use restore')
     if versions:
         if versions[0].get('Key') != copy.key:
-            raise ValueError('unexpected object')
+            raise RetentionError('unexpected object in version history, inspect the bucket before retrying')
         return versions[0].get('VersionId')
 
     if copy.until <= datetime.now(UTC):
-        raise ValueError('retention deadline has passed')
+        raise RetentionError('retention deadline has passed')
     stream.seek(0)
     response = client.put_object(**copy.destination, Key=copy.key, Body=stream, IfNoneMatch='*',
                                  ChecksumAlgorithm='SHA256', ChecksumSHA256=copy.checksum,
@@ -131,14 +138,25 @@ def _retain(client, copy, stream):
     return response.get('VersionId')
 
 
+def _version(value):
+    if not isinstance(value, str) or not value.strip() or value == 'null':
+        raise RetentionError('missing version ID, inspect version history before retrying')
+    return value
+
+
+def _before_deadline(date, deadline, elapsed):
+    try:
+        return bool(date) and (deadline - parsedate_to_datetime(date)).total_seconds() > elapsed
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
 def _read_back(client, copy, version, stream):
-    if not isinstance(version, str) or not version.strip() or version == 'null':
-        raise ValueError('missing version')
     started = time.monotonic()
     response = client.get_object(**copy.destination, Key=copy.key, VersionId=version, ChecksumMode='ENABLED')
     with closing(response['Body']) as body:
         if response.get('VersionId') != version or response.get('ChecksumSHA256') != copy.checksum:
-            raise ValueError('version or checksum mismatch')
+            raise RetentionError('version or checksum mismatch')
         _transfer(body, stream, response.get('ContentLength'))
     receipt = copy.verify(stream)
     mode = response.get('ObjectLockMode')
@@ -146,8 +164,7 @@ def _read_back(client, copy, version, stream):
     date = response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('date')
     checked = datetime.now(UTC)
     enforced = (mode == 'COMPLIANCE' and deadline == copy.until and copy.until > checked
-                and date and (copy.until - parsedate_to_datetime(date)).total_seconds()
-                > time.monotonic() - started)
+                and _before_deadline(date, copy.until, time.monotonic() - started))
     return dict(receipt, version=version, status='immutable' if enforced else 'restored_only',
                 observed_mode=mode, observed_until=deadline.astimezone(UTC).strftime(STAMP) if deadline else None,
                 checked_at=checked.strftime(STAMP))
@@ -155,38 +172,48 @@ def _read_back(client, copy, version, stream):
 
 def _store(copy, path, confirm):
     if copy.until <= datetime.now(UTC):
-        raise ValueError('retention deadline has passed')
+        raise RetentionError('retention deadline has passed')
     with tempfile.TemporaryFile() as snapshot:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError('expected a regular ZIP')
+                raise RetentionError('expected a regular ZIP')
             _transfer(source, snapshot, info.st_size)
         plan = _preview(copy, snapshot)
         if confirm is None:
             return plan
         if confirm != plan['confirm']:
-            raise ValueError('preview no longer matches')
+            raise RetentionError('preview no longer matches')
         with _client(copy.region) as client:
-            version = _retain(client, copy, snapshot)
-            snapshot.seek(0)
-            snapshot.truncate()
-            receipt = _read_back(client, copy, version, snapshot)
+            version = _version(_retain(client, copy, snapshot))
+            try:
+                snapshot.seek(0)
+                snapshot.truncate()
+                receipt = _read_back(client, copy, version, snapshot)
+            except (Exception, KeyboardInterrupt):
+                print(json.dumps(dict(copy.identity(), version=version, status='unverified')), flush=True)
+                raise
             if receipt['status'] != 'immutable':
-                raise ValueError('retention unverified')
+                receipt['status'] = 'retention_unverified'
             return receipt
 
 
 def _restore(copy, path, version):
     if os.path.lexists(path):
-        raise FileExistsError('choose a new output name')
-    with tempfile.NamedTemporaryFile(dir=path.parent) as output:
+        raise RetentionError('choose a new output name')
+    version = _version(version)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.teslausb-restore-') as output:
         with _client(copy.region) as client:
             receipt = _read_back(client, copy, version, output)
         os.fsync(output.fileno())
         os.link(output.name, path)
-        return receipt
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return receipt
 
 
 def main(argv=None):
@@ -215,6 +242,9 @@ def main(argv=None):
             result = _store(copy, args.path, args.confirm)
         else:
             result = _restore(copy, args.path, args.version)
+    except RetentionError as error:
+        print(f'Copy unverified. Keep originals. {error}.', file=sys.stderr)
+        return 1
     except ImportError:
         print('Install boto3 on the owner computer for AWS access.', file=sys.stderr)
         return 1
@@ -227,6 +257,12 @@ def main(argv=None):
                   'version history before retrying. A paid lock may already exist.', file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
+    if result['status'] == 'retention_unverified':
+        print('Keep originals. Save the version ID and check retention permissions and deadline.', file=sys.stderr)
+        return 1
+    if result['status'] == 'restored_only':
+        print('ZIP restored. Retention unverified.', file=sys.stderr)
+        return 3
     return 0
 
 
