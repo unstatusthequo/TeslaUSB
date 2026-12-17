@@ -77,7 +77,7 @@ def _resolve_keep_clips_until_synced(cloud_cfg: dict) -> bool:
     """
     raw = cloud_cfg.get('delete_unsynced', None) if cloud_cfg else None
     if raw is None:
-        provider_set = bool(CLOUD_ARCHIVE_PROVIDER) and os.path.isfile(
+        provider_set = bool((cloud_cfg or {}).get("provider", CLOUD_ARCHIVE_PROVIDER)) and os.path.isfile(
             CLOUD_PROVIDER_CREDS_PATH
         )
         return provider_set

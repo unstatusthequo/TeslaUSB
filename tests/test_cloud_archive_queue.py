@@ -13,6 +13,7 @@ import sqlite3
 import pytest
 
 from services import cloud_archive_service as svc
+from services.cloud_verification import CloudSettings
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +121,7 @@ class TestRemoveFromQueue:
     def test_provider_unconfigured_does_not_block_delete(self, db, monkeypatch):
         """The local queue is local data — clearing the cloud provider
         from config.yaml must not prevent deletion."""
-        monkeypatch.setattr(svc, "CLOUD_ARCHIVE_PROVIDER", "")
+        monkeypatch.setattr(svc, "cloud_settings", lambda: CloudSettings("", "test", None))
         _insert_row(db, "path/clip.mp4", "uploading")
         ok, _ = svc.remove_from_queue("path/clip.mp4")
         assert ok is True
@@ -174,7 +175,7 @@ class TestClearQueue:
     def test_provider_unconfigured_does_not_block_clear(self, db, monkeypatch):
         """Reproduction for issue #67: clearing the queue must work even
         after the cloud provider has been disconnected."""
-        monkeypatch.setattr(svc, "CLOUD_ARCHIVE_PROVIDER", "")
+        monkeypatch.setattr(svc, "cloud_settings", lambda: CloudSettings("", "test", None))
         _insert_row(db, "a.mp4", "uploading")
         _insert_row(db, "b.mp4", "queued")
         ok, _ = svc.clear_queue()

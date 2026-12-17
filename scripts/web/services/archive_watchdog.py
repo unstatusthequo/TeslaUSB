@@ -391,7 +391,7 @@ def _resolve_delete_unsynced() -> bool:
       eligible for deletion regardless of its cloud-sync status.
     * ``False`` → "keep until backed up". A clip past the retention
       cutoff is **kept** if it has not yet been confirmed uploaded to
-      the cloud (status='synced' in ``cloud_synced_files``).
+      the current destination.
 
     Default behavior when the config key is unset (``None`` /
     ``CLOUD_ARCHIVE_DELETE_UNSYNCED is None``):
@@ -404,13 +404,9 @@ def _resolve_delete_unsynced() -> bool:
     Resolved fresh on every prune so a config-yaml change takes effect
     on the next pass without restarting the service.
     """
-    try:
-        from config import CLOUD_ARCHIVE_DELETE_UNSYNCED
-    except Exception:  # noqa: BLE001
-        CLOUD_ARCHIVE_DELETE_UNSYNCED = None  # noqa: N806
-    if CLOUD_ARCHIVE_DELETE_UNSYNCED is None:
-        return not _is_cloud_configured()
-    return bool(CLOUD_ARCHIVE_DELETE_UNSYNCED)
+    from services.cloud_verification import cloud_settings
+    policy = cloud_settings().delete_unsynced
+    return not _is_cloud_configured() if policy is None else policy
 
 
 def _resolve_free_space_target_pct() -> int:
@@ -469,8 +465,9 @@ def _is_cloud_configured() -> bool:
     check when there's no cloud anyway. Never raises.
     """
     try:
-        from config import CLOUD_ARCHIVE_PROVIDER, CLOUD_PROVIDER_CREDS_PATH
-        return bool(CLOUD_ARCHIVE_PROVIDER) and os.path.isfile(
+        from config import CLOUD_PROVIDER_CREDS_PATH
+        from services.cloud_verification import cloud_settings
+        return bool(cloud_settings().provider) and os.path.isfile(
             CLOUD_PROVIDER_CREDS_PATH
         )
     except Exception:  # noqa: BLE001
@@ -488,51 +485,22 @@ def _resolve_cloud_db_path() -> Optional[str]:
 
 def _is_synced_to_cloud(file_path: str, archive_root: str,
                        cloud_db_path: str) -> bool:
-    """Return True iff ``file_path`` is recorded as 'synced' in the cloud DB.
-
-    The ``cloud_synced_files`` table currently has rows in mixed
-    formats (some absolute, some relative — see plan item 2.7
-    "p2-cloud-path-canonicalization"). To remain correct under that
-    mismatch, we look up both representations:
-
-    * ``file_path`` as-is (the absolute path the prune walker found)
-    * ``file_path`` as relative to ``archive_root``
-
-    Returns True only when at least one row matches AND its status is
-    'synced'. Returns False on any DB error (fail-safe — when in doubt,
-    keep the file).
-    """
+    """Only an exact, current clip verification allows protected pruning."""
     if not cloud_db_path or not os.path.isfile(cloud_db_path):
-        # No cloud DB → nothing has been recorded as synced. Conservative.
         return False
-    candidates = [file_path]
+    from services.cloud_archive_service import verified_archive_clip
+    from services.cloud_verification import SourceChanged
+
     try:
-        rel = os.path.relpath(file_path, archive_root)
-        if rel and rel != file_path:
-            candidates.append(rel)
-            # Some legacy rows may be stored with forward slashes on Windows
-            # path separators; normalize for cross-platform safety.
-            candidates.append(rel.replace(os.sep, '/'))
-    except ValueError:
-        pass
-    placeholders = ','.join('?' * len(candidates))
-    query = (
-        f"SELECT 1 FROM cloud_synced_files "
-        f"WHERE file_path IN ({placeholders}) "
-        f"AND status = 'synced' LIMIT 1"
-    )
-    try:
+        relative = os.path.relpath(file_path, archive_root).replace(os.sep, "/")
         conn = sqlite3.connect(cloud_db_path, timeout=5.0)
         try:
-            row = conn.execute(query, candidates).fetchone()
-            return row is not None
+            conn.row_factory = sqlite3.Row
+            return verified_archive_clip(conn, file_path, relative)
         finally:
             conn.close()
-    except sqlite3.Error as e:
-        logger.debug(
-            "archive_retention: cloud-sync check failed for %s: %s",
-            file_path, e,
-        )
+    except (sqlite3.Error, OSError, ValueError, SourceChanged) as exc:
+        logger.debug("Cloud verification unavailable for %s: %s", file_path, exc)
         return False
 
 
@@ -882,9 +850,8 @@ def _run_retention_prune(archive_root: str, db_path: str,
          'duration_seconds': S}
 
     Phase 1 item 1.3 — when ``_resolve_delete_unsynced()`` returns
-    ``False`` AND a cloud provider is configured, files past the
-    retention cutoff are checked against ``cloud_synced_files``: those
-    not yet recorded as ``status='synced'`` are kept (and counted in
+    ``False``, files past the retention cutoff that lack current
+    cloud verification are kept (and counted in
     ``kept_unsynced_count``) so an extended WiFi outage cannot cause
     silent loss of un-uploaded footage.
 
@@ -905,7 +872,7 @@ def _run_retention_prune(archive_root: str, db_path: str,
     delete_unsynced = _resolve_delete_unsynced()
     cloud_configured = _is_cloud_configured()
     cloud_db_path = _resolve_cloud_db_path() if cloud_configured else None
-    enforce_cloud_check = (not delete_unsynced) and cloud_configured
+    enforce_cloud_check = not delete_unsynced
     summary: Dict[str, Any] = {
         'deleted_count': 0,
         'freed_bytes': 0,
@@ -1076,9 +1043,8 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
       "trips are sacred" invariant — only the ``indexed_files`` row
       is dropped; ``waypoints.video_path`` and
       ``detected_events.video_path`` are NULL'd, never deleted).
-    * Honors :func:`_resolve_delete_unsynced` — when False AND a
-      cloud provider is configured, files not yet uploaded
-      (``cloud_synced_files.status != 'synced'``) are skipped and
+    * Honors :func:`_resolve_delete_unsynced` — when False, files
+      without current cloud verification are skipped and
       counted in ``kept_unsynced_count``. An extended WiFi outage
       cannot cause silent loss here.
     * Yields the ``task_coordinator`` 'retention' slot every
@@ -1196,7 +1162,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
         cloud_db_path = (
             _resolve_cloud_db_path() if cloud_configured else None
         )
-        enforce_cloud_check = (not delete_unsynced) and cloud_configured
+        enforce_cloud_check = not delete_unsynced
 
         # Snapshot before. Walk the tree once so a 5000-clip archive
         # doesn't statvfs+walk twice.

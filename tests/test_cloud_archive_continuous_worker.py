@@ -73,7 +73,8 @@ def _reset_worker_state():
 def _enable_cloud(monkeypatch):
     """Enable cloud archive for the duration of the test."""
     monkeypatch.setattr(svc, 'CLOUD_ARCHIVE_ENABLED', True)
-    monkeypatch.setattr(svc, 'CLOUD_ARCHIVE_PROVIDER', 'gdrive')
+    from services.cloud_verification import CloudSettings
+    monkeypatch.setattr(svc, "cloud_settings", lambda: CloudSettings("gdrive", "test", None))
 
 
 @pytest.fixture

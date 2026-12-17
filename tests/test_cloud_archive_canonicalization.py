@@ -571,14 +571,11 @@ class TestQueueEventForSyncCanonicalDedup:
     """The dedup check + INSERT in ``queue_event_for_sync`` must use the
     canonical form so it matches the bulk worker's row."""
 
-    def test_dedup_skips_already_synced_canonical_row(self, tmp_path, monkeypatch):
+    def test_synced_child_does_not_suppress_event_recheck(self, tmp_path, monkeypatch):
         # Set up a fake TeslaCam tree on disk so os.scandir finds files.
         teslacam = tmp_path / "TeslaCam"
         sentry = teslacam / "SentryClips" / "event_q"
         sentry.mkdir(parents=True)
-        # File name MUST contain the event name — queue_event_for_sync
-        # filters with ``event_name in entry.name`` (Tesla writes per-
-        # camera files prefixed with the event timestamp).
         clip = sentry / "event_q-front.mp4"
         clip.write_bytes(b"x" * 100)
 
@@ -609,17 +606,9 @@ class TestQueueEventForSyncCanonicalDedup:
         ok, msg = svc.queue_event_for_sync("SentryClips", "event_q")
         assert ok
 
-        # The synced row should still be the only row, with status synced.
-        conn2 = sqlite3.connect(str(db))
-        try:
-            rows = conn2.execute(
-                "SELECT file_path, status FROM cloud_synced_files"
-            ).fetchall()
-            assert len(rows) == 1
-            assert rows[0][0] == canonical
-            assert rows[0][1] == "synced"
-        finally:
-            conn2.close()
+        with sqlite3.connect(str(db)) as check:
+            rows = dict(check.execute("SELECT file_path, status FROM cloud_synced_files"))
+            assert rows == {canonical: "synced", "SentryClips/event_q": "queued"}
 
     def test_inserts_canonical_form_not_absolute(self, tmp_path, monkeypatch):
         teslacam = tmp_path / "TeslaCam"
@@ -648,7 +637,7 @@ class TestQueueEventForSyncCanonicalDedup:
             assert not rows[0][0].startswith(str(tmp_path))
             assert not rows[0][0].startswith("/")
             # Must start with the canonical SentryClips/ root.
-            assert rows[0][0].startswith("SentryClips/event_r/")
+            assert rows[0][0] == "SentryClips/event_r"
             assert rows[0][1] == "queued"
         finally:
             conn.close()

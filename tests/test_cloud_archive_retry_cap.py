@@ -317,6 +317,10 @@ class TestDeadLetterExclusion:
 
         _seed_row(cloud_db, "SentryClips/2026-05-12_10-a-00",
                   status='synced', retry_count=0)
+        key = "SentryClips/2026-05-12_10-a-00"
+        cloud_db.executescript(svc._CLOUD_TABLES_SQL)
+        svc._pin_source(cloud_db, str(teslacam / key), key)
+        svc._record_comparison(cloud_db, key, svc.Comparison(level="hash"))
         _seed_row(cloud_db, "SentryClips/2026-05-12_10-b-00",
                   status='dead_letter', retry_count=5)
 

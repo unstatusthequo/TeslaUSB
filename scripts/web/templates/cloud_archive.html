@@ -580,7 +580,11 @@
                     </label>
                     {% if not provider_connected %}
                         <p style="font-size: var(--text-xs); color: var(--text-muted); margin: 4px 0 0;">
-                            <em>Cloud sync not configured</em> &mdash; this setting only takes effect once a provider is connected above.
+                            {% if keep_clips_until_synced %}
+                                Unverified clips stay protected while disconnected. Reconnect to verify backups or change this setting.
+                            {% else %}
+                                Connect a provider to enable cloud protection.
+                            {% endif %}
                         </p>
                     {% elif keep_clips_until_synced %}
                         <p style="font-size: var(--text-xs); color: var(--text-muted); margin: 4px 0 0;">
@@ -624,6 +628,11 @@
             <span id="queueBadge" style="display: none; margin-left: 8px; padding: 2px 8px; border-radius: var(--radius-full); font-size: var(--text-xs); font-weight: 600; background: var(--msg-info-bg); color: var(--msg-info-text);"></span>
         </summary>
         <div class="section-content">
+            <h4>Recent backup checks</h4>
+            <p>Showing the last 50 checks. Sync Now retries missing and mismatched files.
+                For jobs at the retry limit, use Failed Jobs.</p>
+            <div id="backupChecks" style="overflow-wrap:anywhere"></div>
+            <h4>Waiting to sync</h4>
             <div id="queueContent" style="min-height: 60px;">
                 <div style="text-align: center; padding: var(--space-4); color: var(--text-muted);">Loading queue&hellip;</div>
             </div>
@@ -2089,31 +2098,33 @@
                 clearBtn.style.display = queue.length > 0 ? '' : 'none';
             }
 
-            if (queue.length === 0) {
-                content.innerHTML = '<div style="text-align: center; padding: var(--space-4); color: var(--text-muted);">No files in sync queue</div>';
-                return;
-            }
-
-            var html = '<div style="display: flex; flex-direction: column; gap: var(--space-2);">';
-            queue.forEach(function(item) {
-                var fname = item.file_path.split('/').pop();
-                var safeName = fname.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-                var size = item.file_size ? formatBytes(item.file_size) : '';
-                var statusLabel = item.status || 'queued';
-                var statusColor = statusLabel === 'uploading' ? 'var(--msg-info-text)' : 'var(--text-secondary)';
-                html += '<div style="display: flex; align-items: center; gap: var(--space-2); padding: 8px; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-secondary);">' +
-                    '<div style="flex: 1; min-width: 0;">' +
-                        '<div style="font-size: var(--text-sm); color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">' + safeName + '</div>' +
-                        '<div style="font-size: var(--text-xs); color: var(--text-muted);">' + size + ' &middot; <span style="color:' + statusColor + ';">' + statusLabel + '</span>' +
-                        (item.retry_count > 0 ? ' &middot; retries: ' + item.retry_count : '') + '</div>' +
-                    '</div>';
-                html += '<button type="button" class="action-btn danger" style="padding: 4px 10px; font-size: 12px; flex-shrink: 0;" ' +
-                    'aria-label="Remove from queue" ' +
-                    'onclick="removeFromQueue(\'' + item.file_path.replace(/'/g, "\\'") + '\')">&times;</button>';
-                html += '</div>';
+            var checks = document.getElementById('backupChecks');
+            checks.replaceChildren();
+            (data.verification || []).forEach(function(item) {
+                var row = document.createElement('p');
+                var label = item.state === 'verified' ? 'verified by ' + item.level : item.state;
+                row.textContent = item.file_path + ' · ' + label;
+                if (item.missing.length) row.append(' · Missing ' + item.missing.join(', '));
+                if (item.mismatched.length) row.append(' · Mismatched ' + item.mismatched.join(', '));
+                checks.append(row);
             });
-            html += '</div>';
-            content.innerHTML = html;
+            if (!checks.childElementCount) checks.textContent = 'No backup checks yet';
+
+            content.textContent = queue.length ? '' : 'No files in sync queue';
+            queue.forEach(function(item) {
+                var row = document.createElement('p');
+                row.style.overflowWrap = 'anywhere';
+                row.textContent = item.file_path + ' · ' + item.status;
+                if (item.file_size) row.append(' · ' + formatBytes(item.file_size));
+                if (item.retry_count) row.append(' · retries ' + item.retry_count);
+                var button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'action-btn danger';
+                button.textContent = 'Remove';
+                button.addEventListener('click', function() { removeFromQueue(item.file_path); });
+                row.append(' ', button);
+                content.append(row);
+            });
         } catch(e) {
             content.innerHTML = '<div style="text-align: center; padding: var(--space-4); color: var(--error-text);">Failed to load queue</div>';
         }

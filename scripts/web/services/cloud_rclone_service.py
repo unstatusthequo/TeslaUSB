@@ -13,6 +13,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import threading
 import subprocess
 from typing import Dict, List, Optional, Tuple
 
@@ -227,6 +229,26 @@ def parse_rclone_token(raw_input: str) -> Dict:
 # Credential storage (encrypted, hardware-bound)
 # ---------------------------------------------------------------------------
 
+_credential_lock = threading.Lock()
+
+
+def _write_encrypted_creds(creds):
+    from services.crypto_utils import derive_encryption_key
+    from cryptography.fernet import Fernet
+
+    key = derive_encryption_key()
+    fernet = Fernet(key)
+    encrypted = fernet.encrypt(json.dumps(creds).encode())
+
+    os.makedirs(os.path.dirname(CLOUD_PROVIDER_CREDS_PATH) or '.', exist_ok=True)
+    tmp = CLOUD_PROVIDER_CREDS_PATH + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(encrypted)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, CLOUD_PROVIDER_CREDS_PATH)
+
+
 def _persist_creds(creds: dict, *, provider_label: str) -> None:
     """Encrypt the creds dict with the hardware-bound Fernet key and
     atomically write it to ``CLOUD_PROVIDER_CREDS_PATH``.
@@ -243,21 +265,8 @@ def _persist_creds(creds: dict, *, provider_label: str) -> None:
         provider_label: Human-readable provider name for the success
             log line — never persisted to disk.
     """
-    from services.crypto_utils import derive_encryption_key
-    from cryptography.fernet import Fernet
-
-    key = derive_encryption_key()
-    fernet = Fernet(key)
-    encrypted = fernet.encrypt(json.dumps(creds).encode())
-
-    os.makedirs(os.path.dirname(CLOUD_PROVIDER_CREDS_PATH) or '.', exist_ok=True)
-    tmp = CLOUD_PROVIDER_CREDS_PATH + '.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(encrypted)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, CLOUD_PROVIDER_CREDS_PATH)
-
+    with _credential_lock:
+        _write_encrypted_creds(dict(creds, _destination_id=secrets.token_hex(16)))
     logger.info("Cloud credentials saved for provider: %s", provider_label)
 
 
@@ -526,7 +535,8 @@ def _discover_onedrive_id(token: dict) -> Optional[str]:
 def remove_credentials() -> None:
     """Remove stored cloud credentials."""
     try:
-        os.remove(CLOUD_PROVIDER_CREDS_PATH)
+        with _credential_lock:
+            os.remove(CLOUD_PROVIDER_CREDS_PATH)
         logger.info("Cloud credentials removed")
     except FileNotFoundError:
         pass
@@ -625,14 +635,15 @@ def _remove_temp_conf() -> None:
         pass
 
 
-def _capture_refreshed_token(original_creds: dict) -> None:
+def _capture_refreshed_token(original_creds: dict, conf_path=None) -> None:
     """Read the temp rclone.conf after a command and persist any token updates."""
-    if not os.path.isfile(_RCLONE_CONF_PATH):
+    conf_path = conf_path or _RCLONE_CONF_PATH
+    if not os.path.isfile(conf_path):
         logger.debug("capture_token: no temp conf file")
         return
 
     try:
-        with open(_RCLONE_CONF_PATH, 'r') as f:
+        with open(conf_path, 'r') as f:
             new_conf = f.read()
 
         # Parse the token line from the rclone conf
@@ -652,24 +663,14 @@ def _capture_refreshed_token(original_creds: dict) -> None:
             logger.debug("capture_token: token unchanged")
             return  # No change
 
-        # Token was refreshed — re-encrypt and persist
-        logger.info("Detected refreshed token from rclone, persisting update")
-        updated_creds = dict(original_creds)
-        updated_creds["token"] = new_token_str
-
-        from services.crypto_utils import derive_encryption_key
-        from cryptography.fernet import Fernet
-
-        key = derive_encryption_key()
-        fernet = Fernet(key)
-        encrypted = fernet.encrypt(json.dumps(updated_creds).encode())
-
-        tmp = CLOUD_PROVIDER_CREDS_PATH + '.tmp'
-        with open(tmp, 'wb') as f:
-            f.write(encrypted)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, CLOUD_PROVIDER_CREDS_PATH)
+        with _credential_lock:
+            current = _load_creds()
+            if not current or current.get("_destination_id") != original_creds.get("_destination_id"):
+                return
+            if current.get("token", "") != old_token_str:
+                return
+            _write_encrypted_creds(dict(current, token=new_token_str))
+            original_creds["token"] = new_token_str
     except Exception as e:
         logger.warning("Failed to capture refreshed token: %s", e)
 

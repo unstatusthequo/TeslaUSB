@@ -75,7 +75,7 @@ For SFTP / WebDAV / SMB / FTP, the remote folder is a path on the server, e.g. `
 
 - **Encryption**: Fernet (AES-128-CBC + HMAC-SHA-256), with the key derived from the Pi's SoC serial + `/etc/machine-id` + a per-install random salt at `tesla_salt.bin`. The credentials cannot be decrypted on a different physical Pi.
 - **At-rest format**: a single binary file at `cloud_provider_creds.bin` (atomically rewritten via temp + fsync + rename).
-- **In-flight**: at sync time, the worker decrypts the creds, writes a transient `rclone.conf` to `/run/teslausb/` (tmpfs — never touches disk), runs rclone, then deletes the conf.
+- **In-flight**: at sync time, the worker decrypts the creds, writes a transient `cloud-drain.conf` to `/run/teslausb/` (tmpfs — never touches disk), runs rclone, then deletes the conf.
 - **Passwords for sftp / webdav / smb / ftp** are passed through `rclone obscure` before storage so the on-disk and in-flight `rclone.conf` files never carry the cleartext.
 - **S3-style secret keys** are stored verbatim — rclone does not obscure them and will not parse an obscured form.
 
@@ -84,6 +84,26 @@ For SFTP / WebDAV / SMB / FTP, the remote folder is a path on the server, e.g. `
 1. After **Save & Connect**, the **Test Connection** button runs `rclone lsd teslausb:` and reports success or the rclone error verbatim.
 2. The **Cloud Archive** queue starts draining the moment WiFi connects. The map page's clip overlay shows the sync icon for archived clips.
 3. Sentry / Saved-event clips are uploaded with priority over the bulk catch-up backlog (they enter `pipeline_queue` at `PRIORITY_LIVE_EVENT`); no separate setup is required for the new provider types.
+
+## Check an event backup
+
+Open **Cloud > Sync Queue** and select **Refresh**. **Recent backup checks** shows the last 50 checks. Use the folder and timestamp together to identify the event.
+
+| Status | What to do |
+|---|---|
+| Pending | Wait for recording to finish. Check that the source is accessible and the destination has space. |
+| Partial | Review the missing and mismatched filenames. Keep the local copies. Restore any local files that disappeared or shrank before you retry. |
+| Failed | Check connectivity, provider access, and free space. If the job reached its retry limit, open **Failed Jobs** and retry it there. |
+| Verified by hash | Every expected file matched by path, size, and hash at the last check. |
+| Verified by size | The destination reported no hash support. Matching paths and sizes cannot detect corruption that leaves the file size unchanged. |
+
+Select **Sync Now** to retry eligible work. The worker checks the destination again and copies only missing or mismatched files. A repair can replace a different file at the same remote path. Keep independent copies of anything you need to preserve. The worker leaves unrelated remote files alone. If the remote file is larger, or a previously verified local file changes and conflicts with the remote copy, the worker pauses repairs for that event. Check the original footage before retrying. On a size-only destination, a changed local file may remain pending.
+
+TeslaUSB saves the local file list before transfer, including metadata files. It waits if the inventory changes during the check. An empty file, a missing advertised hash, or an unreadable listing prevents verification. After a copy, the worker checks the entire inventory again. A partial event cannot authorize cleanup when cloud protection is enabled.
+
+Protected cleanup checks the exact archived clip against its last verification for the current destination. The worker recognizes flat clips under `ArchivedClips`. An event record alone cannot authorize deleting a separate local copy. Older clips without this evidence may take up space longer. If you explicitly save **Keep clips until backed up to cloud**, protection continues while disconnected. Reconnect to verify clips or change that setting. With the automatic default, protection applies while a provider is configured. Allowing cleanup of unsynced clips still permits deletion without verification.
+
+After upgrade or a new provider connection, the worker rechecks eligible local recordings. Older backups without a local source cannot be verified. The last check describes the files present at that time. TeslaUSB does not continuously audit remote files for later changes.
 
 ## Folders to sync
 

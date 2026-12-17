@@ -9,6 +9,7 @@ uses WAL-mode SQLite with periodic checkpoints, and writes temporary
 rclone credentials to tmpfs only for the duration of each upload.
 """
 
+import json
 import logging
 import os
 import posixpath
@@ -20,6 +21,11 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from services.cloud_verification import (
+    Comparison, ListingUnavailable, Remote, Source, SourceChanged, VerificationError,
+    cloud_settings, selection,
+)
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -28,8 +34,6 @@ logger = logging.getLogger(__name__)
 
 from config import (
     CLOUD_ARCHIVE_ENABLED,
-    CLOUD_ARCHIVE_PROVIDER,
-    CLOUD_ARCHIVE_REMOTE_PATH,
     CLOUD_ARCHIVE_SYNC_FOLDERS,
     CLOUD_ARCHIVE_PRIORITY_ORDER,
     CLOUD_ARCHIVE_MAX_UPLOAD_MBPS,
@@ -61,16 +65,6 @@ _RETRY_MAX_ATTEMPTS_MAX = 20
 _KNOWN_CLOUD_ROOTS = ("ArchivedClips", "RecentClips", "SentryClips",
                       "SavedClips", "TeslaTrackMode")
 
-# Event-style folder names — every entry under one of these on the
-# remote is a per-event SUBDIRECTORY containing the 6 cam clips +
-# event.json. Used by ``_reconcile_with_remote_legacy`` to know which
-# folders are worth a ``--dirs-only`` listing. These names are dictated
-# by Tesla firmware and never change at user request; they are
-# independent of the user-configurable ``cloud_archive.sync_folders``
-# setting (which controls what to UPLOAD, not what to RECONCILE — we
-# always want to mark already-uploaded events ``synced`` so a folder
-# the user temporarily unchecks doesn't trigger a re-upload when they
-# re-check it).
 _EVENT_FOLDER_NAMES = ("SentryClips", "SavedClips")
 
 
@@ -170,7 +164,7 @@ def canonical_cloud_path(file_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 _CLOUD_MODULE = "cloud_archive"
-_CLOUD_SCHEMA_VERSION = 5
+_CLOUD_SCHEMA_VERSION = 6
 
 # Key in ``cloud_archive_meta`` holding the ISO-8601 UTC timestamp at
 # which the user last reset the dashboard counters. ``get_sync_stats``
@@ -199,6 +193,17 @@ CREATE TABLE IF NOT EXISTS cloud_synced_files (
     retry_count INTEGER DEFAULT 0,
     last_error TEXT,
     previous_last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cloud_verification (
+    file_path TEXT PRIMARY KEY,
+    inventory TEXT NOT NULL,
+    verified_inventory TEXT,
+    target TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'none',
+    missing TEXT NOT NULL DEFAULT '[]',
+    mismatched TEXT NOT NULL DEFAULT '[]',
+    checked_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS cloud_sync_sessions (
@@ -1020,65 +1025,6 @@ _reconcile_live_event_queue_into_pipeline = (
 )
 
 
-def _dual_write_pipeline_cloud_synced(file_path: str,
-                                      remote_path: Optional[str],
-                                      status: str,
-                                      file_size: Optional[int] = None,
-                                      file_mtime: Optional[float] = None) -> None:
-    """Best-effort dual-write of a single ``cloud_synced_files`` row to
-    the unified ``pipeline_queue`` table (issue #184 Wave 4 — Phase I.1).
-
-    For one-off transitions (the ``uploading`` and ``queued`` insert
-    sites). Reconcile loops should use
-    :func:`_dual_write_pipeline_cloud_synced_batch` instead — it
-    collapses N per-row connections into one fsync.
-
-    Cross-DB write — opens a fresh ``geodata.db`` connection inside
-    :func:`pipeline_queue_service.dual_write_enqueue` and closes it.
-    Failures are logged at WARNING and swallowed; the legacy
-    ``cloud_synced_files`` row remains the source of truth in
-    Phase I.1.
-
-    The ``status`` parameter is the legacy status string ('pending',
-    'queued', 'uploading', 'synced', 'failed'); we translate to the
-    unified stage/status pair: ``synced`` rows become
-    ``stage='cloud_done', status='done'``; ``uploading``/``syncing``
-    become ``status='in_progress'``; everything else is ``'pending'``.
-    """
-    try:
-        from services import pipeline_queue_service as pqs
-        stage = (
-            pqs.STAGE_CLOUD_DONE if status == 'synced'
-            else pqs.STAGE_CLOUD_PENDING
-        )
-        unified_status = {
-            'pending': 'pending',
-            'queued': 'pending',
-            'uploading': 'in_progress',
-            'syncing': 'in_progress',
-            'synced': 'done',
-            'failed': 'failed',
-        }.get(status, 'pending')
-        pqs.dual_write_enqueue(
-            source_path=file_path,
-            stage=stage,
-            legacy_table=pqs.LEGACY_TABLE_CLOUD_SYNCED,
-            priority=pqs.PRIORITY_CLOUD_BULK,
-            dest_path=remote_path,
-            payload={
-                'file_size': file_size,
-                'file_mtime': file_mtime,
-                'legacy_status': status,
-            },
-            status=unified_status,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "pipeline_queue cloud-synced dual-write skipped for %s: %s",
-            file_path, e,
-        )
-
-
 def _dual_write_pipeline_cloud_synced_batch(
     items: List[Tuple[str, Optional[str], str]],
 ) -> None:
@@ -1139,11 +1085,6 @@ def _dual_write_pipeline_cloud_synced_state(
     next_retry_at: Optional[float] = None,
 ) -> None:
     """State-transition dual-write for cloud_synced_files (Wave 4 PR-B).
-
-    Unlike :func:`_dual_write_pipeline_cloud_synced` (which calls
-    ``dual_write_enqueue`` and is INSERT-OR-IGNORE), this updates an
-    existing pipeline_queue row to reflect a state transition (claim
-    success → 'in_progress' → 'done' / 'failed' / 'pending').
 
     Looked up by ``(stage='cloud_pending', source_path=file_path)``.
     Failures are swallowed at DEBUG.
@@ -1815,37 +1756,6 @@ def _peek_pipeline_cloud_pending(limit: int = _CLOUD_SHADOW_PEEK_CANDIDATE_COUNT
 # ---------------------------------------------------------------------------
 # Wave 4 PR-F3 (issue #184): cloud reader-switch helpers
 # ---------------------------------------------------------------------------
-# PR-F3 mirrors PR-F1's archive-worker reader switch for cloud_archive.
-# When ``CLOUD_ARCHIVE_USE_PIPELINE_READER`` is True (default OFF), the
-# drain pass replaces the disk-walk + ``cloud_synced_files`` filter with
-# a batch ``claim_next_for_stage`` against ``pipeline_queue``. The
-# upload loop body is structurally unchanged — it still iterates a list
-# of ``(event_dir, rel_path, event_size)`` tuples — so the existing
-# state-transition dual-write hooks (PR-B) drive the pipeline_queue row
-# from ``in_progress`` (set by claim) to ``done`` (set by the
-# ``cloud_synced_files`` UPDATE on success) without any new wiring.
-#
-# Cloud rows are mirrored from ``cloud_synced_files`` LAZILY: the
-# producer in ``_discover_events`` enqueues with
-# ``source_path = canonical_cloud_path("SentryClips/<event_dir>")`` (the
-# event DIRECTORY, NOT the event.json file inside it) but does NOT set
-# ``legacy_id`` because the corresponding ``cloud_synced_files`` row is
-# not created until upload starts. The PR-F4 live-event hook
-# (:func:`enqueue_live_event_from_event_json`) MUST canonicalise the
-# event directory the same way so the ``idx_pipeline_source_unique``
-# index dedups across producers — see that helper's "Canonical key"
-# docstring section. That's also why the release-claim helper uses the
-# cloud-specific :func:`pqs.release_pipeline_claim_by_source_path`
-# (added by PR-F3) instead of the legacy_id-keyed PR-F1 helper.
-# ---------------------------------------------------------------------------
-
-# Default upper bound on the number of rows claimed in a single drain
-# pass. The legacy disk-walk has no equivalent — it sees everything in
-# ``_discover_events`` then trims by cloud capacity. The reader path
-# claims a bounded batch so a cancel/error doesn't strand an unbounded
-# number of in_progress rows. ``recover_stale_claims_pipeline`` will
-# eventually release stragglers if the worker crashes mid-batch, but
-# bounding the batch keeps the recovery surface small.
 _CLOUD_PIPELINE_READER_BATCH_SIZE = 32
 
 
@@ -1853,53 +1763,9 @@ def _claim_via_pipeline_reader_cloud(
     worker_id: str,
     db_path: Optional[str] = None,
     limit: int = _CLOUD_PIPELINE_READER_BATCH_SIZE,
+    eligible=None,
 ) -> List[Tuple[str, str, int]]:
-    """Claim up to ``limit`` cloud_pending rows from pipeline_queue.
-
-    Wave 4 PR-F3 (issue #184): the cloud-side mirror of
-    :func:`archive_worker._claim_via_pipeline_reader`.
-
-    Returns a list of ``(event_dir, rel_path, event_size)`` tuples
-    shaped exactly like ``_discover_events`` so the existing
-    ``_drain_once`` upload loop can iterate the result without any
-    branch-by-branch changes.
-
-    Each successful claim atomically sets ``status='in_progress'``,
-    bumps ``attempts``, and persists ``claimed_by`` / ``claimed_at``.
-    Caller responsibilities:
-      * On upload success → existing PR-B dual-write hook fires from
-        ``cloud_synced_files`` UPDATE → pipeline row goes to
-        ``status='done'``. No PR-F3-specific code required.
-      * On upload failure → existing PR-B failure-mirror dual-write
-        hook updates ``last_error`` / ``attempts``. No PR-F3-specific
-        code required.
-      * On early cancel (cancel event fires mid-batch, leaving N
-        unprocessed claims) → caller MUST call
-        :func:`_release_cloud_pipeline_claims` with the unprocessed
-        ``rel_path`` list so those rows return to ``status='pending'``
-        and don't accrue ``attempts`` for work that never started.
-
-    Defensive cases (data-shape gaps that should never happen in
-    production but are handled instead of silently corrupting the
-    queue):
-      * Pipeline row missing ``source_path`` → moved to
-        ``status='dead_letter'`` (unrecoverable; an empty path is not
-        something a recovery cycle can fix). One WARNING per
-        occurrence — operators inspect via
-        ``/api/pipeline_queue/dead_letter``.
-      * Pipeline row's ``payload`` missing ``event_dir`` → released
-        back to ``pending`` so the next ``_discover_events`` pass
-        can re-enqueue with the correct payload. One WARNING per
-        occurrence.
-
-    The cloud reader claims a BATCH up front (vs. the per-row claim
-    archive_worker uses) because cloud_archive's drain loop is built
-    around iterating a discovered list, not "claim → process → claim
-    again". Re-shaping the loop to per-row claim would be an
-    invasive refactor with no measurable upside (cloud's per-event
-    dwell time is dominated by the rclone subprocess, not the claim
-    overhead).
-    """
+    """Prefer fresh paths and sizes over stale or missing payloads in old claims."""
     try:
         from services import pipeline_queue_service as pqs
     except Exception as e:  # noqa: BLE001
@@ -1915,6 +1781,7 @@ def _claim_via_pipeline_reader_cloud(
             row = pqs.claim_next_for_stage(
                 stage=pqs.STAGE_CLOUD_PENDING,
                 claimed_by=worker_id,
+                eligible=eligible,
                 db_path=db_path,
             )
         except Exception as e:  # noqa: BLE001
@@ -1925,8 +1792,8 @@ def _claim_via_pipeline_reader_cloud(
             break
         if row is None:
             break
-        rel_path = (row.get('source_path') or '').strip()
-        if not rel_path:
+        rel_path = row.get('source_path') or ''
+        if not rel_path.strip():
             # Unrecoverable data-shape gap — empty source_path can
             # never be matched by ``release_pipeline_claim_by_source_path``
             # (which keys on the ``(stage, source_path)`` UNIQUE index)
@@ -1961,6 +1828,9 @@ def _claim_via_pipeline_reader_cloud(
                 "source_path — moved to dead_letter (unrecoverable)",
                 row_id,
             )
+            continue
+        if eligible is not None:
+            claimed.append(eligible[rel_path])
             continue
         payload = row.get('payload') or {}
         event_dir = (payload.get('event_dir') or '').strip()
@@ -2073,7 +1943,7 @@ def _init_cloud_tables(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
 
     # Ensure module_versions table exists first
@@ -2180,6 +2050,15 @@ def _init_cloud_tables(db_path: str) -> sqlite3.Connection:
         # in ``get_sync_stats`` cheap even after years of sync history.
 
         if migration_ok:
+            # Older reconciliations trusted directory and file names alone.
+            conn.execute(
+                """UPDATE cloud_synced_files SET status='pending', synced_at=NULL
+                   WHERE status='synced' AND (
+                       file_path GLOB 'SentryClips/*' OR file_path GLOB 'SavedClips/*'
+                       OR file_path GLOB 'ArchivedClips/*')
+                   AND NOT EXISTS (SELECT 1 FROM cloud_verification v
+                                   WHERE v.file_path=cloud_synced_files.file_path)"""
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO module_versions (module, version, updated_at) "
                 "VALUES (?, ?, ?)",
@@ -2457,20 +2336,6 @@ def _score_event_priority(
 # File Discovery
 # ---------------------------------------------------------------------------
 
-def _fsync_db(conn: sqlite3.Connection) -> None:
-    """Commit and fsync the database to ensure durability after power loss."""
-    conn.commit()
-    try:
-        fd = os.open(conn.execute("PRAGMA database_list").fetchone()[2],
-                     os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except (OSError, TypeError):
-        pass  # Best-effort; WAL mode provides crash safety regardless
-
-
 def _read_sync_non_event_setting() -> bool:
     """Re-read ``cloud_archive.sync_non_event_videos`` from config.yaml.
 
@@ -2656,7 +2521,7 @@ def _mark_upload_failure(
     every cycle forever.
 
     Returns ``(post_status, post_retry_count)`` so the caller can mirror
-    the new state into ``pipeline_queue`` AFTER ``_fsync_db(conn)`` has
+    the new state into ``pipeline_queue`` after the transaction has
     committed the legacy row. Wave 4 PR-B invariant: legacy commit FIRST,
     then mirror — never the other way around. Returns ``None`` when the
     UPDATE matched zero rows.
@@ -2697,35 +2562,32 @@ def _mark_upload_failure(
 def _is_path_skipped(
     conn: Optional[sqlite3.Connection],
     rel_path: str,
+    path: Optional[str] = None,
+    target=None,
 ) -> bool:
-    """Phase 5.3 — streaming dedup check.
-
-    Replaces the legacy ``synced_paths`` in-memory set (which loaded EVERY
-    ``cloud_synced_files`` row matching ``status IN ('synced', 'dead_letter')``
-    into Python — ~8 MB on a year-old database). Now does one indexed
-    point-lookup per candidate event:
-
-    * The ``file_path TEXT NOT NULL UNIQUE`` constraint creates an implicit
-      unique index, so the lookup is O(log n) on the underlying B-tree.
-    * SQLite's prepared-statement cache on the connection means the SQL text
-      is parsed once and reused for every subsequent call.
-    * Memory overhead is the per-row tuple/dict the cursor returns — bounded
-      and freed immediately, vs the unbounded set that grew with database age.
-
-    Returns ``False`` when *conn* is ``None`` (matches legacy behaviour: no
-    connection means "we can't tell, don't filter") or when the query raises
-    (best-effort — the picker continues even if the DB is briefly busy).
-    """
+    """Skip dead letters and verified inventories that still match the source."""
     if conn is None:
         return False
     try:
         row = conn.execute(
-            "SELECT 1 FROM cloud_synced_files "
-            "WHERE file_path = ? AND status IN ('synced', 'dead_letter') "
-            "LIMIT 1",
-            (rel_path,),
+            "SELECT status FROM cloud_synced_files WHERE file_path = ? "
+            "AND status IN ('synced', 'dead_letter')", (rel_path,),
         ).fetchone()
-        return row is not None
+        if row is None or row[0] == 'dead_letter' or path is None:
+            return row is not None
+        proof = conn.execute(_CHECK_SQL + " WHERE c.file_path = ?", (rel_path,)).fetchone()
+        try:
+            if (proof and _check_details(proof, target or _target())["state"] == "verified"
+                    and Source.capture(path, rel_path).matches(json.loads(proof["inventory"]))):
+                return True
+        except (SourceChanged, OSError, ValueError):
+            pass
+        conn.execute(
+            "UPDATE cloud_synced_files SET status='pending', synced_at=NULL "
+            "WHERE file_path=? AND status='synced'", (rel_path,),
+        )
+        conn.commit()
+        return False
     except sqlite3.Error:
         # Best-effort dedup: SQLite errors (closed conn, locked DB, etc.)
         # mean we can't tell — let the picker through. Programmer errors
@@ -2770,6 +2632,7 @@ def _folder_of_event_rel(rel_path: str) -> str:
 def _discover_events(
     teslacam_path: str,
     conn: Optional[sqlite3.Connection] = None,
+    target=None,
 ) -> List[Tuple[str, str, int]]:
     """Find event directories and archived clips to sync.
 
@@ -2833,7 +2696,7 @@ def _discover_events(
             rel_path = canonical_cloud_path(f"{folder}/{entry}")
 
             # Skip events already confirmed synced (Phase 5.3 streaming check)
-            if _is_path_skipped(conn, rel_path):
+            if _is_path_skipped(conn, rel_path, event_dir, target):
                 continue
 
             # Calculate total size of all files in this event
@@ -2869,11 +2732,9 @@ def _discover_events(
                         fpath = os.path.join(ARCHIVE_DIR, f)
                         if os.path.isfile(fpath) and f.lower().endswith(('.mp4', '.ts')):
                             rel_path = canonical_cloud_path(f"ArchivedClips/{f}")
-                            if _is_path_skipped(conn, rel_path):
+                            if _is_path_skipped(conn, rel_path, fpath, target):
                                 continue
                             fsize = os.path.getsize(fpath)
-                            # Use the individual file path (not ARCHIVE_DIR)
-                            # so rclone copyto can handle file-to-file copy
                             events.append((fpath, rel_path, fsize))
                 except OSError:
                     pass
@@ -3099,365 +2960,81 @@ def _load_provider_creds() -> dict:
 # Cloud Reconciliation
 # ---------------------------------------------------------------------------
 
-def _list_remote_tree(
-    conf_path: str,
-    remote_path: str,
-    mem_flags: list,
-) -> Optional[Dict[str, Set[str]]]:
-    """Phase 5.4 — single-call batched remote listing.
-
-    Replaces 3 separate ``rclone lsf`` invocations (one per parent folder
-    in ``CLOUD_ARCHIVE_SYNC_FOLDERS`` plus one for ``ArchivedClips``) with
-    a single ``rclone lsf --recursive --max-depth=2`` call. Each rclone
-    invocation costs roughly 100–500 ms in subprocess + auth-handshake +
-    network round-trip overhead; collapsing them shaves ~1 s off every
-    reconcile pass and matches the spec in #102 (item 5.4).
-
-    Returns a dict keyed by parent folder name (e.g. ``"SentryClips"``,
-    ``"SavedClips"``, ``"ArchivedClips"``) mapping to a set of relative
-    entries directly under that parent. For event folders the entries
-    are sub-directory names (with the trailing slash that ``rclone lsf``
-    appends — used by the caller to distinguish dirs from files);
-    for ``ArchivedClips`` the entries are file basenames.
-
-    Returns ``None`` if the rclone call fails — the caller falls through
-    to the legacy per-folder path so reconciliation still happens (just
-    slower). Returns an empty dict if the remote is reachable but empty.
-    """
-    # Reconciliation must scan EVERY folder that could possibly contain
-    # previously-uploaded rows, not just the folders the operator is
-    # currently configured to sync. If the user unchecks ``SentryClips``
-    # today we still need to discover existing SentryClips rows on the
-    # remote so they get marked ``synced`` rather than re-uploaded the
-    # next time the box is checked. Use the canonical ``_KNOWN_CLOUD_ROOTS``
-    # list — it includes legacy ``RecentClips`` for installs that ever
-    # uploaded the rolling buffer before the folder choice was
-    # narrowed.
-    interest = list(_KNOWN_CLOUD_ROOTS)
-    try:
-        result = subprocess.run(
-            ["rclone", "lsf", "--config", conf_path,
-             "--recursive", "--max-depth", "2",
-             *mem_flags,
-             f"teslausb:{remote_path}/"],
-            capture_output=True, text=True, timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning("Reconcile timeout listing remote tree (>120s)")
-        return None
-    except Exception as e:
-        logger.warning("Reconcile error listing remote tree: %s", e)
-        return None
-
-    if result.returncode != 0:
-        logger.warning(
-            "rclone lsf --recursive returned %d; falling back to per-folder",
-            result.returncode,
-        )
-        return None
-
-    out: Dict[str, Set[str]] = {p: set() for p in interest}
-    for raw in result.stdout.split("\n"):
-        line = raw.strip()
-        if not line:
-            continue
-        # rclone lsf --recursive emits paths relative to the listed dir,
-        # e.g. "SentryClips/2026-05-12_10-00-00/" or
-        # "ArchivedClips/2026-05-12_10-00-00-front.mp4". --max-depth=2
-        # ensures we get exactly one slash inside ArchivedClips and at
-        # most one slash inside event folders (the trailing one for dirs).
-        parts = line.split("/", 1)
-        if len(parts) != 2:
-            continue
-        parent, rest = parts
-        if parent not in out:
-            continue
-        if not rest:
-            # Bare parent dir entry — skip.
-            continue
-        out[parent].add(rest)
-    return out
+def _target(creds=None, settings=None):
+    settings = settings or cloud_settings()
+    return json.dumps([settings.provider, settings.remote_path,
+                       (creds or {}).get("_destination_id")])
 
 
-def _reconcile_with_remote(
-    conn: sqlite3.Connection,
-    conf_path: str,
-    remote_path: str,
-    mem_flags: list,
-) -> int:
-    """Mark locally-pending files as synced if they already exist on the remote.
+def _current_target():
+    creds = _load_provider_creds()
+    return _target(creds) if creds else None
 
-    Phase 5.4 — uses ``_list_remote_tree`` for a single batched
-    ``rclone lsf --recursive --max-depth=2`` call, replacing the legacy
-    one-call-per-parent loop. Falls back to the legacy per-folder path
-    if the batched call fails so reconciliation still happens.
 
-    Updates matching DB entries from pending/failed → synced, and
-    inserts new 'synced' entries for remote files not yet tracked in the DB
-    (e.g., files uploaded before tracking was implemented).
-    Returns the number of entries reconciled.
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    reconciled = 0
-    # Defer dual-writes until AFTER ``conn.commit()`` so a crash
-    # mid-loop can't leave orphan ``pipeline_queue`` rows referencing
-    # legacy IDs that were never persisted. Single batched call also
-    # collapses N per-row geodata.db connections (~25 ms each on Pi
-    # Zero 2 W's SD) into one fsync — critical because reconcile
-    # fires on WiFi-up, when the SDIO bus is already busy.
-    pending_pipeline: List[Tuple[str, Optional[str], str]] = []
+def _pin_source(conn, local_path, key, target=None):
+    row = conn.execute(
+        "SELECT inventory FROM cloud_verification WHERE file_path=?", (key,),
+    ).fetchone()
+    previous = json.loads(row[0]) if row else {}
+    source = Source.capture(local_path, key)
+    lost = sorted(previous.keys() - source.files.keys())
+    shorter = sorted(n for n in previous.keys() & source.files.keys()
+                     if source.files[n][0] < previous[n][0])
+    pinned = {**previous, **source.files}
+    for name in shorter:
+        pinned[name] = previous[name]
+    conn.execute(
+        """INSERT INTO cloud_verification
+           (file_path, inventory, target, missing, mismatched, checked_at)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(file_path) DO UPDATE SET
+           inventory=excluded.inventory, target=excluded.target, level='none',
+           missing=excluded.missing, mismatched=excluded.mismatched,
+           checked_at=excluded.checked_at""",
+        (key, json.dumps(pinned), target or _target(),
+         json.dumps(lost), json.dumps(shorter), time.time()),
+    )
+    if lost or shorter or any(stamp[0] <= 0 for stamp in source.files.values()):
+        raise SourceChanged("Source files disappeared, shrank or are empty")
+    return source
 
-    tree = _list_remote_tree(conf_path, remote_path, mem_flags)
-    if tree is None:
-        # Fallback: legacy per-folder listing keeps reconcile working
-        # even when the batched call fails (network blip, rclone version
-        # mismatch, etc.). Same behaviour as before this PR.
-        return _reconcile_with_remote_legacy(
-            conn, conf_path, remote_path, mem_flags,
-        )
 
-    # List event directories on remote (SentryClips/*, SavedClips/*) — now
-    # served from the single batched listing. Folder set is fixed by Tesla
-    # firmware (``_EVENT_FOLDER_NAMES``); reconciliation must scan these
-    # regardless of which folders the user currently has checked in
-    # Settings — see ``_EVENT_FOLDER_NAMES`` docstring for why.
-    for folder in _EVENT_FOLDER_NAMES:
-        try:
-            entries = tree.get(folder, set())
-            # event-dir entries have a trailing slash from rclone lsf;
-            # files (which shouldn't appear in event parents but might
-            # from earlier corruption) get filtered out here.
-            remote_dirs = {e.rstrip('/') for e in entries if e.endswith('/')}
-            if not remote_dirs:
-                continue
+def _record_comparison(conn, key, result):
+    conn.execute(
+        """UPDATE cloud_verification SET
+           verified_inventory=CASE WHEN ? THEN inventory ELSE verified_inventory END,
+           level=?, missing=?, mismatched=?, checked_at=? WHERE file_path=?""",
+        (result.verified, result.level, json.dumps(result.missing), json.dumps(result.mismatched),
+         time.time(), key),
+    )
 
-            for dirname in remote_dirs:
-                rel_path = canonical_cloud_path(f"{folder}/{dirname}")
-                remote_dest = f"teslausb:{remote_path}/{rel_path}"
 
-                # Update existing pending/failed entries
-                cur = conn.execute(
-                    """UPDATE cloud_synced_files
-                       SET status = 'synced', synced_at = ?,
-                           remote_path = ?, last_error = NULL
-                       WHERE file_path = ? AND status IN ('pending', 'failed')""",
-                    (now_iso, remote_dest, rel_path)
-                )
-                if cur.rowcount > 0:
-                    reconciled += cur.rowcount
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-                    continue
-
-                # If not in DB at all, insert as synced (event dirs)
-                existing = conn.execute(
-                    "SELECT status FROM cloud_synced_files WHERE file_path = ?",
-                    (rel_path,)
-                ).fetchone()
-                if not existing:
-                    conn.execute(
-                        """INSERT INTO cloud_synced_files
-                           (file_path, status, synced_at, remote_path)
-                           VALUES (?, 'synced', ?, ?)""",
-                        (rel_path, now_iso, remote_dest)
-                    )
-                    reconciled += 1
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-        except Exception as e:
-            logger.warning("Reconcile error for %s: %s", folder, e)
-
-    # ArchivedClips files — also from the same batched listing.
-    try:
-        entries = tree.get("ArchivedClips", set())
-        # Strip trailing slashes too — rclone lsf may return directory
-        # entries when a folder gets mistakenly created on the remote
-        # (PRE-2.7 this produced corrupt rows like
-        # ``ArchivedClips/foo.mp4/`` that broke later dedup checks).
-        remote_files = {e.rstrip('/') for e in entries if e.strip()}
-        for filename in remote_files:
-            if not filename:
-                continue
-            rel_path = canonical_cloud_path(f"ArchivedClips/{filename}")
-            remote_dest = f"teslausb:{remote_path}/{rel_path}"
-
+def _reconcile_with_remote(conn, remote, candidates, target):
+    sources = []
+    with conn:
+        for local_path, key, size in candidates:
             cur = conn.execute(
-                """UPDATE cloud_synced_files
-                   SET status = 'synced', synced_at = ?,
-                       remote_path = ?, last_error = NULL
-                   WHERE file_path = ? AND status IN ('pending', 'failed')""",
-                (now_iso, remote_dest, rel_path)
+                """INSERT INTO cloud_synced_files (file_path, file_size, status)
+                   VALUES (?, ?, 'pending') ON CONFLICT(file_path) DO UPDATE SET
+                   status='pending', synced_at=NULL, file_size=excluded.file_size
+                   WHERE status != 'dead_letter'""", (key, size),
             )
-            if cur.rowcount > 0:
-                reconciled += cur.rowcount
-                pending_pipeline.append((rel_path, remote_dest, 'synced'))
+            if not cur.rowcount:
                 continue
-
-            existing = conn.execute(
-                "SELECT status FROM cloud_synced_files WHERE file_path = ?",
-                (rel_path,)
-            ).fetchone()
-            if not existing:
+            try:
+                sources.append(_pin_source(conn, local_path, key, target))
+            except (SourceChanged, OSError, ValueError):
                 conn.execute(
-                    """INSERT INTO cloud_synced_files
-                       (file_path, status, synced_at, remote_path)
-                       VALUES (?, 'synced', ?, ?)""",
-                    (rel_path, now_iso, remote_dest)
+                    """INSERT INTO cloud_verification(file_path,inventory,target,checked_at)
+                       VALUES (?,'{}',?,?) ON CONFLICT(file_path) DO UPDATE SET
+                       level='none', checked_at=excluded.checked_at""",
+                    (key, target, time.time()),
                 )
-                reconciled += 1
-                pending_pipeline.append((rel_path, remote_dest, 'synced'))
-    except Exception as e:
-        logger.warning("Reconcile error for ArchivedClips: %s", e)
-
-    if reconciled:
-        conn.commit()
-        logger.info("Cloud reconciliation: marked %d already-uploaded entries as synced", reconciled)
-
-    # Flush deferred pipeline_queue dual-writes AFTER the legacy
-    # commit succeeds. One connection / one fsync for the whole batch.
-    if pending_pipeline:
-        _dual_write_pipeline_cloud_synced_batch(pending_pipeline)
-
-    return reconciled
-
-
-def _reconcile_with_remote_legacy(
-    conn: sqlite3.Connection,
-    conf_path: str,
-    remote_path: str,
-    mem_flags: list,
-) -> int:
-    """Pre-Phase-5.4 reconcile: one ``rclone lsf`` call per parent folder.
-
-    Kept as a fallback for ``_reconcile_with_remote`` when the single
-    batched ``--recursive --max-depth=2`` call fails — slower but
-    proven against every rclone version this device has shipped with.
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    reconciled = 0
-    pending_pipeline: List[Tuple[str, Optional[str], str]] = []
-
-    # List event directories on remote (SentryClips/*, SavedClips/*).
-    # Folder set is fixed by Tesla firmware (``_EVENT_FOLDER_NAMES``); see
-    # the constant docstring for why this is NOT
-    # ``CLOUD_ARCHIVE_SYNC_FOLDERS``.
-    for folder in _EVENT_FOLDER_NAMES:
-        try:
-            result = subprocess.run(
-                ["rclone", "lsf", "--config", conf_path,
-                 "--dirs-only", *mem_flags,
-                 f"teslausb:{remote_path}/{folder}/"],
-                capture_output=True, text=True, timeout=60,
-            )
-            if result.returncode != 0:
-                continue
-            remote_dirs = {d.rstrip('/') for d in result.stdout.strip().split('\n') if d.strip()}
-            if not remote_dirs:
-                continue
-
-            for dirname in remote_dirs:
-                rel_path = canonical_cloud_path(f"{folder}/{dirname}")
-                remote_dest = f"teslausb:{remote_path}/{rel_path}"
-
-                # Update existing pending/failed entries
-                cur = conn.execute(
-                    """UPDATE cloud_synced_files
-                       SET status = 'synced', synced_at = ?,
-                           remote_path = ?, last_error = NULL
-                       WHERE file_path = ? AND status IN ('pending', 'failed')""",
-                    (now_iso, remote_dest, rel_path)
+                conn.execute(
+                    "UPDATE cloud_synced_files SET last_error='Waiting for stable source' "
+                    "WHERE file_path=?", (key,),
                 )
-                if cur.rowcount > 0:
-                    reconciled += cur.rowcount
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-                    continue
+    return sources, remote.batch(sources) if sources else None
 
-                # If not in DB at all, insert as synced (pre-tracking upload)
-                existing = conn.execute(
-                    "SELECT status FROM cloud_synced_files WHERE file_path = ?",
-                    (rel_path,)
-                ).fetchone()
-                if not existing:
-                    conn.execute(
-                        """INSERT INTO cloud_synced_files
-                           (file_path, status, synced_at, remote_path)
-                           VALUES (?, 'synced', ?, ?)""",
-                        (rel_path, now_iso, remote_dest)
-                    )
-                    reconciled += 1
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-        except subprocess.TimeoutExpired:
-            logger.warning("Reconcile timeout listing %s", folder)
-        except Exception as e:
-            logger.warning("Reconcile error for %s: %s", folder, e)
-
-    # List ArchivedClips files on remote
-    try:
-        result = subprocess.run(
-            ["rclone", "lsf", "--config", conf_path,
-             *mem_flags,
-             f"teslausb:{remote_path}/ArchivedClips/"],
-            capture_output=True, text=True, timeout=60,
-        )
-        if result.returncode == 0:
-            # Strip trailing slashes too — rclone lsf may return directory
-            # entries when a folder gets mistakenly created on the remote
-            # (PRE-2.7 this produced corrupt rows like
-            # ``ArchivedClips/foo.mp4/`` that broke later dedup checks).
-            remote_files = {
-                f.strip().rstrip('/')
-                for f in result.stdout.strip().split('\n') if f.strip()
-            }
-            for filename in remote_files:
-                if not filename:
-                    continue
-                rel_path = canonical_cloud_path(f"ArchivedClips/{filename}")
-                remote_dest = f"teslausb:{remote_path}/{rel_path}"
-
-                cur = conn.execute(
-                    """UPDATE cloud_synced_files
-                       SET status = 'synced', synced_at = ?,
-                           remote_path = ?, last_error = NULL
-                       WHERE file_path = ? AND status IN ('pending', 'failed')""",
-                    (now_iso, remote_dest, rel_path)
-                )
-                if cur.rowcount > 0:
-                    reconciled += cur.rowcount
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-                    continue
-
-                existing = conn.execute(
-                    "SELECT status FROM cloud_synced_files WHERE file_path = ?",
-                    (rel_path,)
-                ).fetchone()
-                if not existing:
-                    conn.execute(
-                        """INSERT INTO cloud_synced_files
-                           (file_path, status, synced_at, remote_path)
-                           VALUES (?, 'synced', ?, ?)""",
-                        (rel_path, now_iso, remote_dest)
-                    )
-                    reconciled += 1
-                    pending_pipeline.append((rel_path, remote_dest, 'synced'))
-    except Exception as e:
-        logger.warning("Reconcile error for ArchivedClips: %s", e)
-
-    if reconciled:
-        conn.commit()
-        logger.info(
-            "Cloud reconciliation (legacy fallback): marked %d already-uploaded entries as synced",
-            reconciled,
-        )
-
-    # Flush deferred pipeline_queue dual-writes AFTER the legacy
-    # commit succeeds. One connection / one fsync for the whole batch.
-    if pending_pipeline:
-        _dual_write_pipeline_cloud_synced_batch(pending_pipeline)
-
-    return reconciled
-
-
-# ---------------------------------------------------------------------------
-# WiFi Detection
-# ---------------------------------------------------------------------------
 
 def _is_wifi_connected() -> bool:
     """Check if connected to WiFi (not AP mode only)."""
@@ -3481,11 +3058,7 @@ def _is_wifi_connected() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Reusable rclone upload helper (shared with Live Event Sync)
-# ---------------------------------------------------------------------------
-
-# Memory-safe rclone flags for Pi Zero 2 W. Module-level constant so both
-# the cloud-sync loop and the Live Event Sync worker pin the same envelope.
+# Memory limits for the Pi Zero 2 W
 RCLONE_MEM_FLAGS: List[str] = [
     "--buffer-size", "0",
     "--transfers", "1",
@@ -3493,87 +3066,116 @@ RCLONE_MEM_FLAGS: List[str] = [
 ]
 
 
-def upload_path_via_rclone(
-    local_path: str,
-    remote_dest: str,
-    conf_path: str,
-    max_upload_mbps: int,
-    timeout_seconds: int = 3600,
-    proc_callback=None,
-    mem_flags: Optional[List[str]] = None,
-) -> Tuple[int, str]:
-    """Upload a file or directory via rclone, returning (returncode, stderr).
-
-    Picks ``copyto`` for files and ``copy`` for directories. Wraps the
-    call in ``nice -n 19`` + ``ionice -c 3`` so the gadget endpoint and
-    web service stay responsive.
-
-    The caller passes a ``proc_callback`` to track the live subprocess for
-    cancellation: it is invoked with the ``subprocess.Popen`` instance
-    immediately after spawn, and again with ``None`` when the process
-    exits. Pass ``None`` to disable tracking.
-
-    Designed for one upload at a time. The Pi Zero 2 W cannot afford
-    parallel rclone subprocesses, so callers must ensure only one
-    upload is in flight via the global task_coordinator.
-    """
-    if mem_flags is None:
-        mem_flags = RCLONE_MEM_FLAGS
-
-    is_single_file = os.path.isfile(local_path)
-    rclone_cmd = "copyto" if is_single_file else "copy"
-
-    proc: Optional[subprocess.Popen] = None
+def _copy_files(source, names, remote, *, replace):
+    global _sync_rclone_proc
+    # A filtered listing can miss an existing case alias. Look up the
+    # destination directly for creates and never replace it on that path.
+    mode = ["--ignore-times"] if replace else ["--no-traverse", "--ignore-existing"]
     try:
         proc = subprocess.Popen(
             [
                 "nice", "-n", "19",
                 "ionice", "-c", "3",
-                "rclone", rclone_cmd,
-                "--config", conf_path,
-                "--bwlimit", f"{max_upload_mbps}M",
-                "--size-only",
+                "rclone", "copy", *remote.flags,
+                "--bwlimit", f"{CLOUD_ARCHIVE_MAX_UPLOAD_MBPS}M",
+                "--files-from-raw", "-", *mode,
                 "--stats", "0",
                 "--log-level", "ERROR",
-                *mem_flags,
-                local_path,
-                remote_dest,
+                str(source.root),
+                f"{remote.root}/{source.prefix}",
             ],
-            # stdout → DEVNULL: rclone prints nothing useful with
-            # --stats 0 and --log-level ERROR, and capturing it would
-            # accumulate in Python memory against the Pi Zero 2 W
-            # peak-RSS budget on long uploads.
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
         )
-        if proc_callback is not None:
-            try:
-                proc_callback(proc)
-            except Exception as e:
-                logger.warning("proc_callback raised: %s", e)
+        _sync_rclone_proc = proc
         try:
-            _, stderr = proc.communicate(timeout=timeout_seconds)
-            returncode = proc.returncode
+            proc.communicate(selection(names), timeout=3600)
+            return proc.returncode
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
-            returncode = -1
-            stderr = f"Upload timed out ({timeout_seconds}s)"
+            return -1
     finally:
-        if proc_callback is not None:
-            try:
-                proc_callback(None)
-            except Exception:
-                pass
+        _sync_rclone_proc = None
 
-    # Cap stderr to a bounded tail so a chatty rclone failure can't
-    # blow the Pi Zero 2 W RSS budget. 8 KB is plenty of context for
-    # diagnosing the failure; longer outputs are truncated.
-    out = stderr or ""
-    if len(out) > 8192:
-        out = "...(truncated)...\n" + out[-8000:]
-    return returncode, out
+
+def _sync_one(conn, source, remote, batch, remaining, cancel):
+    key = source.key
+    reserved = 0
+    result = Comparison()
+    error = None
+    deferred = None
+    try:
+        result = remote.compare(source, batch)
+        previous = conn.execute(
+            "SELECT verified_inventory FROM cloud_verification WHERE file_path=?", (key,)
+        ).fetchone()
+        verified = json.loads(previous[0] or "{}")
+        if result.remote_larger or source.changed(verified, result.mismatched):
+            raise SourceChanged("Preserving conflicting remote footage")
+        if result.repair and not cancel.is_set():
+            required = sum(source.files[n][0] for n in result.repair)
+            if remaining is not None and required > remaining:
+                deferred = "Cloud storage full"
+            else:
+                with conn:
+                    _record_comparison(conn, key, result)
+                    conn.execute(
+                        "UPDATE cloud_synced_files SET status='uploading' WHERE file_path=?",
+                        (key,),
+                    )
+                code = 0
+                for names, replace in ((result.missing, False), (result.mismatched, True)):
+                    if names and not code and not cancel.is_set():
+                        source.check()
+                        reserved += sum(source.files[n][0] for n in names)
+                        code = _copy_files(source, names, remote, replace=replace)
+                if not cancel.is_set():
+                    result = remote.compare(source)
+                    if code or not result.verified:
+                        error = "Transfer incomplete"
+        if result.level == "size" and source.changed(verified, source.files):
+            raise SourceChanged("Changed source needs a matching hash")
+        source.check()
+    except SourceChanged:
+        deferred = "Waiting for stable source"
+    except ListingUnavailable as exc:
+        deferred = str(exc)
+    except (VerificationError, OSError) as exc:
+        error = str(exc) if isinstance(exc, VerificationError) else "Unable to check source or transfer"
+    if cancel.is_set():
+        deferred = "Interrupted"
+    if error or deferred:
+        result = Comparison(result.missing, result.mismatched)
+    status = _publish_check(conn, source, remote, result, error, deferred)
+    return status, reserved, deferred
+
+
+def _publish_check(conn, source, remote, result, error, deferred):
+    key = source.key
+    with conn:
+        _record_comparison(conn, key, result)
+        if deferred:
+            conn.execute(
+                "UPDATE cloud_synced_files SET status='pending', last_error=? WHERE file_path=?",
+                (deferred, key),
+            )
+            status = "pending"
+        elif result.verified:
+            conn.execute(
+                """UPDATE cloud_synced_files SET status='synced', synced_at=?, remote_path=?,
+                       retry_count=0, last_error=NULL, file_size=? WHERE file_path=?""",
+                (datetime.now(timezone.utc).isoformat(), f"{remote.root}/{key}", source.size, key),
+            )
+            status = "synced"
+        else:
+            post = _mark_upload_failure(conn, key, error or "Verification incomplete")
+            status = post[0] if post else "pending"
+    from services import pipeline_queue_service as pqs
+    pqs.finish_cloud_check(key, status, error or deferred)
+    return status
 
 
 # Public re-exports for shared use by the Live Event Sync subsystem.
@@ -3595,37 +3197,9 @@ def _drain_once(
     db_path: str,
     trigger: str,
 ) -> bool:
-    """Single drain pass: discover events, upload one at a time, exit.
-
-    Phase 3b (#99): split out from the old ``_run_sync`` so the
-    long-lived ``_worker_loop`` can call it on every wake without
-    spawning a new thread. The function body is structurally
-    identical to the old implementation — same task-coordinator
-    contract, same LES yield-between-files contract, same per-row
-    DB updates — only the entry signature changed:
-
-    * In-flight cancellation is read from ``_drain_cancel`` (set by
-      ``stop_sync()``) **OR** ``_worker_stop`` (set by ``stop()``
-      for terminal worker shutdown). The worker only reuses the
-      latter for permanent shutdown so a "Stop Sync" UI click can
-      cancel the current upload pass without killing the worker
-      thread itself.
-    * Returns ``True`` only when at least one file was uploaded,
-      ``False`` for no-op drains (empty queue, cloud full, lock
-      contention, WiFi down). The worker uses this to decide
-      whether to immediately re-wake (more work might be ready)
-      or sleep (no work was found this pass — don't hot-loop).
-    """
+    """Return True if at least one event was verified this pass."""
     global _sync_status
 
-    # Compose an "either" event so per-file checks below short-circuit
-    # on either ``_drain_cancel`` (set by ``stop_sync``) or
-    # ``_worker_stop`` (set by ``stop``). Only ``.is_set()`` is exercised
-    # by the drain loop today; we deliberately do NOT expose ``set``,
-    # ``clear``, or ``wait`` because those would have asymmetric
-    # semantics (which underlying event do we mutate?) and become a
-    # footgun for future code. If a future caller needs to mutate the
-    # composite, it should operate on the underlying events directly.
     class _EitherEvent:
         __slots__ = ("_a", "_b")
 
@@ -3638,16 +3212,6 @@ def _drain_once(
 
     cancel_event = _EitherEvent(_drain_cancel, _worker_stop)
 
-    # Acquire the global heavy-task lock so the indexer and archiver
-    # don't run concurrently (Pi Zero has limited CPU/IO).
-    #
-    # Phase 2.9 (#97 item 2.9): track ``lock_held`` so the ``finally``
-    # block only releases when we actually hold the lock. Without this
-    # flag, the yield-to-LES path (below) that fails to re-acquire would
-    # cause ``release_task`` to log a spurious
-    # ``"tried to release but X holds the lock"`` warning. The warning
-    # is harmless (coordinator handles it gracefully) but appears as a
-    # yellow flag in the logs and confuses anyone reading them.
     from services.task_coordinator import acquire_task, release_task
     if not acquire_task('cloud_sync'):
         _sync_status.update({
@@ -3655,7 +3219,6 @@ def _drain_once(
             "progress": "Skipped: another task is running",
         })
         return False
-    lock_held = True
 
     _sync_status.update({
         "running": True,
@@ -3671,6 +3234,7 @@ def _drain_once(
     })
 
     conn: Optional[sqlite3.Connection] = None
+    conf_path = None
     session_id: Optional[int] = None
     files_synced = 0
     bytes_transferred = 0
@@ -3706,51 +3270,25 @@ def _drain_once(
         except Exception:
             pass
 
-        # Wave 4 PR-F3 (issue #184): reader-switch branch.
-        #
-        # When ``CLOUD_ARCHIVE_USE_PIPELINE_READER`` is ON, the work
-        # list comes from claiming rows out of ``pipeline_queue``
-        # instead of walking the disk. The producer hook in
-        # ``_discover_events`` (PR-F2) feeds the queue, so the two
-        # flags are effectively coupled in production: turning the
-        # reader on without the producer would yield an empty queue
-        # and starve uploads. The shadow path (PR-F2) is auto-skipped
-        # when reader is ON because comparing the legacy reader's
-        # pick against ourselves is moot.
-        #
-        # Each claimed row goes to ``status='in_progress'`` and bumps
-        # ``attempts``. The existing per-event upload loop's
-        # state-transition dual-writes (PR-B) drive the row to
-        # ``status='done'`` on success and ``status='pending'/
-        # 'failed'/'dead_letter'`` on failure — no PR-F3-specific
-        # success/failure wiring required. Only the EARLY-CANCEL case
-        # needs a release pass (handled in the ``finally`` block at
-        # the end of this function so cancel/exception/cloud-full all
-        # release stragglers).
+        creds = _load_provider_creds()
+        settings = cloud_settings()
+        if not settings.provider:
+            raise RuntimeError("No cloud destination configured")
+        target = _target(creds, settings)
+        discovered = _discover_events(teslacam_path, conn=conn, target=target)
         used_pipeline_reader = _use_pipeline_reader_enabled()
+        from services import pipeline_queue_service as pqs
+        try:
+            pqs.refresh_cloud_checks(discovered, conn)
+        except sqlite3.Error as exc:
+            logger.warning("Cloud mirror unavailable: %s", exc)
+            used_pipeline_reader = False
         if used_pipeline_reader:
-            try:
-                to_sync = _claim_via_pipeline_reader_cloud(
-                    worker_id='cloud_archive',
-                    db_path=None,
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "_claim_via_pipeline_reader_cloud raised: %s — "
-                    "falling back to legacy disk-walk for this drain",
-                    e,
-                )
-                to_sync = _discover_events(teslacam_path, conn=conn)
-                used_pipeline_reader = False
-            else:
-                # Track the claimed paths so the finally block can
-                # release any stragglers if the upload loop exits
-                # early (cancel, cloud-full, exception).
-                unprocessed_pipeline_claims = [
-                    rel_path for _, rel_path, _ in to_sync
-                ]
+            eligible = {item[1]: item for item in discovered}
+            to_sync = _claim_via_pipeline_reader_cloud(worker_id='cloud_archive', eligible=eligible)
+            unprocessed_pipeline_claims = [key for _, key, _ in to_sync]
         else:
-            to_sync = _discover_events(teslacam_path, conn=conn)
+            to_sync = discovered
 
         # Wave 4 PR-F2 (issue #184): SHADOW comparison against the
         # unified ``pipeline_queue`` cloud_pending stage. Cheap (one
@@ -3801,16 +3339,11 @@ def _drain_once(
         _sync_status["progress"] = f"Syncing {len(to_sync)} events…"
         logger.info("Cloud sync: %d events to upload (trigger=%s)", len(to_sync), trigger)
 
-        # Load credentials
-        creds = _load_provider_creds()
         if not creds:
             raise RuntimeError("Cloud provider credentials unavailable")
 
-        remote_path = CLOUD_ARCHIVE_REMOTE_PATH
-        max_mbps = CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
-
         # Write rclone conf and refresh token once up front
-        conf_path = _write_rclone_conf(CLOUD_ARCHIVE_PROVIDER, creds)
+        conf_path = _write_rclone_conf(settings.provider, creds, "cloud-drain.conf")
 
         # Phase 5.7: a single ``rclone about`` call serves BOTH
         # purposes — token refresh AND capacity check. The legacy
@@ -3834,7 +3367,7 @@ def _drain_once(
             # (some providers omit ``free`` from the JSON).
             try:
                 from services.cloud_rclone_service import _capture_refreshed_token
-                _capture_refreshed_token(creds)
+                _capture_refreshed_token(creds, conf_path)
             except Exception:
                 pass
 
@@ -3859,252 +3392,42 @@ def _drain_once(
         except Exception as e:
             logger.warning("Could not check cloud storage: %s", e)
 
-        # If we know cloud capacity, trim the sync list to what fits
-        cloud_bytes_remaining = cloud_free_bytes
-        if cloud_bytes_remaining is not None and cloud_bytes_remaining <= 0:
-            _sync_status.update({
-                "running": False,
-                "progress": "Cloud storage full",
-                "error": "Not enough cloud storage — free up space or upgrade your plan",
-            })
-            logger.warning("Cloud sync aborted: no free cloud storage")
-            if session_id is not None:
-                conn.execute(
-                    "UPDATE cloud_sync_sessions SET ended_at = ?, status = 'completed', "
-                    "files_synced = 0, bytes_transferred = 0, "
-                    "error_msg = 'Cloud storage full' WHERE id = ?",
-                    (datetime.now(timezone.utc).isoformat(), session_id),
-                )
-                conn.commit()
-            # Cloud is full — no work performed. Return False so the
-            # worker idles. A user freeing space + clicking "Sync Now"
-            # will re-wake; the periodic idle timeout also retries.
-            return False
-
-        # Memory-safe flags for Pi Zero 2W
-        mem_flags = ["--buffer-size", "0", "--transfers", "1", "--checkers", "1"]
-
-        # Reconcile DB with cloud: mark files already on remote as synced.
-        # This catches files uploaded before tracking was added, or by a
-        # previous run that crashed before updating the DB.
-        _sync_status["progress"] = "Reconciling with cloud…"
-        try:
-            _reconcile_with_remote(conn, conf_path, remote_path, mem_flags)
-        except Exception as e:
-            logger.warning("Cloud reconciliation failed (non-fatal): %s", e)
-
-        # I/O throttle: pause between event uploads to avoid saturating
-        # the SD card (shared with USB gadget and archive service)
-        _INTER_UPLOAD_SLEEP = 2.0  # seconds
-
-        for idx, (event_dir, rel_path, event_size) in enumerate(to_sync):
+        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS)
+        for start in range(0, len(to_sync), _CLOUD_PIPELINE_READER_BATCH_SIZE):
             if cancel_event.is_set():
-                _sync_status["progress"] = "Cancelled"
-                logger.info("Cloud sync cancelled after %d events", files_synced)
                 break
-
-            _sync_status.update({
-                "files_done": files_synced,
-                "current_file": rel_path,
-                "current_file_size": event_size,
-                "progress": f"Uploading {files_synced + 1}/{len(to_sync)}: {rel_path}",
-            })
-
-            remote_dest = f"teslausb:{remote_path}/{rel_path}"
-            logger.info("Sync: [%d/%d] %s (%d bytes)",
-                        idx + 1, len(to_sync), rel_path, event_size)
-
-            # Cloud space check — skip this file if it won't fit
-            if cloud_bytes_remaining is not None and event_size > cloud_bytes_remaining:
-                skipped = len(to_sync) - idx
-                logger.warning(
-                    "Cloud storage full: %.1f MB remaining, need %.1f MB for %s (%d events skipped)",
-                    cloud_bytes_remaining / (1024 * 1024),
-                    event_size / (1024 * 1024),
-                    rel_path, skipped,
-                )
-                _sync_status["progress"] = (
-                    f"Cloud full after {files_synced} events — "
-                    f"{skipped} skipped (upgrade storage or free space)"
-                )
-                _sync_status["error"] = "Cloud storage full"
-                # Wave 4 PR-F3 (issue #184): the cloud-full skip
-                # leaves the current row + all remaining rows
-                # unprocessed. The break drops to the loop exit so
-                # the finally block can release the entire residual
-                # ``unprocessed_pipeline_claims`` list back to
-                # pending — including this row, which we have NOT
-                # yet removed from the tracking list.
-                break
-
-            # Mark event as uploading in the tracking database
-            conn.execute(
-                """INSERT OR REPLACE INTO cloud_synced_files
-                   (file_path, file_size, file_mtime, status, retry_count, last_error)
-                   VALUES (?, ?, ?, 'uploading',
-                           COALESCE((SELECT retry_count FROM cloud_synced_files WHERE file_path = ?), 0),
-                           NULL)""",
-                (rel_path, event_size, time.time(), rel_path)
-            )
-            _fsync_db(conn)
-            _dual_write_pipeline_cloud_synced(
-                rel_path, None, 'uploading',
-                file_size=event_size, file_mtime=time.time(),
-            )
-
-            # Use the shared rclone helper. It handles copy-vs-copyto,
-            # nice/ionice, bwlimit, timeout, and stderr capture.
-            # Default size+mtime check catches partial uploads.
-            def _track_proc(proc):
-                global _sync_rclone_proc
-                _sync_rclone_proc = proc
-
-            try:
-                returncode, stderr = upload_path_via_rclone(
-                    event_dir,
-                    remote_dest,
-                    conf_path,
-                    max_mbps,
-                    timeout_seconds=3600,
-                    proc_callback=_track_proc,
-                    mem_flags=mem_flags,
-                )
-
-                if cancel_event.is_set():
-                    # Process was killed by stop_sync — don't mark as failed
-                    logger.info("Sync: %s interrupted by stop request", rel_path)
-                    conn.execute(
-                        "UPDATE cloud_synced_files SET status = 'pending' WHERE file_path = ?",
-                        (rel_path,)
-                    )
-                    _fsync_db(conn)
-                    _dual_write_pipeline_cloud_synced_state(
-                        rel_path, status='pending',
-                    )
-                    # Wave 4 PR-F3 (issue #184): the dual-write above
-                    # already returned this row to status='pending';
-                    # don't let the finally block double-release it
-                    # (which would overwrite the dual-write's
-                    # last_error with a misleading "drain ended
-                    # early" stamp).
+            _sync_status["progress"] = "Checking cloud files…"
+            candidates = to_sync[start:start + _CLOUD_PIPELINE_READER_BATCH_SIZE]
+            sources, batch = _reconcile_with_remote(conn, remote, candidates, target)
+            ready = {s.key for s in sources}
+            for _, key, _ in candidates:
+                if key not in ready:
+                    pqs.finish_cloud_check(key, "pending", "Waiting for stable source")
                     if used_pipeline_reader:
-                        try:
-                            unprocessed_pipeline_claims.remove(rel_path)
-                        except ValueError:
-                            pass
+                        unprocessed_pipeline_claims.remove(key)
+            for source in sources:
+                if cancel_event.is_set():
                     break
-
-                if returncode == 0:
-                    files_synced += 1
-                    bytes_transferred += event_size
-                    _sync_status["bytes_transferred"] = bytes_transferred
-                    _sync_status["files_done"] = files_synced
-                    logger.info("Sync: [%d/%d] %s OK", idx + 1, len(to_sync), rel_path)
-
-                    # Track remaining cloud space
-                    if cloud_bytes_remaining is not None:
-                        cloud_bytes_remaining -= event_size
-
-                    # Mark as synced with timestamp — the critical tracking step
-                    now_synced = datetime.now(timezone.utc).isoformat()
-                    # Wave 4 PR-B (review #191 Info #7): capture
-                    # pipeline_queue's completed_at BEFORE the legacy
-                    # UPDATE so the mirror reflects the moment the
-                    # legacy commit/fsync actually happened.
-                    completed_at = time.time()
-                    conn.execute(
-                        """UPDATE cloud_synced_files
-                           SET status = 'synced', synced_at = ?, remote_path = ?,
-                               retry_count = 0, last_error = NULL
-                           WHERE file_path = ?""",
-                        (now_synced, remote_dest, rel_path)
-                    )
-                    _fsync_db(conn)
-                    # Wave 4 PR-B: terminal — promote pipeline_queue row
-                    # to cloud_done / done. Done after fsync so a crash
-                    # mid-flight can't leave the mirror ahead of the
-                    # legacy row.
-                    _dual_write_pipeline_cloud_synced_state(
-                        rel_path,
-                        new_stage='cloud_done',
-                        status='done',
-                        attempts=0,
-                        last_error='',
-                        completed_at=completed_at,
-                    )
-                else:
-                    err_msg = (stderr or "").strip()[:500]
-                    logger.error("Sync: [%d/%d] %s FAILED (exit %d): %s",
-                                idx + 1, len(to_sync), rel_path,
-                                returncode, err_msg[:200])
-                    truncated_err = err_msg[:255]
-                    post = _mark_upload_failure(
-                        conn, rel_path, truncated_err,
-                    )
-                    _fsync_db(conn)
-                    # Wave 4 PR-B: mirror the failure into pipeline_queue
-                    # ONLY after _fsync_db has committed the legacy row.
-                    # The stage stays under ``cloud_pending`` even on
-                    # dead_letter — the ``status='dead_letter'`` value
-                    # is what excludes the row from the auto-picker.
-                    if post is not None:
-                        post_status, post_attempts = post
-                        _dual_write_pipeline_cloud_synced_state(
-                            rel_path,
-                            status=post_status,
-                            attempts=post_attempts,
-                            last_error=truncated_err,
-                        )
-
-            except Exception as e:
-                logger.error("Sync: %s error: %s", rel_path, e)
-                truncated_err = str(e)[:255]
-                post = _mark_upload_failure(
-                    conn, rel_path, truncated_err,
+                _sync_status.update({
+                    "current_file": source.key,
+                    "current_file_size": source.size,
+                    "progress": f"Verifying {source.key}",
+                })
+                status, reserved, deferred = _sync_one(
+                    conn, source, remote, batch, cloud_free_bytes, cancel_event,
                 )
-                _fsync_db(conn)
-                if post is not None:
-                    post_status, post_attempts = post
-                    _dual_write_pipeline_cloud_synced_state(
-                        rel_path,
-                        status=post_status,
-                        attempts=post_attempts,
-                        last_error=truncated_err,
-                    )
-
-            # Wave 4 PR-F3 (issue #184): mark this row as "no longer
-            # claimed by this drain" so the finally block won't
-            # release it back to pending. The PR-B dual-write hooks
-            # above have already moved the row to its terminal state
-            # (status='done' on success, status='failed' / 'pending'
-            # / 'dead_letter' on failure via _mark_upload_failure).
-            # The release pass in the finally block only acts on
-            # rows STILL in_progress — which is exactly the ones we
-            # claimed but didn't actually process (cancel / cloud-
-            # full / unhandled exception).
-            if used_pipeline_reader:
-                try:
-                    unprocessed_pipeline_claims.remove(rel_path)
-                except ValueError:
-                    # Path wasn't in the list (legacy reader path,
-                    # or duplicate processing). Safe to ignore.
-                    pass
-
-            # Wave 4 PR-F4 (issue #184): the inter-file LES yield has
-            # been removed. Live events are now first-class
-            # ``pipeline_queue`` rows enqueued at
-            # ``PRIORITY_LIVE_EVENT = 0`` by the file_watcher
-            # event.json hook (see :func:`enqueue_live_event_from_event_json`).
-            # The reader's natural priority order means a live event
-            # arriving mid-drain is picked up on the very next claim
-            # — no separate worker, no separate queue, no inter-file
-            # yielding logic needed. (The previous implementation
-            # released the task_coordinator lock and slept up to 5
-            # minutes per yield, which added measurable latency to
-            # every drain even when LES had nothing to do.)
-            #
-            # Pause between uploads to let the system breathe.
-            time.sleep(_INTER_UPLOAD_SLEEP)
+                if used_pipeline_reader:
+                    unprocessed_pipeline_claims.remove(source.key)
+                if deferred == "Cloud storage full":
+                    _sync_status["error"] = deferred
+                if status == "synced":
+                    files_synced += 1
+                    bytes_transferred += reserved
+                    _sync_status.update(files_done=files_synced, bytes_transferred=bytes_transferred)
+                if reserved:
+                    if cloud_free_bytes is not None:
+                        cloud_free_bytes -= reserved
+                    time.sleep(2)
 
         # Determine final session status
         if cancel_event.is_set():
@@ -4124,12 +3447,6 @@ def _drain_once(
             "Cloud sync %s: %d files, %d bytes transferred",
             session_status, files_synced, bytes_transferred,
         )
-        # Phase 3b — return value is consumed by ``_worker_loop`` to
-        # decide between short-sleep (busy / contended / partial) and
-        # long-sleep (genuinely empty queue). A drain that processed
-        # at least one file or that ran a full reconcile counts as
-        # "did real work" and may have woken up new work, so we tell
-        # the loop to short-sleep and immediately re-check.
         drain_did_work = (files_synced > 0)
 
     except Exception as e:
@@ -4143,16 +3460,6 @@ def _drain_once(
         drain_did_work = False
 
     finally:
-        # Wave 4 PR-F3 (issue #184): if the reader switch was on for
-        # this drain and the upload loop exited early (cancel mid-
-        # batch, cloud-full mid-batch, exception), some claimed rows
-        # may still be ``status='in_progress'``. Release them back
-        # to pending so the next drain pass can re-claim them
-        # without waiting for the stale-claim recovery cycle. Each
-        # successful event removed itself from
-        # ``unprocessed_pipeline_claims`` after its terminal
-        # state-transition dual-write fired, so anything left in
-        # the list is by definition unprocessed.
         if used_pipeline_reader and unprocessed_pipeline_claims:
             try:
                 released = _release_cloud_pipeline_claims(
@@ -4200,12 +3507,10 @@ def _drain_once(
             except Exception:
                 pass
 
-        _remove_rclone_conf()
-        # Phase 2.9: only release if we still hold the lock. The
-        # yield-to-LES path above can leave us without the lock if the
-        # re-acquire fails; releasing in that state would log a spurious
-        # warning from task_coordinator.
-        if lock_held:
+        try:
+            if conf_path:
+                _remove_rclone_conf(conf_path)
+        finally:
             release_task('cloud_sync')
 
     return bool(drain_did_work)
@@ -4298,7 +3603,7 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
             # reconfigures will succeed.
             if not CLOUD_ARCHIVE_ENABLED:
                 continue
-            if not CLOUD_ARCHIVE_PROVIDER:
+            if not cloud_settings().provider:
                 continue
 
             # Wave 4 PR-F4 (issue #184): the LES yield path here has
@@ -4519,7 +3824,7 @@ def start_sync(
     """
     if not CLOUD_ARCHIVE_ENABLED:
         return False, "Cloud archive is disabled in config"
-    if not CLOUD_ARCHIVE_PROVIDER:
+    if not cloud_settings().provider:
         return False, "No cloud provider configured"
 
     # Lazy-start the worker if this is the very first sync trigger.
@@ -4815,7 +4120,7 @@ def trigger_auto_sync(teslacam_path: str, db_path: str) -> None:
     # it up here is cheap and safe. ``start()`` is idempotent and
     # internally locks, so a concurrent call here is a no-op rather
     # than a race.
-    if CLOUD_ARCHIVE_ENABLED and CLOUD_ARCHIVE_PROVIDER:
+    if CLOUD_ARCHIVE_ENABLED and cloud_settings().provider:
         start(teslacam_path=teslacam_path, db_path=db_path)
     wake()
 
@@ -4866,90 +4171,93 @@ def recover_interrupted_uploads(db_path: str) -> int:
 # ---------------------------------------------------------------------------
 
 
-def get_sync_status_for_events(event_names: list) -> dict:
-    """Check sync status for a list of event names.
+_CHECK_SQL = """
+    SELECT c.file_path, c.status, v.level, v.missing, v.mismatched, v.inventory, v.target
+    FROM cloud_synced_files c LEFT JOIN cloud_verification v ON c.file_path=v.file_path
+"""
 
-    Returns dict mapping event_name -> status ('synced', 'queued',
-    'uploading', None).
 
-    Phase 5.5 — single-query batch lookup. The legacy implementation
-    issued one ``SELECT ... LIKE '%name%' ORDER BY synced_at DESC LIMIT 1``
-    per event, which is N round-trips for an N-event status request
-    (typical UI request: 30 events → 30 queries → ~3-9 ms baseline +
-    SQLite overhead × 30). Now we issue ONE query that returns every
-    matching row and bucket-match in Python.
-
-    The match semantics (case-sensitive substring of ``file_path``) are
-    preserved: an event_name like ``2026-05-12_10-00-00`` still matches
-    rows whose ``file_path`` contains that string. The "most recent
-    match wins" semantics are preserved by ordering ``synced_at DESC``
-    server-side and taking the FIRST hit per event_name in Python.
-    """
-    if not event_names:
-        return {}
-    # Defensive cap. ``event_names`` is unbounded at the caller (the
-    # blueprint accepts whatever the client posts). One OR-clause is a
-    # few bytes of SQL text plus one row per match in fetchall(), so
-    # 500 names is the practical safety ceiling on a Pi Zero 2 W's
-    # 512 MB RAM. Names beyond the cap simply land as None — the UI
-    # already treats unknown statuses as "not synced".
-    _MAX_BATCH = 500
-    if len(event_names) > _MAX_BATCH:
-        logger.warning(
-            "get_sync_status_for_events: %d names requested, capping at %d",
-            len(event_names),
-            _MAX_BATCH,
-        )
-        # Pre-build the FULL skeleton so capped-out names still appear.
-        statuses: dict = {name: None for name in event_names}
-        event_names = event_names[:_MAX_BATCH]
+def _check_details(row, target):
+    missing = json.loads(row["missing"] or "[]")
+    mismatched = json.loads(row["mismatched"] or "[]")
+    expected = len(json.loads(row["inventory"] or "{}"))
+    verified = (row["status"] == "synced" and row["target"] == target
+                and row["level"] in ("size", "hash") and expected and not missing and not mismatched)
+    if verified:
+        state = "verified"
+    elif mismatched or (missing and len(missing) < expected):
+        state = "partial"
+    elif row["status"] in ("failed", "dead_letter"):
+        state = "failed"
     else:
-        statuses = {name: None for name in event_names}
+        state = "pending"
+    return dict(file_path=row["file_path"], state=state,
+                level=row["level"] if verified else "none",
+                missing=missing, mismatched=mismatched)
 
+
+def verified_archive_clip(conn, path, relative):
+    """Require current proof for this exact clip, even before the first cloud drain."""
+    from pathlib import Path
+    from services.cloud_verification import file_stamp
+
+    parts = relative.split("/")
+    event = None
+    keys = [path, relative]
+    if len(parts) == 1:
+        keys.append("ArchivedClips/" + relative)
+    elif len(parts) >= 3 and parts[0] in _EVENT_FOLDER_NAMES:
+        event = "/".join(parts[:2])
+    rows = conn.execute(
+        _CHECK_SQL + " WHERE c.file_path IN (" + ",".join("?" * len(keys)) + ")"
+        " AND c.status='synced' AND NOT EXISTS (SELECT 1 FROM cloud_synced_files "
+        "WHERE file_path=? AND status IS NOT 'synced')", [*keys, event],
+    ).fetchall()
+    if not rows:
+        return False
+    target = _current_target()
+    if target is None:
+        return False
+    clip = Path(path)
+    expected = {clip.name: file_stamp(clip)}
+    return any(_check_details(row, target)["state"] == "verified" and
+               json.loads(row["inventory"]) == expected for row in rows)
+
+
+def get_sync_status_for_events(event_names: list) -> dict:
+    """Match exact event keys. A bare name is ambiguous across two folders."""
+    statuses = dict.fromkeys(event_names)
+    keys = {}
+    for name in event_names[:500]:
+        for folder in _EVENT_FOLDER_NAMES:
+            key = name if "/" in name else f"{folder}/{name}"
+            if key.count("/") == 1 and key.startswith(folder + "/"):
+                keys.setdefault(key, set()).add(name)
+    if not keys:
+        return statuses
     conn = _init_cloud_tables(CLOUD_ARCHIVE_DB_PATH)
     try:
-        # ONE query: union the per-name LIKE patterns. SQLite does not
-        # support a parameterized "any of these patterns" operator, so we
-        # OR N parameterized LIKE clauses — the SQL text length grows
-        # linearly with N but the round-trip count stays at 1.
-        like_clauses = " OR ".join(["file_path LIKE ?"] * len(event_names))
-        params = ["%" + name + "%" for name in event_names]
-        sql = (
-            "SELECT file_path, status FROM cloud_synced_files "
-            f"WHERE {like_clauses} "
-            "ORDER BY synced_at DESC"
+        rows = conn.execute(
+            _CHECK_SQL + " WHERE c.file_path IN (" + ",".join("?" * len(keys)) + ")",
+            list(keys),
         )
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.Error:
-            # Best-effort: a malformed query (shouldn't happen) or DB
-            # error returns the empty-skeleton dict so the UI degrades
-            # gracefully instead of 500ing.
-            return statuses
-
-        # Bucket-match in Python. ``rows`` is ordered most-recent-first
-        # so the FIRST match per event_name is the row we want — same
-        # semantics as the legacy ``LIMIT 1`` per name. Stop scanning
-        # once every name has been resolved.
-        unresolved = set(event_names)
+        target = _current_target()
         for row in rows:
-            if not unresolved:
-                break
-            file_path = row["file_path"]
-            # A row may match more than one event_name (e.g. two events
-            # with overlapping timestamps); each name takes its own most-
-            # recent match independently.
-            matched = [n for n in unresolved if n in file_path]
-            for name in matched:
-                statuses[name] = row["status"]
-                unresolved.discard(name)
+            state = _check_details(row, target)["state"]
+            for name in keys[row["file_path"]]:
+                if statuses[name] is not None:
+                    statuses[name] = "pending"
+                else:
+                    statuses[name] = "synced" if state == "verified" else state
         return statuses
+    except sqlite3.Error:
+        return dict.fromkeys(event_names)
     finally:
         conn.close()
 
 
 def queue_event_for_sync(folder: str, event_name: str, priority: bool = False) -> Tuple[bool, str]:
-    """Add an event's files to the sync queue.
+    """Request an event recheck or enqueue a matching flat clip.
 
     Returns (success, message).
     """
@@ -4958,6 +4266,9 @@ def queue_event_for_sync(folder: str, event_name: str, priority: bool = False) -
     if not teslacam:
         return False, "TeslaCam not accessible"
 
+    if (folder not in _KNOWN_CLOUD_ROOTS or not event_name or event_name in (".", "..")
+            or any(c in event_name for c in "/\\\n\r")):
+        return False, "Invalid event path"
     event_dir = os.path.join(teslacam, folder, event_name)
     if not os.path.isdir(event_dir):
         # Might be a flat file (RecentClips/ArchivedClips)
@@ -4965,6 +4276,20 @@ def queue_event_for_sync(folder: str, event_name: str, priority: bool = False) -
 
     conn = _init_cloud_tables(CLOUD_ARCHIVE_DB_PATH)
     try:
+        if folder in _EVENT_FOLDER_NAMES:
+            key = f"{folder}/{event_name}"
+            if not os.path.isdir(os.path.join(teslacam, key)):
+                return False, "Event unavailable"
+            with conn:
+                queued_event = conn.execute(
+                    """INSERT INTO cloud_synced_files(file_path, status) VALUES (?, 'queued')
+                       ON CONFLICT(file_path) DO UPDATE SET status='queued', synced_at=NULL
+                       WHERE status NOT IN ('uploading', 'dead_letter')""", (key,),
+                )
+            if not queued_event.rowcount:
+                return False, "Already uploading or at the retry limit. Check Failed Jobs."
+            wake()
+            return True, "Queued event for verification"
         queued = 0
         # Defer dual-writes until AFTER ``conn.commit()`` so a crash
         # mid-loop can't leave orphan ``pipeline_queue`` rows pointing
@@ -5025,7 +4350,13 @@ def get_sync_queue() -> dict:
             "WHERE status IN ('queued', 'pending', 'uploading') ORDER BY id"
         ).fetchall()
         queue = [dict(r) for r in rows]
-        return {"queue": queue, "total": len(queue)}
+        checks = conn.execute(
+            _CHECK_SQL + """ WHERE v.file_path IS NOT NULL
+                ORDER BY v.checked_at DESC LIMIT 50"""
+        )
+        target = _current_target()
+        return {"queue": queue, "total": len(queue),
+                "verification": [_check_details(row, target) for row in checks]}
     finally:
         conn.close()
 

@@ -6,6 +6,10 @@
 
 - [#8](https://github.com/unstatusthequo/TeslaUSB/issues/8) adds [Recording Status](readme.md#check-the-cameras) to Settings. It shows the last closed clip for each expected camera, the age of the observation and recent gaps. It reads the existing recording view without changing USB mode, mounts or the watchdog.
 
+### Cloud backups
+
+- [#7](https://github.com/unstatusthequo/TeslaUSB/issues/7) checks remote files before it marks an event backed up. **Cloud > Sync Queue** shows missing and mismatched files and the verification level. Retries send only files that need repair. The first sync after upgrade rechecks older records against available local footage. Explicitly enabling **Keep clips until backed up to cloud** protects unverified clips even while disconnected.
+
 ### Filesystem checks
 
 - [#38](https://github.com/unstatusthequo/TeslaUSB/issues/38) makes `disk_images.boot_fsck_enabled` control bounded read-only validation before USB connects. Existing `false` settings remain disabled. Settings reports unresolved checks. The [offline recovery command](readme.md#recover-an-image-offline) replaces in-place repair and needs space for a full copy.
