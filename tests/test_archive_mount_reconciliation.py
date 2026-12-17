@@ -1,0 +1,544 @@
+"""Historical mount alias rows bypass current enqueue admission."""
+import errno
+import os
+import sqlite3
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import config
+from services import archive_queue, archive_worker
+from services.mapping_service import _init_db
+from test_archive_worker import _build_minimal_mp4
+
+
+@pytest.fixture(params=['legacy', 'pipeline'])
+def historical_pair(request, tmp_path, monkeypatch):
+    db = str(tmp_path / 'geodata.db')
+    _init_db(db).close()
+    archive = tmp_path / 'archive'
+    relative = 'SavedClips/event/front.mp4'
+    edit, recording = [tmp_path / name for name in ('part1', 'part1-ro')]
+    mounted = {recording}
+    clip = _build_minimal_mp4(b'original')
+    paths = [mount / 'TeslaCam' / relative for mount in (edit, recording)]
+    paths[1].parent.mkdir(parents=True)
+    paths[1].write_bytes(clip)
+    os.utime(paths[1], (1000, 1000))
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(os.path, 'ismount', lambda path: Path(path) in mounted)
+    monkeypatch.setattr(archive_worker, '_pause_event', threading.Event())
+    monkeypatch.setattr(archive_worker, '_stop_event', threading.Event())
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 0.0)
+    with sqlite3.connect(db) as conn:
+        for job_id, source in enumerate(paths, 1):
+            conn.execute("""
+                INSERT INTO archive_queue
+                    (id, source_path, priority, enqueued_at, expected_size, expected_mtime)
+                VALUES (?, ?, 1, '2000-01-01T00:00:00', ?, 1000)
+            """, (job_id, str(source), len(clip)))
+            conn.execute("""
+                INSERT INTO pipeline_queue
+                    (source_path, stage, priority, enqueued_at, legacy_table, legacy_id)
+                VALUES (?, 'archive_pending', 1, ?, 'archive_queue', ?)
+            """, (str(source), job_id, job_id))
+
+    def claim():
+        if request.param == 'pipeline':
+            return archive_worker._claim_via_pipeline_reader('worker', db)
+        return archive_queue.claim_next_for_worker('worker', db_path=db)
+
+    def process(row=None, *, state=None):
+        row = row if row is not None else claim()
+        assert row is not None
+        return archive_worker.process_one_claim(
+            row, db, str(archive), None, chunk_size=32, max_attempts=3,
+            state=state, now_fn=lambda: 2000,
+        )
+
+    return SimpleNamespace(
+        db=db, edit=edit, mounted=mounted, paths=paths, clip=clip, claim=claim,
+        process=process, dest=archive / relative, reader=request.param,
+    )
+
+
+def _statuses(pair):
+    with sqlite3.connect(pair.db) as conn:
+        return conn.execute('SELECT status, attempts FROM archive_queue ORDER BY id').fetchall()
+
+
+def _existing_archive(pair, content):
+    pair.dest.parent.mkdir(parents=True)
+    pair.dest.write_bytes(content)
+
+
+def _no_copy(monkeypatch):
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail('copy attempted for a historical mount pair')
+    monkeypatch.setattr(archive_worker, '_atomic_copy', unexpected_copy)
+
+
+def test_verified_archive_needs_no_copy(historical_pair, monkeypatch):
+    pair = historical_pair
+    _existing_archive(pair, pair.clip)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'reconciled'
+    assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+    assert pair.dest.read_bytes() == pair.clip
+    assert pair.claim() is None
+    assert not any(archive_queue.recover_archive_claims(pair.db).values())
+    assert not archive_queue.enqueue_many_for_archive(map(str, pair.paths), db_path=pair.db)
+
+
+def test_distinct_mounted_alias_bytes_with_equal_metadata_stay_pending(
+    historical_pair, monkeypatch,
+):
+    pair = historical_pair
+    before = _build_minimal_mp4(b'distinct')
+    assert len(before) == len(pair.clip)
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(before)
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.add(pair.edit)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert not pair.dest.exists()
+    assert pair.paths[0].read_bytes() == before
+    assert pair.paths[1].read_bytes() == pair.clip
+
+
+def test_changed_queued_version_keeps_conflicting_archive(historical_pair, monkeypatch):
+    pair = historical_pair
+    old = _build_minimal_mp4(b'prior-version')
+    _existing_archive(pair, old)
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("""
+            UPDATE archive_queue
+               SET status='copied', dest_path=?, expected_size=?, expected_mtime=900
+             WHERE id=2
+        """, (str(pair.dest), len(old)))
+    archive_queue.recover_archive_claims(pair.db)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == old
+    assert _statuses(pair) == [('pending', 0), ('copied', 0)]
+
+
+@pytest.mark.parametrize('failed_status', ['dead_letter', 'source_gone'])
+def test_failed_alias_does_not_suppress_retry(historical_pair, failed_status):
+    pair = historical_pair
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('UPDATE archive_queue SET status=?, attempts=2 WHERE id=1', (failed_status,))
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'copied'
+    assert pair.dest.read_bytes() == pair.clip
+    assert _statuses(pair) == [(failed_status, 2), ('copied', 0)]
+
+
+@pytest.mark.parametrize('active_mirror', [False, True])
+def test_peer_claim_is_preserved(historical_pair, monkeypatch, active_mirror):
+    pair = historical_pair
+    with sqlite3.connect(pair.db) as conn:
+        if active_mirror:
+            conn.execute("""
+                UPDATE pipeline_queue SET status='in_progress', claimed_by='other', claimed_at=7
+                 WHERE legacy_id=2
+            """)
+        else:
+            conn.execute("""
+                UPDATE archive_queue SET status='claimed', claimed_by='other', claimed_at='old'
+                 WHERE id=2
+            """)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    with sqlite3.connect(pair.db) as conn:
+        if active_mirror:
+            assert conn.execute("""
+                SELECT status, claimed_by, claimed_at FROM pipeline_queue WHERE legacy_id=2
+            """).fetchone() == ('in_progress', 'other', 7)
+        else:
+            assert conn.execute("""
+                SELECT status, claimed_by, claimed_at FROM archive_queue WHERE id=2
+            """).fetchone() == ('claimed', 'other', 'old')
+
+
+def test_unmounted_sources_are_not_probed(historical_pair, monkeypatch):
+    pair = historical_pair
+    pair.mounted.clear()
+    _no_copy(monkeypatch)
+
+    def unexpected_stat(path):
+        pytest.fail(f'source probed without a mount: {path}')
+
+    monkeypatch.setattr(archive_worker, '_safe_stat', unexpected_stat)
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert not pair.dest.exists()
+
+
+def test_interrupted_reconciliation_rolls_back_and_recovery_repairs_stale_mirror(
+    historical_pair, monkeypatch,
+):
+    pair = historical_pair
+    _existing_archive(pair, pair.clip)
+    _no_copy(monkeypatch)
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("UPDATE pipeline_queue SET legacy_id=999 WHERE legacy_id=2")
+        conn.execute("""
+            INSERT INTO pipeline_queue
+                (source_path, stage, status, priority, attempts, enqueued_at, legacy_table, legacy_id)
+            VALUES (?, 'archive_done', 'done', 1, 1, 0, 'archive_queue', 1)
+        """, (str(pair.paths[0]),))
+        conn.execute("""
+            CREATE TRIGGER interrupt_mount_reconciliation BEFORE INSERT ON pipeline_queue
+            WHEN NEW.stage='archive_done'
+            BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END
+        """)
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    with sqlite3.connect(pair.db) as conn:
+        assert conn.execute("""
+            SELECT legacy_id, attempts FROM pipeline_queue WHERE stage='archive_done'
+        """).fetchall() == [(1, 1)]
+        conn.execute('DROP TRIGGER interrupt_mount_reconciliation')
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'reconciled'
+    assert not any(archive_queue.recover_archive_claims(pair.db).values())
+    assert not archive_queue.enqueue_many_for_archive(map(str, pair.paths), db_path=pair.db)
+    with sqlite3.connect(pair.db) as conn:
+        results = conn.execute("""
+            SELECT legacy_id, stage, status, attempts FROM pipeline_queue
+             WHERE legacy_table='archive_queue' ORDER BY legacy_id
+        """).fetchall()
+    assert [(job_id, stage, status) for job_id, stage, status, _ in results] == [
+        (1, 'archive_done', 'done'), (2, 'archive_done', 'done'),
+    ]
+    # Pipeline attempts measure claims. The aborted run and the restart
+    # each claimed one row, and the repair must not add stale mirror counts.
+    assert results[0][3] == (2 if pair.reader == 'pipeline' else 0)
+    assert results[1][3] == 0
+
+
+def test_peer_cannot_resume_or_retire_checkpoint_owner(historical_pair):
+    pair = historical_pair
+    state = archive_worker._CopyState()
+    archive_worker._pause_event.set()
+    current = pair.claim()
+    assert current['id'] == 1
+    assert pair.process(current, state=state) == 'pending'
+    checkpoint = state.checkpoint
+    assert checkpoint and checkpoint.row_id == 1
+    partial = Path(checkpoint.partial)
+    assert partial.read_bytes() == pair.clip[:32]
+    archive_worker._pause_event.clear()
+
+    peer = archive_queue.claim_specific_pending(2, 'worker', db_path=pair.db)
+    assert peer is not None
+    assert pair.process(peer, state=state) == 'pending'
+    assert state.checkpoint is checkpoint
+    assert partial.read_bytes() == pair.clip[:32]
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    owner = archive_queue.claim_specific_pending(1, 'worker', db_path=pair.db)
+    assert owner is not None
+    assert pair.process(owner, state=state) == 'copied'
+    assert pair.dest.read_bytes() == pair.clip
+    assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+
+
+def test_historical_mount_pair_copies_once(historical_pair, monkeypatch):
+    pair = historical_pair
+    copies = []
+    copy = archive_worker._atomic_copy
+
+    def count_copy(src, dest, *args, **kwargs):
+        copy(src, dest, *args, **kwargs)
+        copies.append(dest)
+
+    monkeypatch.setattr(archive_worker, '_atomic_copy', count_copy)
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'copied'
+    assert pair.claim() is None
+    assert copies == [str(pair.dest)]
+    assert pair.dest.read_bytes() == pair.paths[1].read_bytes() == pair.clip
+    assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+    assert not any(archive_queue.recover_archive_claims(pair.db).values())
+
+
+def test_same_filename_in_different_events_copies_both(historical_pair):
+    pair = historical_pair
+    different_rel = Path('SavedClips/other/front.mp4')
+    edit_path = pair.edit / 'TeslaCam' / different_rel
+    source = pair.paths[1].parents[2] / different_rel
+    source.parent.mkdir(parents=True)
+    different_clip = _build_minimal_mp4(b'different event')
+    source.write_bytes(different_clip)
+    os.utime(source, (1000, 1000))
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('UPDATE archive_queue SET source_path=?, expected_size=? WHERE id=1',
+                     (str(edit_path), len(different_clip)))
+        conn.execute('UPDATE pipeline_queue SET source_path=? WHERE legacy_id=1', (str(edit_path),))
+    assert pair.process() == 'copied'
+    assert pair.process() == 'copied'
+    assert pair.claim() is None
+    assert pair.dest.read_bytes() == pair.clip
+    assert pair.dest.parents[2].joinpath(different_rel).read_bytes() == different_clip
+
+
+def test_copy_published_before_queue_commit_is_reused(historical_pair, monkeypatch):
+    pair = historical_pair
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("""
+            CREATE TRIGGER cut_after_copy BEFORE INSERT ON pipeline_queue
+            WHEN NEW.stage='archive_done'
+            BEGIN SELECT RAISE(ABORT, 'cut after copy'); END
+        """)
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == pair.clip
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('DROP TRIGGER cut_after_copy')
+    archive_queue.recover_archive_claims(pair.db)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'reconciled'
+    assert pair.claim() is None
+    assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+
+
+def test_settled_clip_is_preserved_when_both_queued_versions_differ(historical_pair, monkeypatch):
+    pair = historical_pair
+    settled = _build_minimal_mp4(b'original plus final bytes')
+    pair.paths[1].write_bytes(settled)
+    os.utime(pair.paths[1], (1100, 1100))
+
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == pair.paths[1].read_bytes() == settled
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+    archive_queue.recover_archive_claims(pair.db)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == settled
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
+def test_settled_clip_that_changes_during_validation_is_not_published(historical_pair, monkeypatch):
+    pair = historical_pair
+    pair.paths[1].write_bytes(_build_minimal_mp4(b'a newer version'))
+    os.utime(pair.paths[1], (1100, 1100))
+    verify = archive_worker._verify_destination_complete
+
+    def replace_while_verifying(path):
+        assert verify(path)
+        pair.paths[1].write_bytes(_build_minimal_mp4(b'changed version'))
+        os.utime(pair.paths[1], (1100, 1100))
+        return True
+
+    def unexpected_index(*args):
+        pytest.fail('published a clip that changed during validation')
+
+    monkeypatch.setattr(archive_worker, '_verify_destination_complete', replace_while_verifying)
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', unexpected_index)
+    assert pair.process() == 'pending'
+    assert not pair.dest.exists()
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_mount_conflict_survives_recovery_with_one_alias(historical_pair, monkeypatch, missing):
+    pair = historical_pair
+    other = _build_minimal_mp4(b'distinct')
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(other)
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.add(pair.edit)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+
+    pair.mounted.remove(pair.edit)
+    if missing:
+        pair.paths[1].unlink()
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert not pair.dest.exists()
+
+
+def test_missing_mounted_alias_does_not_retire_available_clip(historical_pair, monkeypatch):
+    pair = historical_pair
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[1].rename(pair.paths[0])
+    pair.mounted.add(pair.edit)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert pair.paths[0].read_bytes() == pair.clip
+
+
+def test_superseded_claim_cannot_replace_archive(historical_pair, monkeypatch):
+    pair = historical_pair
+    row = pair.claim()
+    old = _build_minimal_mp4(b'prior archive')
+    _existing_archive(pair, old)
+    assert archive_queue.mark_copied(row['id'], str(pair.dest), db_path=pair.db)
+    _no_copy(monkeypatch)
+    assert pair.process(row) == 'pending'
+    assert pair.dest.read_bytes() == old
+
+
+def test_foreign_claim_is_retained_after_failed_verification(historical_pair, monkeypatch):
+    pair = historical_pair
+    row = pair.claim()
+    _existing_archive(pair, pair.clip)
+    compare = archive_worker._same_clip_bytes
+
+    def claim_changed(*paths):
+        with sqlite3.connect(pair.db) as conn:
+            conn.execute("UPDATE archive_queue SET claimed_by='other' WHERE id=?", (row['id'],))
+            conn.execute("UPDATE pipeline_queue SET claimed_by='other' WHERE legacy_id=?", (row['id'],))
+        return compare(*paths)
+
+    monkeypatch.setattr(archive_worker, '_same_clip_bytes', claim_changed)
+    assert pair.process(row) == 'pending'
+    with sqlite3.connect(pair.db) as conn:
+        assert conn.execute('SELECT status, claimed_by FROM archive_queue WHERE id=?',
+                            (row['id'],)).fetchone() == ('claimed', 'other')
+        assert conn.execute('SELECT status, claimed_by FROM pipeline_queue WHERE legacy_id=?',
+                            (row['id'],)).fetchone() == ('in_progress', 'other')
+
+
+def test_failed_peer_does_not_allow_replacing_an_archive(historical_pair, monkeypatch):
+    pair = historical_pair
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("UPDATE archive_queue SET status='dead_letter', attempts=3 WHERE id=2")
+    archive_queue.recover_archive_claims(pair.db)
+    old = _build_minimal_mp4(b'prior archive')
+    _existing_archive(pair, old)
+    _no_copy(monkeypatch)
+    assert pair.process() == 'pending'
+    assert pair.dest.read_bytes() == old
+    assert _statuses(pair) == [('pending', 0), ('dead_letter', 3)]
+
+
+def test_source_replacement_before_copy_cannot_publish(historical_pair, monkeypatch):
+    pair = historical_pair
+    replacement = _build_minimal_mp4(b'replaced')
+    copy = archive_worker._atomic_copy
+
+    def changed_source(*args, **kwargs):
+        temp = pair.paths[1].with_suffix('.new')
+        temp.write_bytes(replacement)
+        os.utime(temp, (1000, 1000))
+        temp.replace(pair.paths[1])
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(archive_worker, '_atomic_copy', changed_source)
+    assert pair.process() == 'pending'
+    assert pair.process() == 'pending'
+    assert not pair.dest.exists()
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_owned_partial_survives_replacement_or_low_space(historical_pair, monkeypatch, replace):
+    pair = historical_pair
+    state = archive_worker._CopyState()
+    archive_worker._pause_event.set()
+    assert pair.process(state=state) == 'pending'
+    checkpoint = state.checkpoint
+    archive_worker._pause_event.clear()
+
+    if replace:
+        temp = pair.paths[1].with_suffix('.new')
+        temp.write_bytes(_build_minimal_mp4(b'replaced'))
+        os.utime(temp, (1000, 1000))
+        temp.replace(pair.paths[1])
+    else:
+        monkeypatch.setattr(archive_worker, '_check_disk_space_guard', lambda *args: 'insufficient')
+    assert pair.process(state=state) == 'pending'
+    assert state.checkpoint is None
+    partial, = Path(checkpoint.partial).parent.joinpath('recovered').rglob('*.partial')
+    assert partial.read_bytes() == pair.clip[:32]
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
+def test_existing_queue_is_upgraded_before_historical_jobs_drain(historical_pair):
+    pair = historical_pair
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('DROP TABLE archive_mount_conflicts')
+        conn.execute('UPDATE schema_version SET version=17')
+    for _ in range(2):
+        _init_db(pair.db).close()
+        archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'copied'
+    assert pair.claim() is None
+    assert _statuses(pair) == [('copied', 0), ('copied', 0)]
+
+
+def test_stat_failure_preserves_owned_partial(historical_pair, monkeypatch):
+    pair = historical_pair
+    state = archive_worker._CopyState()
+    archive_worker._pause_event.set()
+    assert pair.process(state=state) == 'pending'
+    checkpoint = state.checkpoint
+    archive_worker._pause_event.clear()
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('UPDATE archive_queue SET attempts=2 WHERE id=1')
+
+    def failed_stat(_):
+        raise OSError(errno.EIO, 'source I/O error')
+
+    monkeypatch.setattr(archive_worker, '_safe_stat', failed_stat)
+    assert pair.process(state=state) == 'dead_letter'
+    assert state.checkpoint is None
+    partial, = Path(checkpoint.partial).parent.joinpath('recovered').rglob('*.partial')
+    assert partial.read_bytes() == pair.clip[:32]
+    assert _statuses(pair) == [('dead_letter', 3), ('pending', 0)]
+
+
+def test_failed_alias_does_not_redirect_a_live_source(historical_pair):
+    pair = historical_pair
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(pair.clip)
+    pair.paths[1].write_bytes(_build_minimal_mp4(b'other version'))
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.add(pair.edit)
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("UPDATE archive_queue SET status='dead_letter' WHERE id=2")
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'copied'
+    assert pair.dest.read_bytes() == pair.clip
+    assert _statuses(pair) == [('copied', 0), ('dead_letter', 0)]
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_resume_keeps_partial_if_source_changes_during_open(historical_pair, monkeypatch, missing):
+    pair = historical_pair
+    state = archive_worker._CopyState()
+    archive_worker._pause_event.set()
+    assert pair.process(state=state) == 'pending'
+    checkpoint = state.checkpoint
+    archive_worker._pause_event.clear()
+
+    copy = archive_worker._atomic_copy
+
+    def change_source(*args, **kwargs):
+        if missing:
+            pair.paths[1].unlink()
+        else:
+            temp = pair.paths[1].with_suffix('.new')
+            temp.write_bytes(_build_minimal_mp4(b'replaced'))
+            os.utime(temp, (1000, 1000))
+            temp.replace(pair.paths[1])
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(archive_worker, '_atomic_copy', change_source)
+    assert pair.process(state=state) == 'pending'
+    assert Path(checkpoint.partial).read_bytes() == pair.clip[:32]
+    assert pair.process(state=state) == 'pending'
+    partial, = Path(checkpoint.partial).parent.joinpath('recovered').rglob('*.partial')
+    assert partial.read_bytes() == pair.clip[:32]
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]

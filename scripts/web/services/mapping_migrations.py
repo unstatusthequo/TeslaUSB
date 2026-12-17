@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 # Database Schema & Management
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 17
+_SCHEMA_VERSION = 18
 _BACKUP_RETENTION = 3  # Keep this many migration backups before pruning oldest
 
 # Schema version that introduced ``pipeline_queue.claimed_by`` and
@@ -236,6 +236,11 @@ CREATE TABLE IF NOT EXISTS archive_queue (
     copied_at TEXT,
     expected_size INTEGER,
     expected_mtime REAL
+);
+CREATE TABLE IF NOT EXISTS archive_mount_conflicts (
+    first_path TEXT NOT NULL,
+    second_path TEXT NOT NULL,
+    PRIMARY KEY (first_path, second_path)
 );
 -- Worker pick-next index: partial over only ready rows, ordered by
 -- priority then mtime (closest-to-TTL first within each priority band).

@@ -50,6 +50,10 @@ If TeslaUSB cannot save the new session, USB presentation and the web app stay o
 
 After a restart, the archive worker requeues unfinished work without counting a failed copy. It waits for an unavailable drive and reports missing clips once the drive is mounted. Look for incomplete copies in `~/ArchivedClips/.staging/recovered/` under the default configuration. You may need `sudo` to inspect them over SSH. These files can be incomplete or unplayable. They stay on disk until you remove them. Back up important files first. Keep the staging directory and archive on the same filesystem. If recovery cannot save a partial or update the queue, the worker pauses and retries.
 
+As it drains the queue, the worker checks older jobs that use both TeslaCam mount paths for the same clip. It compares the full path within TeslaCam, the recorded file size and modification time, and the files on any mounted aliases. Once a byte-for-byte verified archive satisfies both jobs, the worker completes their queue records together. It can reuse a copy that reached its final location before a restart.
+
+For unresolved pairs, run `sudo journalctl -b -u gadget_web.service --grep='Archive mount jobs'` over SSH. The entries show both job IDs, the clip path, and the reason for deferral. If a clip changed after it was queued, the worker can preserve the settled clip at an empty archive destination and leave the older job pending. Older queue rows carry size and modification time without a content hash, so a replacement with identical metadata may be indistinguishable when only one alias is mounted.
+
 For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
 
 ## Set up a spare card
