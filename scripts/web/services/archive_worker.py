@@ -2149,9 +2149,12 @@ def _sync_archive_directories(dest, root):
         directory = os.path.dirname(directory)
 
 
-def _verify_existing_archive(source, dest, root):
+def _verify_existing_archive(source, dest, root, *, expected=None, policy=None):
     stamp = _stamp(os.lstat(dest))
-    if not _same_clip_bytes(source, dest):
+    if policy is not None:
+        from services import archive_versions
+        archive_versions.verify_playable(source, dest, stamp, expected, policy)
+    elif not _same_clip_bytes(source, dest):
         return None
     if dest.lower().endswith('.mp4') and not _verify_destination_complete(dest):
         return None
@@ -2454,7 +2457,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     try:
         opaque = archive_opaque.candidate(source_path, st)
         if state and state.opaque and state.opaque[0][0] == row_id:
-            if not opaque or state.opaque[0] != (row_id, source_path, dest_path, _stamp(st)):
+            if state.opaque[0] != (row_id, source_path, dest_path, _stamp(st), not opaque):
                 state.discard_opaque()
         if opaque and checkpoint and checkpoint.row_id == row_id:
             _preserve_checkpoint(state, archive_root)
@@ -2587,19 +2590,18 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 verified_source=verified_source,
             )
         if protect_mp4:
-            stamp = _verify_existing_archive(source_path, dest_path, archive_root)
-            if stamp is None:
-                raise FileExistsError('Playable destination differs or is incomplete')
-
-            def unchanged():
-                _check_destination_path(dest_path, archive_root)
-                return (_stamp(os.lstat(source_path)) == _stamp(st)
-                        and _stamp(os.lstat(dest_path)) == stamp)
-
-            if not archive_queue.complete_opaque(row, dest_path, unchanged, source_stamp=_stamp(st),
-                                                 db_path=db_path, playable=True):
+            if not existing and time_budget_seconds > 0:
                 return archive_opaque.defer(row, db_path, state, max_attempts)
+            result = archive_opaque.preserve(
+                row, source_path, dest_path, archive_root, db_path, _stamp(st), state, max_attempts,
+                playable=True, chunk_size=chunk_size, pause=chunk_pause_seconds,
+                load=load_pause_threshold, budget=time_budget_seconds,
+            )
+            if result != 'copied':
+                return result
     except FileNotFoundError as e:
+        if protect_mp4:
+            return archive_opaque.defer(row, db_path, state, max_attempts, e)
         if pair:
             return pair.defer(state, e)
         if ((e.filename is not None and e.filename != source_path)
@@ -2610,6 +2612,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # not retryable.
         return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
     except _CopyDeferred as e:
+        if protect_mp4:
+            return archive_opaque.defer(row, db_path, state, max_attempts, e)
         if pair:
             try:
                 mounted = pair.source_stamps()
@@ -2662,7 +2666,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             new_status = archive_queue.mark_failed(
                 row_id,
                 f"copy: moov-incomplete after {defer_count} defers: {e!r}",
-                max_attempts=max_attempts, db_path=db_path,
+                max_attempts=max_attempts, db_path=db_path, claim=row if protect_mp4 else None,
             )
             if new_status == 'dead_letter':
                 row_for_sidecar = dict(row)
@@ -2690,7 +2694,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         if st is None:
             _reset_moov_defer_count(job_path)
             return _check_recording_source(row_id, job_path, source_path, db_path, state, missing=True)
-        if pair:
+        if protect_mp4:
+            archive_queue.release_mount_claim(row, db_path=db_path, observed=st)
+        elif pair:
             archive_queue.release_mount_claim(jobs[0], db_path=db_path)
         else:
             archive_queue.release_claim(
@@ -2699,6 +2705,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             )
         return 'pending'
     except (OSError, shutil.Error) as e:
+        if protect_mp4:
+            return archive_opaque.defer(row, db_path, state, max_attempts, e)
         new_status = archive_queue.mark_failed(
             row_id, f"copy: {e!r}",
             max_attempts=max_attempts, db_path=db_path,

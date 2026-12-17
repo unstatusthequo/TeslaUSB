@@ -398,6 +398,7 @@ def enqueue_with_peek(paths: Iterable[str],
     from services import archive_opaque
 
     pending_enqueue: List[str] = []
+    opaque_paths = set()
     skipped = 0
     considered = 0
     stable_age = _stable_write_age_seconds()
@@ -429,6 +430,7 @@ def enqueue_with_peek(paths: Iterable[str],
         # naive 60-s rescan was doing on parked-overnight RecentClips.
         try:
             if archive_opaque.candidate(raw, st):
+                opaque_paths.add(raw)
                 pending_enqueue.append(raw)
                 continue
         except OSError:
@@ -460,7 +462,7 @@ def enqueue_with_peek(paths: Iterable[str],
         try:
             enqueued = archive_opaque.revisit(pending_enqueue, db_path)
             enqueued += archive_queue.enqueue_many_for_archive(
-                pending_enqueue, db_path=db_path,
+                pending_enqueue, db_path=db_path, opaque_paths=opaque_paths,
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(

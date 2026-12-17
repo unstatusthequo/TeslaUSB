@@ -103,19 +103,35 @@ def defer(row, db_path, state, max_attempts, error=None):
     return 'pending'
 
 
-def preserve(row, source, dest, root, db_path, stamp, state, max_attempts, **limits):
+def _playable(source, dest, root, stamp, policy):
+    worker = archive_worker
+    worker._check_destination_path(dest, root)
+    output = worker._verify_existing_archive(source, dest, root, expected=stamp, policy=policy)
+    if output is None:
+        raise OSError('playable destination is incomplete')
+
+    def unchanged():
+        worker._check_destination_path(dest, root)
+        return worker._stamp(os.lstat(source)) == stamp and worker._stamp(os.lstat(dest)) == output
+
+    return dest, unchanged
+
+
+def preserve(row, source, dest, root, db_path, stamp, state, max_attempts, *, playable=False, **limits):
     path = row['source_path']
-    key = (row['id'], source, dest, stamp)
+    key = (row['id'], source, dest, stamp, playable)
     prior = None
     if state and state.opaque and state.opaque[0] == key:
         prior = state.opaque[1]
         state.opaque = None
     policy = archive_versions.CopySlice(root, prior=prior, **limits)
     try:
-        output, verify = archive_versions.preserve_opaque(source, dest, root, stamp, policy=policy)
-        if archive_queue.complete_opaque(row, output, verify, source_stamp=stamp, db_path=db_path):
+        store = _playable if playable else archive_versions.preserve_opaque
+        output, verify = store(source, dest, root, stamp, policy=policy)
+        if archive_queue.complete_opaque(row, output, verify, source_stamp=stamp,
+                                         db_path=db_path, playable=playable):
             archive_worker._reset_moov_defer_count(path)
-            return 'preserved'
+            return 'copied' if playable else 'preserved'
     except archive_worker._CopyTimeBudgetExceeded:
         if state and state.oldest() in (None, path):
             state.opaque = key, policy

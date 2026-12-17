@@ -77,6 +77,7 @@ statement work and :func:`_atomic_archive_op` for multi-statement.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -314,7 +315,6 @@ def get_lost_dismissed_at(*, state_path: Optional[str] = None) -> Optional[str]:
     unreadable, or contains no timestamp. Callers MUST tolerate
     ``None`` (it just means "no floor — apply the 24 h window only").
     """
-    import json
 
     path = state_path or _lost_dismissed_path()
     try:
@@ -349,7 +349,6 @@ def set_lost_dismissed_at(timestamp: Optional[str] = None,
     failure (the caller should treat the dismissal as still effective
     in-memory but warn that the suppression won't survive a restart).
     """
-    import json
 
     path = state_path or _lost_dismissed_path()
     ts = timestamp if timestamp is not None else _iso_now()
@@ -666,6 +665,7 @@ def enqueue_for_archive(source_path: str, *,
 
 
 def enqueue_many_for_archive(source_paths: Iterable[str], *,
+                             opaque_paths: Optional[set[str]] = None,
                              priority: Optional[int] = None,
                              db_path: Optional[str] = None) -> int:
     """Batch enqueue. Returns the count of newly-inserted rows.
@@ -703,6 +703,7 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
     mounts = recording_mounts()
     recording_mount, edit_mount = mounts
     rows = []
+    protect = set()
     for path in paths:
         location = recording_location(path, mounts)
         source_path = path
@@ -711,6 +712,10 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
             _, relative = location
             source_path = os.path.join(recording_mount, 'TeslaCam', relative)
             edit_path = os.path.join(edit_mount, 'TeslaCam', relative)
+        if opaque_paths and path in opaque_paths:
+            protect.add(source_path)
+            if edit_path:
+                protect.add(edit_path)
         prio = priority if priority is not None else _infer_priority(path)
         st = _safe_stat(path)
         rows.append(_ArchiveAdmission(
@@ -738,6 +743,12 @@ def enqueue_many_for_archive(source_paths: Iterable[str], *,
                 rows,
             )
             after = conn.total_changes
+            if protect:
+                conn.execute("""
+                    UPDATE archive_queue SET opaque_seen=1
+                     WHERE source_path IN (SELECT value FROM json_each(?))
+                       AND status='pending' AND opaque_seen=0
+                """, (json.dumps(list(protect)),))
             inserted_count = max(0, after - before)
             pending = []
             if inserted_count:

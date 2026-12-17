@@ -237,7 +237,7 @@ def test_budget_yields_during_copy_and_verification(archive, monkeypatch):
     ticks = iter(range(1000))
     monkeypatch.setattr(archive_versions, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
     state = archive_worker._CopyState()
-    for _ in range(7):
+    for _ in range(11):
         assert archive.process(state=state, budget=1) == 'pending'
         assert not list(archive.root.rglob('*.clip'))
     assert archive.process(state=state, budget=1) == 'preserved'
@@ -516,6 +516,8 @@ def test_playable_retry_releases_anonymous_space_first(archive, monkeypatch):
     monkeypatch.setattr(archive_versions, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
     state = archive_worker._CopyState()
     assert archive.process(state=state, budget=1) == 'pending'
+    for _ in range(4):
+        assert archive.process(state=state, budget=1) == 'pending'
     partial = state.opaque[1].partial
     assert not partial.closed
     source.write_bytes(FTYP + MDAT + MOOV)
@@ -538,3 +540,90 @@ def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive):
         assert archive.status()['opaque_seen'] == 0
     assert archive.process(True) == 'preserved'
     assert archive.status()['opaque_seen'] == 1
+
+
+@pytest.mark.parametrize('pipeline', [False, True])
+def test_first_peek_guards_later_playable_copy(archive, pipeline, monkeypatch):
+    source = archive.write('RecentClips')
+    normal = archive.root / source.relative_to(archive.cam)
+    normal.parent.mkdir(parents=True)
+    normal.write_bytes(FTYP + MDAT + MOOV)
+    archive.scan()
+    source.write_bytes(FTYP + MOOV + MDAT)
+    os.utime(source, (1000, 1000))
+    monkeypatch.setattr(archive_worker, '_clip_has_gps_signal', lambda _: True)
+    assert archive.process(pipeline) == 'pending'
+    assert normal.read_bytes() == FTYP + MDAT + MOOV
+
+
+def test_remounted_source_with_new_bytes_and_same_times_keeps_both(archive, monkeypatch):
+    source = archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    first = Path(archive.status()['dest_path'])
+    stamp = archive_worker._stamp
+    before = stamp(source.stat())
+    source.write_bytes(OPAQUE[::-1])
+    os.utime(source, ns=(before.mtime_ns, before.mtime_ns))
+    after = source.stat()
+
+    def coarse_clock(info):
+        if os.path.samestat(info, after):
+            return before._replace(inode=before.inode + 1)
+        return stamp(info)
+
+    monkeypatch.setattr(archive_worker, '_stamp', coarse_clock)
+    assert archive.scan()['enqueued'] == 1
+    assert archive.process() == 'preserved'
+    assert Path(archive.status()['dest_path']).read_bytes() == OPAQUE[::-1]
+    assert first.read_bytes() == OPAQUE
+
+
+@pytest.mark.parametrize('exists', [False, True])
+def test_playable_verification_resumes_under_budget(archive, monkeypatch, exists):
+    from services import archive_versions
+    source = archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    data = FTYP + MOOV + (len(OPAQUE) + 8).to_bytes(4, 'big') + b'mdat' + OPAQUE
+    source.write_bytes(data)
+    os.utime(source, (1000, 1000))
+    archive.scan()
+    normal = archive.root / source.relative_to(archive.cam)
+    if exists:
+        normal.parent.mkdir(parents=True)
+        normal.write_bytes(data)
+    ticks = iter(range(1000))
+    monkeypatch.setattr(archive_versions, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
+    state = archive_worker._CopyState()
+    assert archive.process(state=state, budget=1) == 'pending'
+    assert normal.read_bytes() == data
+    for _ in range(6):
+        if archive.process(state=state, budget=1) == 'copied':
+            break
+    assert archive.status()['status'] == 'copied'
+    assert archive.status()['attempts'] == 0
+
+
+def test_playable_mismatch_cannot_fail_newer_claim(archive, monkeypatch):
+    from services import archive_versions
+    source = archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    source.write_bytes(FTYP + MOOV + MDAT)
+    os.utime(source, (1000, 1000))
+    archive.scan()
+    normal = archive.root / source.relative_to(archive.cam)
+    normal.parent.mkdir(parents=True)
+    normal.write_bytes(FTYP + MDAT + MOOV)
+    compare = archive_versions.verify_playable
+
+    def reclaim(*args):
+        assert archive_queue.recover_archive_claims(archive.db)['requeued'] == 1
+        assert archive_queue.claim_next_for_worker('new-owner', db_path=archive.db)
+        compare(*args)
+
+    monkeypatch.setattr(archive_versions, 'verify_playable', reclaim)
+    assert archive.process(True) == 'pending'
+    assert archive.status()['claimed_by'] == 'new-owner'
+    assert archive.status()['attempts'] == 0
