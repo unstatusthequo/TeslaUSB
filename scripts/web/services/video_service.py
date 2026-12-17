@@ -22,7 +22,6 @@ from config import (
     VIDEO_EXTENSIONS,
     CAMERA_ANGLES,
     empty_camera_videos,
-    empty_encrypted_flags,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,35 +31,6 @@ from services.mode_service import current_mode
 
 # Import utility functions
 from utils import parse_session_from_filename
-
-
-# MP4 magic bytes: ftyp box signature
-MP4_FTYP_SIGNATURE = b'ftyp'
-
-
-def is_valid_mp4(filepath):
-    """
-    Check if a file has valid MP4 headers (not encrypted by Tesla).
-
-    Tesla encrypts some camera angles in RecentClips until they're saved.
-    This function checks for the 'ftyp' box which is required for valid MP4.
-
-    Args:
-        filepath: Path to the video file
-
-    Returns:
-        bool: True if file has valid MP4 headers, False if encrypted/corrupt
-    """
-    try:
-        with open(filepath, 'rb') as f:
-            # Read first 12 bytes - ftyp box is typically at offset 4-7
-            header = f.read(12)
-            if len(header) < 12:
-                return False
-            # Check for 'ftyp' signature (typically at bytes 4-7)
-            return MP4_FTYP_SIGNATURE in header
-    except (OSError, IOError):
-        return False
 
 
 def get_teslacam_path():
@@ -173,7 +143,6 @@ def get_events(folder_path, page=1, per_page=12):
     # Slice the raw list first to avoid parsing everything
     paged_raw_events = events[start_idx:end_idx]
 
-    # Use lightweight parser for list view (skips expensive encryption checks)
     parsed_events = []
     for raw_event in paged_raw_events:
         event_data = _parse_event_folder_lightweight(raw_event['path'], raw_event['name'])
@@ -187,11 +156,7 @@ def _parse_event_folder_lightweight(event_path, event_name):
     """
     Lightweight event folder parser for list view.
 
-    Skips expensive operations like:
-    - is_valid_mp4() checks (encryption detection)
-    - Full clip parsing
-
-    These are only needed when viewing the actual event, not listing.
+    List camera filenames without grouping every timestamp.
 
     Args:
         event_path: Full path to the event folder
@@ -266,9 +231,11 @@ def _parse_event_folder_lightweight(event_path, event_name):
         return None
 
 
-def _iter_event_videos(event_path):
+def _iter_event_videos(event_path, session_id=None):
     with os.scandir(event_path) as entries:
         for entry in entries:
+            if session_id and not entry.name.startswith(session_id + '-'):
+                continue
             name = entry.name.lower()
             if not name.endswith(VIDEO_EXTENSIONS) or not entry.is_file(follow_symlinks=False):
                 continue
@@ -280,12 +247,25 @@ def _iter_event_videos(event_path):
             yield entry, camera, session['session'] if session else None
 
 
+def playback_files(directory, session_id=None):
+    """Return camera filenames in timestamp order, preferring MP4 for duplicate angles."""
+    groups = {}
+    for entry, camera, timestamp in _iter_event_videos(directory, session_id):
+        if camera and (session_id is None or timestamp == session_id):
+            cameras = groups.setdefault(timestamp or '', {})
+            name = entry.name
+            rank = (not name.lower().endswith('.mp4'), name)
+            if camera not in cameras or rank < cameras[camera]:
+                cameras[camera] = rank
+    return [{angle: name for angle, (_, name) in cameras.items()}
+            for _, cameras in sorted(groups.items())]
+
+
 def _new_event_clip(timestamp_str):
     return {
         'timestamp_str': timestamp_str,
         'timestamp': datetime.strptime(timestamp_str, '%Y-%m-%d_%H-%M-%S').timestamp(),
         'camera_videos': empty_camera_videos(),
-        'encrypted_videos': empty_encrypted_flags(),
     }
 
 
@@ -315,7 +295,6 @@ def _parse_event_folder(event_path, event_name):
         clips_by_timestamp = {}
         camera_videos = empty_camera_videos()
         camera_videos['event'] = None
-        encrypted_videos = empty_encrypted_flags()
         total_size = 0
         latest_timestamp = 0
 
@@ -342,13 +321,10 @@ def _parse_event_folder(event_path, event_name):
                         continue
                 clip = clips_by_timestamp[timestamp_str]
 
-            encrypted = not is_valid_mp4(entry.path)
             if camera_videos[camera] is None:
                 camera_videos[camera] = entry.name
-                encrypted_videos[camera] = encrypted
             if clip is not None:
                 clip['camera_videos'][camera] = entry.name
-                clip['encrypted_videos'][camera] = encrypted
 
         if not any(camera_videos.values()):
             return None
@@ -380,7 +356,6 @@ def _parse_event_folder(event_path, event_name):
             'size': total_size,
             'size_mb': round(total_size / (1024 * 1024), 2),
             'camera_videos': camera_videos,
-            'encrypted_videos': encrypted_videos,  # Track which videos are encrypted
             'metadata': event_metadata,
             'city': event_metadata.get('city', ''),
             'reason': event_metadata.get('reason', ''),
@@ -402,8 +377,10 @@ def get_event_details(folder_path, event_name):
     Returns:
         dict: Event details or None if not found
     """
+    if event_name in ('', '.', '..') or os.path.basename(event_name) != event_name:
+        return None
     event_path = os.path.join(folder_path, event_name)
-    if not os.path.isdir(event_path):
+    if os.path.islink(folder_path) or os.path.islink(event_path) or not os.path.isdir(event_path):
         return None
 
     return _parse_event_folder(event_path, event_name)
@@ -452,13 +429,13 @@ def group_videos_by_session(folder_path, page=1, per_page=12):
     try:
         with os.scandir(folder_path) as entries:
             for entry in entries:
-                if entry.is_file() and entry.name.lower().endswith(VIDEO_EXTENSIONS):
+                if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(VIDEO_EXTENSIONS):
                     session_info = parse_session_from_filename(entry.name)
                     if session_info and session_info['session']:
                         session_id = session_info['session']
                         # Get mtime only once per file (cached by scandir)
                         try:
-                            mtime = entry.stat().st_mtime
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
                             if session_id not in session_timestamps or mtime > session_timestamps[session_id][0]:
                                 session_timestamps[session_id] = (mtime, entry.path)
                         except OSError:
@@ -490,7 +467,6 @@ def group_videos_by_session(folder_path, page=1, per_page=12):
         'timestamp': session_timestamps[sid][0],
         'size': 0,
         'camera_videos': empty_camera_videos(),
-        'encrypted_videos': empty_encrypted_flags(),
         'metadata': {},
         'city': '',
         'reason': '',
@@ -501,7 +477,7 @@ def group_videos_by_session(folder_path, page=1, per_page=12):
     try:
         with os.scandir(folder_path) as entries:
             for entry in entries:
-                if entry.is_file() and entry.name.lower().endswith(VIDEO_EXTENSIONS):
+                if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(VIDEO_EXTENSIONS):
                     session_info = parse_session_from_filename(entry.name)
                     if not session_info or session_info['session'] not in paged_session_set:
                         continue
@@ -510,16 +486,12 @@ def group_videos_by_session(folder_path, page=1, per_page=12):
                     session_data = paged_sessions_data[session_id]
 
                     try:
-                        stat_info = entry.stat()
+                        stat_info = entry.stat(follow_symlinks=False)
                         session_data['size'] += stat_info.st_size
 
-                        # Map to camera angle and check encryption
                         camera = session_info.get('camera', '').lower()
                         if camera in session_data['camera_videos']:
                             session_data['camera_videos'][camera] = entry.name
-                            # Check if video has valid MP4 headers
-                            if not is_valid_mp4(entry.path):
-                                session_data['encrypted_videos'][camera] = True
                     except OSError:
                         continue
     except OSError:

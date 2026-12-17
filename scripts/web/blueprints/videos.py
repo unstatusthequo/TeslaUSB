@@ -10,13 +10,13 @@ from flask import Blueprint, request, redirect, url_for, flash, send_file, jsoni
 from config import IMG_CAM_PATH, VIDEO_EXTENSIONS
 from utils import get_base_context
 from services.mode_service import current_mode
+from services.clip_status import clip_state
 from services.video_service import (
     get_teslacam_path,
     get_session_videos,
     get_teslacam_folders,
     get_events,
     group_videos_by_session,
-    is_valid_mp4,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,9 +121,6 @@ def file_browser():
             compact_event['city'] = event['city']
         if event.get('reason'):
             compact_event['reason'] = event['reason']
-        encrypted = {k: v for k, v in event.get('encrypted_videos', {}).items() if v}
-        if encrypted:
-            compact_event['encrypted_videos'] = encrypted
         compact_events.append(compact_event)
 
     # Count total video files across all events in this folder
@@ -149,6 +146,27 @@ def file_browser():
         'folder_structure': folder_structure
     })
 
+
+@videos_bp.route("/clip-status/<path:filepath>")
+def video_clip_status(filepath):
+    """Report the selected clip's current playback hint, including archive fallback."""
+    from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+
+    root = get_teslacam_path()
+    if not root or os.path.islink(root) or not os.path.isdir(root):
+        return jsonify(error='TeslaCam unavailable'), 503
+    parts = filepath.split('/')
+    if (len(parts) not in (2, 3)
+            or any(p in ('', '.', '..') or '\x00' in p for p in parts)
+            or not parts[-1].lower().endswith(VIDEO_EXTENSIONS)):
+        return jsonify(error='Invalid clip path'), 400
+
+    state = 'missing'
+    if parts[0] != 'ArchivedClips':
+        state = clip_state(os.path.join(root, parts[0]), *parts[1:])
+    if state == 'missing' and ARCHIVE_ENABLED:
+        state = clip_state(ARCHIVE_DIR, parts[-1])
+    return jsonify(state=state)
 
 
 def _iter_file_range(path, start, end, chunk_size=256 * 1024):

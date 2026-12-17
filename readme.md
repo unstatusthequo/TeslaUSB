@@ -56,6 +56,14 @@ python3 scripts/check_spare_media.py --confirm-spare /dev/mmcblkN
 
 The check reads 16 MiB sequentially and reports MiB/s. It never writes to the card. A refusal means the check could not establish exclusive access, verify the host and card, or finish the read. This result cannot predict write speed or endurance.
 
+## Preserve a clip that will not play
+
+If playback fails, the map viewer checks the selected camera file. It distinguishes a missing file from an empty one, an unreadable header, an incomplete MP4, and an unsupported format. A recent modification time suggests the car may still be writing. Reopen the clip after recording stops.
+
+**Possibly encrypted** means an opaque file came from `EncryptedClips` or the viewer found a top-level MP4 protection header (`pssh`). A bad header alone proves nothing about encryption. The viewer checks a limited number of container headers. It cannot verify every frame, confirm encryption, or decrypt video. It never asks for keys.
+
+Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. The upload uses the destination folder configured when the worker starts. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original. The automatic SD archive still requires a complete MP4 structure and may reject an opaque file.
+
 ## Download an event
 
 On the map, choose **Download ZIP** for a Saved or Sentry event. The ZIP includes all MP4, MOV, AVI and MKV files directly in that event folder, across all minutes and cameras. It includes the grid video (`event.mp4`) when present and leaves out thumbnails and `event.json`. Original videos can still contain location data.

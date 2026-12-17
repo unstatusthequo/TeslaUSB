@@ -893,82 +893,44 @@ def api_event_details(folder, event_name):
 @mapping_bp.route("/api/event-clips/<folder>/<event_name>")
 def api_event_clips(folder, event_name):
     """Get clip filenames for an event folder. Used by the overlay player."""
-    folder = os.path.basename(folder)
-    event_name = os.path.basename(event_name)
+    from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+    from services.video_service import playback_files
 
+    if folder in ('.', '..') or event_name in ('.', '..'):
+        return jsonify(error='Invalid clip path'), 400
     teslacam = get_teslacam_path()
     if not teslacam:
-        return jsonify({'error': 'TeslaCam not accessible'}), 503
+        return jsonify(error='TeslaCam not accessible'), 503
 
-    # ArchivedClips lives on SD card, not under TeslaCam
-    if folder == 'ArchivedClips':
-        try:
-            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-            if not ARCHIVE_ENABLED:
-                return jsonify({'error': 'Archive not enabled'}), 404
-            folder_path = ARCHIVE_DIR
-        except ImportError:
-            return jsonify({'error': 'Archive not configured'}), 404
-    else:
-        folder_path = os.path.join(teslacam, folder)
+    if folder == 'ArchivedClips' and not ARCHIVE_ENABLED:
+        return jsonify(error='Archive not enabled'), 404
+    root = ARCHIVE_DIR if folder == 'ArchivedClips' else os.path.join(teslacam, folder)
+    event_path = os.path.join(root, event_name)
+    if os.path.islink(root) or os.path.islink(event_path):
+        return jsonify(error='Invalid clip path'), 400
+    nested = os.path.isdir(event_path)
+    try:
+        if nested:
+            groups = playback_files(event_path)
+        else:
+            groups = playback_files(root, event_name)
+            if not groups and folder == 'RecentClips' and ARCHIVE_ENABLED:
+                if os.path.isdir(ARCHIVE_DIR) and not os.path.islink(ARCHIVE_DIR):
+                    groups = playback_files(ARCHIVE_DIR, event_name)
+                    folder = 'ArchivedClips'
+    except OSError:
+        return jsonify(error='Could not read the clip folder.'), 503
 
-    if not os.path.isdir(folder_path):
-        return jsonify({'error': f'Folder not found: {folder}'}), 404
-
-    # Event-based folders (SavedClips, SentryClips)
-    event_path = os.path.join(folder_path, event_name)
-    if os.path.isdir(event_path):
-        try:
-            clips = sorted([
-                f for f in os.listdir(event_path)
-                if f.endswith('.mp4') and '-front' in f
-            ])
-        except OSError:
-            clips = []
-
-        clip_paths = [f'{folder}/{event_name}/{c}' for c in clips]
-        first_front = clips[0] if clips else ''
-        return jsonify({
-            'folder': folder,
-            'event': event_name,
-            'structure': 'events',
-            'first_front': first_front,
-            'front_clips': clip_paths,
-        })
-
-    # Flat folder (RecentClips, ArchivedClips) — session-based
-    flat_file = os.path.join(folder_path, f'{event_name}-front.mp4')
-    if not os.path.isfile(flat_file):
-        # Before giving up, check if the file was archived (RecentClips → ArchivedClips)
-        if folder != 'ArchivedClips':
-            try:
-                from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-                if ARCHIVE_ENABLED:
-                    archive_file = os.path.join(ARCHIVE_DIR, f'{event_name}-front.mp4')
-                    if os.path.isfile(archive_file):
-                        clip_path = f'ArchivedClips/{event_name}-front.mp4'
-                        return jsonify({
-                            'folder': 'ArchivedClips',
-                            'event': event_name,
-                            'structure': 'flat',
-                            'first_front': f'{event_name}-front.mp4',
-                            'front_clips': [clip_path],
-                        })
-            except ImportError:
-                pass
-
-        return jsonify({
-            'error': 'Video file no longer exists. Tesla may have overwritten it. Try re-indexing.',
-            'folder': folder,
-            'event': event_name,
-            'front_clips': [],
-        }), 404
-
-    clip_path = f'{folder}/{event_name}-front.mp4'
+    if not groups:
+        return jsonify(error='No camera files found for this clip.', front_clips=[]), 404
+    prefix = f'{folder}/{event_name}' if nested else folder
+    fronts = [cameras['front'] for cameras in groups if 'front' in cameras]
     return jsonify({
         'folder': folder,
         'event': event_name,
-        'structure': 'flat',
-        'first_front': f'{event_name}-front.mp4',
-        'front_clips': [clip_path],
+        'structure': 'events' if nested else 'flat',
+        'first_front': fronts[0] if fronts else '',
+        'front_clips': [f'{prefix}/{name}' for name in fronts],
+        'clips': [{angle: f'{prefix}/{name}' for angle, name in cameras.items()}
+                  for cameras in groups],
     })

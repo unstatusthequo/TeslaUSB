@@ -438,7 +438,11 @@
         flex: 0 0 auto;
     }
 
-    /* ── Video Player Overlay (unchanged) ── */
+    #clipStatus {
+        padding: 8px 12px; font-size: 14px; line-height: 1.4;
+        color: var(--text-primary); background: var(--bg-primary);
+    }
+    #clipStatus a { color: inherit; text-decoration: underline; white-space: nowrap; }
     .video-overlay {
         position: fixed; z-index: 2000;
         background: var(--bg-secondary, #1a1a2e); border-radius: 12px;
@@ -491,6 +495,10 @@
         background: var(--bg-secondary, #1a1a2e); color: var(--text-primary, #eee);
         font-size: 14px; cursor: pointer; line-height: 1;
         display: inline-flex; align-items: center; justify-content: center;
+    }
+    @media (max-width: 480px) {
+        .video-overlay .nav-btn { padding: 5px; margin: 0; }
+        .video-overlay .cam-btn { margin: 0; flex-direction: column; }
     }
     .nav-btn:hover { background: var(--accent-color, #007bff); color: #fff; }
     .nav-btn .nav-icon { width: 14px; height: 14px; }
@@ -903,6 +911,7 @@
                 <option value="RecentClips">Recent Clips</option>
                 <option value="SavedClips">Saved Clips</option>
                 <option value="SentryClips">Sentry Clips</option>
+                <option value="EncryptedClips">Encrypted Clips</option>
                 <option value="ArchivedClips">Archived Clips</option>
             </select>
         </div>
@@ -912,6 +921,7 @@
     </div>
 </div>
 
+<script src="{{ url_for('static', filename='js/clip_status.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/leaflet/leaflet.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/leaflet/leaflet.markercluster.js') }}"></script>
 <script>
@@ -2536,13 +2546,7 @@ let overlayClipIdx = 0;
 let overlayCurrentAngle = 'front';
 let overlayBasePath = '';
 
-function getBasePath(videoPath) {
-    // "RecentClips/2026-04-02_18-00-10-front.mp4" → "RecentClips/2026-04-02_18-00-10"
-    const angle = CAMERA_ANGLES.find(a => videoPath.includes('-' + a + '.'));
-    return angle ? videoPath.replace(`-${angle}.mp4`, '') : videoPath.replace('.mp4', '');
-}
-
-function openVideoOverlay(waypoint, clickPoint, routeWps, tripId) {
+function openVideoOverlay(waypoint, clickPoint, routeWps, tripId, panel) {
     closeDisambigPopup();
     closeVideoOverlay();
 
@@ -2585,21 +2589,12 @@ function openVideoOverlay(waypoint, clickPoint, routeWps, tripId) {
     }
 
     const filename = waypoint.video_path.split('/').pop();
-    overlayCurrentAngle = CAMERA_ANGLES.find(a => filename.includes('-' + a + '.')) || 'front';
+    overlayCurrentAngle = cameraAngle(filename) || 'front';
     overlayBasePath = getBasePath(waypoint.video_path);
 
-    // Build clip list from overlayWaypoints (set by route click handler)
-    overlayClips = [];
-    const seen = new Set();
-    overlayWaypoints.forEach(wp => {
-        if (!wp.video_path) return;
-        const bp = getBasePath(wp.video_path);
-        if (!seen.has(bp)) {
-            seen.add(bp);
-            overlayClips.push({ basePath: bp, firstWaypoint: wp });
-        }
-    });
-    overlayClipIdx = Math.max(0, overlayClips.findIndex(c => c.basePath === overlayBasePath));
+    const selection = groupOverlayClips(waypoint, overlayWaypoints, panel);
+    overlayClips = selection.clips;
+    overlayClipIdx = selection.index;
 
     // Position overlay
     const mapEl = document.getElementById('map');
@@ -2645,12 +2640,15 @@ function openVideoOverlay(waypoint, clickPoint, routeWps, tripId) {
                 <div class="oh-ap" id="olAP2"></div>
             </div>
         </div>
+        <div id="clipStatus" role="status" hidden>
+            <span></span> <a>Download original</a>
+        </div>
         <div class="video-overlay-info" id="overlayInfo">
             <span id="olCoords">📍 —</span>
             <div style="margin-left:auto; display:flex; gap:4px;">
                 <button class="nav-btn" onclick="navigateClip(-1)" title="Previous clip">⏮</button>
                 <button class="nav-btn" onclick="navigateClip(1)" title="Next clip">⏭</button>
-                <button class="nav-btn" onclick="overlayDownload()" title="Download ZIP">⬇</button>
+                <button class="nav-btn" id="overlayDownloadBtn" onclick="overlayDownload()" title="Download ZIP">⬇</button>
                 {% if cloud_provider_connected %}<button class="nav-btn" id="archiveNavBtn" onclick="overlayArchive()" title="Archive to Cloud" style="color:#32ADE6">☁</button>{% endif %}
                 <button class="nav-btn" onclick="overlayFullscreen()" title="Fullscreen video" aria-label="Fullscreen video"><svg class="nav-icon"><use href="${LUCIDE_SPRITE}#icon-maximize"></use></svg></button>
                 <button class="nav-btn" id="overlayMaximizeBtn" onclick="toggleOverlayMaximize()" title="Maximize" aria-label="Maximize video overlay"><svg class="nav-icon"><use href="${LUCIDE_SPRITE}#icon-maximize-2"></use></svg></button>
@@ -2664,29 +2662,11 @@ function openVideoOverlay(waypoint, clickPoint, routeWps, tripId) {
 
     // Load the video
     const video = document.getElementById('overlayVideo');
-    video.src = `/videos/stream/${waypoint.video_path}`;
-
-    // Handle video load error — file may no longer exist on disk.
-    // NOTE: check the raw src ATTRIBUTE, not the .src property. The property
-    // resolves an empty/missing attribute against the document base URL
-    // (e.g. https://host/mapping), which is non-empty and would slip past a
-    // .src-based guard, surfacing a false "video not found" toast when the
-    // overlay is closed or the element is detached mid-load.
-    video.addEventListener('error', function onError() {
-        const rawSrc = video.getAttribute('src');
-        if (!rawSrc) return;
-        if (typeof showToast === 'function') {
-            showToast('Video file not found — Tesla may have overwritten it.', 'warning');
-        }
-    }, { once: true });
-
-    // Seek on load
-    video.addEventListener('loadedmetadata', function onLoad() {
+    setOverlayClip(video, overlayClips[overlayClipIdx], waypoint.video_path, () => {
         const estimatedTime = Math.max(0, (waypoint.frame_offset || 0) / 36 - 2);
         if (estimatedTime > 0 && estimatedTime < video.duration) {
             video.currentTime = estimatedTime;
         }
-        video.removeEventListener('loadedmetadata', onLoad);
     });
 
     // Live telemetry on timeupdate
@@ -2979,7 +2959,7 @@ function switchCamera(angle) {
     const wasPaused = video.paused;
     overlayCurrentAngle = angle;
 
-    const newPath = `${overlayBasePath}-${angle}.mp4`;
+    const newPath = overlayCameraPath(overlayClips[overlayClipIdx], angle);
     const newFilename = newPath.split('/').pop();
 
     document.querySelectorAll('#camSwitcher .cam-btn').forEach(btn => {
@@ -2989,12 +2969,10 @@ function switchCamera(angle) {
     const title = document.getElementById('overlayTitle');
     if (title) title.textContent = `🎥 ${newFilename}`;
 
-    video.src = `/videos/stream/${newPath}`;
-    video.addEventListener('loadedmetadata', function onLoad() {
+    setOverlayClip(video, overlayClips[overlayClipIdx], newPath, () => {
         video.currentTime = currentTime;
         if (!wasPaused) video.play().catch(() => {});
-        video.removeEventListener('loadedmetadata', onLoad);
-    }, { once: true });
+    });
 }
 
 function navigateClip(direction) {
@@ -3005,7 +2983,7 @@ function navigateClip(direction) {
     const clip = overlayClips[newIdx];
     overlayBasePath = clip.basePath;
 
-    const newPath = `${clip.basePath}-${overlayCurrentAngle}.mp4`;
+    const newPath = overlayCameraPath(clip, overlayCurrentAngle);
     const newFilename = newPath.split('/').pop();
 
     const title = document.getElementById('overlayTitle');
@@ -3014,11 +2992,9 @@ function navigateClip(direction) {
     const video = document.getElementById('overlayVideo');
     if (!video) return;
 
-    video.src = `/videos/stream/${newPath}`;
-    video.addEventListener('loadedmetadata', function onLoad() {
+    setOverlayClip(video, overlayClips[overlayClipIdx], newPath, () => {
         video.play().catch(() => {});
-        video.removeEventListener('loadedmetadata', onLoad);
-    }, { once: true });
+    });
 
     updateOverlayTelemetry(clip.firstWaypoint);
 }
@@ -3106,6 +3082,7 @@ function closeVideoOverlay() {
             // a spurious 'error' event that surfaced a false "video file
             // not found" toast every time the overlay was closed. The HTML5
             // standard reset is removeAttribute('src') + load().
+            video.onerror = null;
             video.removeAttribute('src');
             video.load();
         }
@@ -3122,23 +3099,21 @@ function closeVideoOverlay() {
 function overlayDownload() {
     const overlay = document.getElementById('videoOverlay');
     if (!overlay) return;
-    const folder = overlay.dataset.folder;
-    const evt = overlay.dataset.event;
+    const {folder, event: evt} = overlayClips[overlayClipIdx]?.panel || {};
     if (folder && evt) {
         window.location.href = '/videos/download_event/' + encodeURIComponent(folder) + '/' + encodeURIComponent(evt);
     } else if (overlayBasePath) {
         // Fall back to downloading the current single file
-        window.location.href = '/videos/download/' + encodeURIComponent(overlayBasePath + '-' + overlayCurrentAngle + '.mp4');
+        window.location.href = overlay.querySelector('#clipStatus a').href;
     }
 }
 
 async function overlayDelete() {
     const overlay = document.getElementById('videoOverlay');
     if (!overlay) return;
-    const folder = overlay.dataset.folder;
-    const evt = overlay.dataset.event;
+    const {folder, event: evt} = overlayClips[overlayClipIdx]?.panel || {};
     if (!folder || !evt) {
-        if (typeof showToast === 'function') showToast('Cannot determine clip to delete', 'warning');
+        if (typeof showToast === 'function') showToast('Open the event in Clips to delete it.', 'warning');
         return;
     }
     if (!confirm('Delete "' + evt + '" and all camera angles?')) return;
@@ -3161,10 +3136,9 @@ let _archivePollTimer = null;
 async function overlayArchive() {
     const overlay = document.getElementById('videoOverlay');
     if (!overlay) return;
-    const folder = overlay.dataset.folder;
-    const evt = overlay.dataset.event;
-    if (!folder || !evt) {
-        if (typeof showToast === 'function') showToast('Cannot determine clip to archive', 'warning');
+    const {folder, event: evt} = overlayClips[overlayClipIdx]?.panel || {};
+    if (!folder || !evt || folder === 'ArchivedClips') {
+        if (typeof showToast === 'function') showToast('Open the source event in Clips to archive it.', 'warning');
         return;
     }
     const btn = document.getElementById('archiveNavBtn');
@@ -3798,14 +3772,13 @@ async function openVideoFromPanel(folder, eventName) {
         const data = await resp.json();
         if (data.error) throw new Error(data.error);
 
-        const frontClips = data.front_clips || [];
-        if (frontClips.length === 0) {
+        const firstPath = data.front_clips?.[0] || Object.values(data.clips?.[0] || {})[0];
+        if (!firstPath) {
             if (typeof showToast === 'function') showToast('No video clips found', 'warning');
             return;
         }
 
         // Look up waypoints for this clip directly from the DB
-        const firstPath = frontClips[0];
         let waypoints = [];
         try {
             const wpResp = await fetch(`/api/waypoints-for-clip?path=${encodeURIComponent(firstPath)}`);
@@ -3815,22 +3788,12 @@ async function openVideoFromPanel(folder, eventName) {
             console.warn('Waypoint lookup failed:', e);
         }
 
-        // Open overlay with the first front clip
-        const wp = waypoints.length > 0
-            ? (waypoints.find(w => w.video_path && firstPath.includes(getBasePath(w.video_path))) || waypoints[0])
-            : { video_path: firstPath, frame_offset: 0 };
-        // Ensure video_path points to the actual clip
-        wp.video_path = firstPath;
+        const match = waypoints.find(w => w.video_path && getBasePath(firstPath) === getBasePath(w.video_path));
+        const wp = {frame_offset: 0, ...match, video_path: firstPath};
 
         const clickPoint = { x: window.innerWidth / 3, y: window.innerHeight / 4 };
-        openVideoOverlay(wp, clickPoint, waypoints);
-
-        // Store folder/event for download/delete
-        const overlay = document.getElementById('videoOverlay');
-        if (overlay) {
-            overlay.dataset.folder = folder;
-            overlay.dataset.event = eventName;
-        }
+        const panel = data.folder === folder ? data : {clips: data.clips};
+        openVideoOverlay(wp, clickPoint, waypoints, null, panel);
     } catch(e) {
         console.error('Failed to open video:', e);
         if (typeof showToast === 'function') showToast('Failed to open video: ' + e.message, 'error');

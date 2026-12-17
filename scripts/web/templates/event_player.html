@@ -371,17 +371,6 @@
         border-color: rgba(255,255,255,0.15);
     }
 
-    .camera-option.encrypted {
-        opacity: 0.5;
-        cursor: not-allowed;
-        border-color: rgba(255,100,100,0.4);
-        background: rgba(80,30,30,0.7);
-    }
-
-    .camera-option.encrypted .camera-icon {
-        color: #ff6b6b;
-    }
-
     .camera-icon {
         font-size: 1.5em;
         color: rgba(255,255,255,0.8);
@@ -804,17 +793,10 @@
         </div>
 
         {% if event.camera_videos.front %}
-            {% if event.encrypted_videos and event.encrypted_videos.front %}
-        <div class="camera-option encrypted" data-camera="front" title="Video file cannot be played">
-            <i class="bi bi-arrow-up camera-icon"></i>
-            <div class="camera-label">Front</div>
-        </div>
-            {% else %}
         <div class="camera-option active" onclick="switchCamera('{{ video_url(event.camera_videos.front) }}', this)" data-camera="front">
             <i class="bi bi-arrow-up camera-icon"></i>
             <div class="camera-label">Front</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-up camera-icon"></i>
@@ -823,17 +805,10 @@
         {% endif %}
 
         {% if event.camera_videos.back %}
-            {% if event.encrypted_videos and event.encrypted_videos.back %}
-        <div class="camera-option encrypted" data-camera="rear" title="Video file cannot be played">
-            <i class="bi bi-arrow-down camera-icon"></i>
-            <div class="camera-label">Rear</div>
-        </div>
-            {% else %}
         <div class="camera-option" onclick="switchCamera('{{ video_url(event.camera_videos.back) }}', this)" data-camera="rear">
             <i class="bi bi-arrow-down camera-icon"></i>
             <div class="camera-label">Rear</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-down camera-icon"></i>
@@ -842,17 +817,10 @@
         {% endif %}
 
         {% if event.camera_videos.left_repeater %}
-            {% if event.encrypted_videos and event.encrypted_videos.left_repeater %}
-        <div class="camera-option encrypted" data-camera="left" title="Video file cannot be played">
-            <i class="bi bi-arrow-left camera-icon"></i>
-            <div class="camera-label">Left</div>
-        </div>
-            {% else %}
         <div class="camera-option" onclick="switchCamera('{{ video_url(event.camera_videos.left_repeater) }}', this)" data-camera="left">
             <i class="bi bi-arrow-left camera-icon"></i>
             <div class="camera-label">Left</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-left camera-icon"></i>
@@ -861,17 +829,10 @@
         {% endif %}
 
         {% if event.camera_videos.right_repeater %}
-            {% if event.encrypted_videos and event.encrypted_videos.right_repeater %}
-        <div class="camera-option encrypted" data-camera="right" title="Video file cannot be played">
-            <i class="bi bi-arrow-right camera-icon"></i>
-            <div class="camera-label">Right</div>
-        </div>
-            {% else %}
         <div class="camera-option" onclick="switchCamera('{{ video_url(event.camera_videos.right_repeater) }}', this)" data-camera="right">
             <i class="bi bi-arrow-right camera-icon"></i>
             <div class="camera-label">Right</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-right camera-icon"></i>
@@ -880,17 +841,10 @@
         {% endif %}
 
         {% if event.camera_videos.left_pillar %}
-            {% if event.encrypted_videos and event.encrypted_videos.left_pillar %}
-        <div class="camera-option encrypted" data-camera="left-pillar" title="Video file cannot be played">
-            <i class="bi bi-arrow-bar-left camera-icon"></i>
-            <div class="camera-label">Left Pillar</div>
-        </div>
-            {% else %}
         <div class="camera-option" onclick="switchCamera('{{ video_url(event.camera_videos.left_pillar) }}', this)" data-camera="left-pillar">
             <i class="bi bi-arrow-bar-left camera-icon"></i>
             <div class="camera-label">Left Pillar</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-bar-left camera-icon"></i>
@@ -899,17 +853,10 @@
         {% endif %}
 
         {% if event.camera_videos.right_pillar %}
-            {% if event.encrypted_videos and event.encrypted_videos.right_pillar %}
-        <div class="camera-option encrypted" data-camera="right-pillar" title="Video file cannot be played">
-            <i class="bi bi-arrow-bar-right camera-icon"></i>
-            <div class="camera-label">Right Pillar</div>
-        </div>
-            {% else %}
         <div class="camera-option" onclick="switchCamera('{{ video_url(event.camera_videos.right_pillar) }}', this)" data-camera="right-pillar">
             <i class="bi bi-arrow-bar-right camera-icon"></i>
             <div class="camera-label">Right Pillar</div>
         </div>
-            {% endif %}
         {% else %}
         <div class="camera-option unavailable">
             <i class="bi bi-arrow-bar-right camera-icon"></i>
@@ -1274,16 +1221,12 @@
     // Set initial video source
     let initialVideoSrc = null;
 
-    // Track encrypted videos
-    const encryptedVideos = {{ (event.encrypted_videos or {}) | tojson }};
-
     // If we have clips (SavedClips with multiple timestamps), use the starting clip
     if (eventClips.length > 0) {
         const startingClip = eventClips[currentClipIndex];
-        // Prefer front camera, fall back to first available non-encrypted
         const cameras = ['front', 'back', 'left_repeater', 'right_repeater', 'left_pillar', 'right_pillar'];
         for (const camera of cameras) {
-            if (startingClip.camera_videos[camera] && !startingClip.encrypted_videos?.[camera]) {
+            if (startingClip.camera_videos[camera]) {
                 initialVideoSrc = buildVideoUrl(startingClip.camera_videos[camera]);
                 currentCameraAngle = camera;
                 break;
@@ -1294,23 +1237,22 @@
         updateClipNavigation();
     } else {
         // Single clip event or flat structure (RecentClips)
-        // Find first available non-encrypted camera
-        {% if event.camera_videos.front and not (event.encrypted_videos and event.encrypted_videos.front) %}
+        {% if event.camera_videos.front %}
         initialVideoSrc = "{{ video_url(event.camera_videos.front) }}";
         currentCameraAngle = 'front';
-        {% elif event.camera_videos.back and not (event.encrypted_videos and event.encrypted_videos.back) %}
+        {% elif event.camera_videos.back %}
         initialVideoSrc = "{{ video_url(event.camera_videos.back) }}";
         currentCameraAngle = 'back';
-        {% elif event.camera_videos.left_repeater and not (event.encrypted_videos and event.encrypted_videos.left_repeater) %}
+        {% elif event.camera_videos.left_repeater %}
         initialVideoSrc = "{{ video_url(event.camera_videos.left_repeater) }}";
         currentCameraAngle = 'left_repeater';
-        {% elif event.camera_videos.right_repeater and not (event.encrypted_videos and event.encrypted_videos.right_repeater) %}
+        {% elif event.camera_videos.right_repeater %}
         initialVideoSrc = "{{ video_url(event.camera_videos.right_repeater) }}";
         currentCameraAngle = 'right_repeater';
-        {% elif event.camera_videos.left_pillar and not (event.encrypted_videos and event.encrypted_videos.left_pillar) %}
+        {% elif event.camera_videos.left_pillar %}
         initialVideoSrc = "{{ video_url(event.camera_videos.left_pillar) }}";
         currentCameraAngle = 'left_pillar';
-        {% elif event.camera_videos.right_pillar and not (event.encrypted_videos and event.encrypted_videos.right_pillar) %}
+        {% elif event.camera_videos.right_pillar %}
         initialVideoSrc = "{{ video_url(event.camera_videos.right_pillar) }}";
         currentCameraAngle = 'right_pillar';
         {% endif %}
@@ -1329,7 +1271,7 @@
         const dataCamera = cameraMap[currentCameraAngle] || currentCameraAngle;
         document.querySelectorAll('.camera-option').forEach(opt => {
             opt.classList.remove('active');
-            if (opt.dataset.camera === dataCamera && !opt.classList.contains('encrypted') && !opt.classList.contains('unavailable')) {
+            if (opt.dataset.camera === dataCamera && !opt.classList.contains('unavailable')) {
                 opt.classList.add('active');
             }
         });
@@ -1342,7 +1284,7 @@
         // SEI will load automatically if in overlay mode
     } else {
         // No playable videos - show message
-        console.warn('No playable videos found - all may be encrypted');
+        console.warn('No camera file found');
     }
 
     // Initialize SEI parsing
