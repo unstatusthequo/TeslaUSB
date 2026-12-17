@@ -21,13 +21,13 @@ and perform the equivalent checks manually.
 
 ## Cross-LLM review
 
-Use Claude Opus 5.5 High through CLIProxyAPI when reviewers disagree or a
+Use Claude Opus 5.5 Medium through CLIProxyAPI when reviewers disagree or a
 high-risk change warrants a second opinion, especially if it could lose
 footage or prevent boot. Skip this extra review for routine changes.
 
 Use the configured local CLIProxyAPI client. Send `POST /v1/messages` with
 `model` set to `claude-opus-5-5`, `thinking.type` to `adaptive`, and
-`output_config.effort` to `high`. The proxy forwards prompts to a hosted model.
+`output_config.effort` to `medium`. The proxy forwards prompts to a hosted model.
 Share only the relevant, authorized diff and context. Exclude credentials,
 personal configuration, vehicle data, and footage.
 
