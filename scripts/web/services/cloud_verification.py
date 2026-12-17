@@ -165,15 +165,14 @@ _HEX_LENGTHS = {"sha256": 64, "sha512": 128, "sha1": 40, "md5": 32}
 
 
 class Remote:
-    def __init__(self, config, remote_path, flags):
+    def __init__(self, config, remote_path, flags, link):
         self.root = f"teslausb:{remote_path}"
         self.flags = ["--config", config, *flags]
         self.hashless = None
-        self.link = network_policy.require_upload()
+        self.link = link
 
     def _run(self, args, paths=None, *, allow_absent=False):
-        if network_policy.current() != self.link:
-            raise network_policy.Paused("Network changed during verification")
+        network_policy.recheck(self.link)
         try:
             result = subprocess.run(
                 ["rclone", *args, *self.flags],

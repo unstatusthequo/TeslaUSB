@@ -187,8 +187,10 @@ def test_probe_errors_do_not_disclose_network_secrets(monkeypatch, caplog, capsy
 
     monkeypatch.setattr(subprocess, "run", fail)
     assert policy.status()["link"] == "restricted"
-    with pytest.raises(ValueError):
-        wifi_service.update_wifi_credentials(PRIVATE, "")
+    monkeypatch.setattr(wifi_service, "_save_station", fail, raising=False)
+    with pytest.raises(RuntimeError) as failure:
+        wifi_service.update_wifi_credentials(PRIVATE, "synthetic-password")
+    assert PRIVATE not in str(failure.value)
     assert PRIVATE not in caplog.text + str(capsys.readouterr())
 
 
@@ -242,23 +244,38 @@ def test_install_refuses_unknown_wifi_before_fetch(tmp_path, script):
     assert list(tmp_path.glob("attempted-*")) == [tmp_path / "attempted-nmcli"]
 
 
-def test_new_profile_requires_encryption_and_redacts_failure(monkeypatch, caplog):
+@pytest.mark.parametrize("existing", [True, False])
+def test_wifi_credentials_use_settings_bus_not_argv(existing, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
     password = "synthetic-password"
+    settings = Mock()
+    settings.ListConnections.return_value = ["/station"] if existing else []
+    station = Mock()
+    station.GetSettings.return_value = {
+        "connection": {"id": "saved", "uuid": HOME},
+        "802-11-wireless": {"ssid": PRIVATE.encode()},
+        "802-11-wireless-security": {"key-mgmt": "wpa-psk"},
+    }
+    bus = Mock()
+    bus.get_object.side_effect = lambda name, path: station if path == "/station" else settings
+    dbus = SimpleNamespace(SystemBus=lambda: bus, Interface=lambda obj, name: obj,
+                           ByteArray=bytes, Dictionary=lambda data, signature: data)
+    monkeypatch.setitem(sys.modules, "dbus", dbus)
     commands = []
 
     def fake_run(cmd, **kwargs):
         commands.append(cmd)
-        if "add" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, "", password)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", password)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError) as error:
         wifi_service.update_wifi_credentials(PRIVATE, password)
-    add = commands[-1]
-    assert add[:3] == ["nmcli", "connection", "add"]
-    assert add[add.index("wifi-sec.key-mgmt") + 1] == "wpa-psk"
-    assert password not in caplog.text + str(error.value)
+    save = station.Update if existing else settings.AddConnection
+    profile = save.call_args.args[0]
+    assert profile["802-11-wireless-security"] == {"key-mgmt": "wpa-psk", "psk": password}
+    assert profile["802-11-wireless"]["ssid"] == PRIVATE.encode()
+    assert password not in caplog.text + str(error.value) + repr(commands)
 
 
 def test_preferred_auth_failure_backs_off_across_monitor_cycles(radio, monkeypatch):
@@ -353,3 +370,38 @@ def test_budget_increase_and_one_missing_probe_do_not_abort(radio, monkeypatch):
 
     monkeypatch.setattr(radio, "command", transient)
     assert policy.communicate(Transfer(), before, 10) == ("done", "")
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_installer_verifies_download_before_replacing_binary(tmp_path, valid):
+    import hashlib
+    import zipfile
+
+    source = (ROOT / "setup_usb.sh").read_text()
+    function = source[source.index("install_official_rclone()"):source.index("RCLONE_MIN_VERSION=")]
+    function = function.replace("/usr/local/bin/", str(tmp_path) + "/")
+    name = "rclone-v1.70.0-linux-arm64"
+    package = tmp_path / "sample.zip"
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr(name + "/rclone", b"verified")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest() if valid else "0" * 64
+    (tmp_path / "SHA256SUMS").write_text(f"{digest}  {name}.zip\n")
+    binary = tmp_path / "rclone"
+    binary.write_text("previous")
+    fixture = """
+RCLONE_MIN_VERSION=1.65.0
+base=$PWD
+dpkg() { if [[ $1 = --print-architecture ]]; then echo arm64; else command dpkg "$@"; fi; }
+download() {
+  case "$3" in
+    */version.txt) echo "rclone v1.70.0" ;;
+    */SHA256SUMS) cp "$base/SHA256SUMS" "$5" ;;
+    */rclone-v1.70.0-linux-arm64.zip) cp "$base/sample.zip" "$5" ;;
+    *) return 1 ;;
+  esac
+}
+install_official_rclone
+"""
+    result = subprocess.run(["bash", "-ec", function + fixture], cwd=tmp_path, timeout=10)
+    assert (result.returncode == 0) == valid
+    assert binary.read_text() == ("verified" if valid else "previous")

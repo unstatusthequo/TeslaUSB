@@ -395,3 +395,34 @@ class TestManualUploadCoordination:
         assert svc.get_archive_status()["completed"]
         assert transferred == {clip.name: original, other.name: b"other camera"}
         assert clip.read_bytes() == original
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_manual_upload_real_runner_handles_policy_pause(tmp_path, monkeypatch, disconnect):
+    import os
+    from services import network_policy, task_coordinator
+    fake = tmp_path / "rclone"
+    fake.write_text('#!/bin/sh\nif [ "$1" = copy ]; then echo copying > "$MARKER"; sleep "$DELAY"; fi\n')
+    fake.chmod(0o755)
+    marker = tmp_path / "started"
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("MARKER", str(marker))
+    monkeypatch.setenv("DELAY", "10" if disconnect else "0")
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: onedrive, remote_path: OldFolder}")
+    monkeypatch.setattr("config.CONFIG_YAML", str(settings))
+    monkeypatch.setattr(svc, "_archive_status", dict(running=True))
+    monkeypatch.setattr(svc, "_load_creds", lambda: {"type": "onedrive"})
+    monkeypatch.setattr(svc, "_write_temp_conf", lambda creds: "fake.conf")
+    monkeypatch.setattr(svc, "_remove_temp_conf", lambda: None)
+    monkeypatch.setattr(svc, "_capture_refreshed_token", lambda creds: None)
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link(
+        "metered" if disconnect and marker.exists() else "unmetered"))
+    svc._archive_worker(str(tmp_path), "SavedClips/event", ["front.mp4"], 10,
+                        {"type": "onedrive"}, True)
+    assert marker.exists() and not svc._archive_status["running"]
+    assert task_coordinator._current_task is None
+    if disconnect:
+        assert "Network changed" in svc._archive_status["error"]
+    else:
+        assert svc._archive_status["completed"]

@@ -4,7 +4,7 @@
 
 ### Metered hotspots
 
-- [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. The settings page requires a password for new Wi-Fi networks.
+- [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. The settings page requires a password for new Wi-Fi networks. Recovery skips open profiles and backs off after failed authentication.
 
 ### Offline incident preservation
 

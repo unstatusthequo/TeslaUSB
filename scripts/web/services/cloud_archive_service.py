@@ -2900,12 +2900,11 @@ def _reconcile_with_remote(conn, remote, candidates, target):
     return sources, remote.batch(sources) if sources else None
 
 
-def _is_wifi_connected() -> bool:
+def _upload_allowed() -> bool:
     try:
         network_policy.require_upload()
         return True
-    except network_policy.Paused as exc:
-        _sync_status["progress"] = str(exc)
+    except network_policy.Paused:
         return False
 
 
@@ -3038,7 +3037,7 @@ def _publish_check(conn, source, remote, result, error, deferred):
 write_rclone_conf = _write_rclone_conf
 remove_rclone_conf = _remove_rclone_conf
 load_provider_creds = _load_provider_creds
-is_wifi_connected = _is_wifi_connected
+is_wifi_connected = _upload_allowed
 
 
 # ---------------------------------------------------------------------------
@@ -3066,17 +3065,7 @@ def _drain_once(
     cancel_event = _EitherEvent(_drain_cancel, _worker_stop)
 
     from services.task_coordinator import acquire_task, release_task
-    try:
-        network_policy.require_upload()
-    except network_policy.Paused as exc:
-        _sync_status.update(running=False, progress=str(exc), error=None)
-        return False
-
     if not acquire_task('cloud_sync'):
-        _sync_status.update({
-            "running": False,
-            "progress": "Skipped: another task is running",
-        })
         return False
 
     _sync_status.update({
@@ -3105,6 +3094,7 @@ def _drain_once(
     unprocessed_pipeline_claims: List[str] = []
 
     try:
+        network_policy.require_upload()
         conn = _init_cloud_tables(db_path)
         # Startup recovery (stale sessions/uploads) is handled by
         # _init_cloud_tables() on first call after process start.
@@ -3202,7 +3192,7 @@ def _drain_once(
             raise RuntimeError("Cloud provider credentials unavailable")
 
         # Write rclone conf and refresh token once up front
-        network_policy.require_upload()
+        link = network_policy.require_upload()
         conf_path = _write_rclone_conf(settings.provider, creds, "cloud-drain.conf")
 
         # Phase 5.7: a single ``rclone about`` call serves BOTH
@@ -3252,13 +3242,12 @@ def _drain_once(
         except Exception as e:
             logger.warning("Could not check cloud storage: %s", e)
 
-        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS)
+        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS, link)
         for start in range(0, len(to_sync), _CLOUD_PIPELINE_READER_BATCH_SIZE):
             if cancel_event.is_set():
                 break
             _sync_status["progress"] = "Checking cloud files…"
             candidates = to_sync[start:start + _CLOUD_PIPELINE_READER_BATCH_SIZE]
-            network_policy.require_upload()
             sources, batch = _reconcile_with_remote(conn, remote, candidates, target)
             ready = {s.key for s in sources}
             for _, key, _ in candidates:
@@ -3484,8 +3473,8 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
             # Skip if WiFi is down — we'll wake again on the next
             # NM dispatcher event when WiFi comes back. The idle
             # timeout also catches "WiFi came back silently".
-            if not _is_wifi_connected():
-                logger.debug("Cloud archive worker: WiFi down, idling")
+            if not _upload_allowed():
+                logger.debug("Cloud archive worker: uploads paused")
                 continue
 
             # Skip if a single-file archive is running (shared rclone

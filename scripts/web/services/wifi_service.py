@@ -203,6 +203,38 @@ def _start_fallback_ap():
         return False
 
 
+def _save_station(ssid, password):
+    """Send the PSK to NetworkManager without exposing it in process arguments."""
+    import dbus
+
+    bus = dbus.SystemBus()
+    service = "org.freedesktop.NetworkManager"
+    settings = dbus.Interface(bus.get_object(service, "/org/freedesktop/NetworkManager/Settings"),
+                              service + ".Settings")
+    wifi = "802-11-wireless"
+    security = "802-11-wireless-security"
+    for path in settings.ListConnections():
+        station = dbus.Interface(bus.get_object(service, path), service + ".Settings.Connection")
+        profile = station.GetSettings()
+        wireless = profile.get(wifi, {})
+        if bytes(wireless.get("ssid", [])) != ssid.encode():
+            continue
+        if (wireless.get("mode", "infrastructure") != "infrastructure"
+                or profile.get(security, {}).get("key-mgmt") not in ("sae", "wpa-psk")):
+            continue
+        profile[security]["psk"] = password
+        station.Update(profile)
+        return str(profile["connection"]["id"])
+
+    name = f"WiFi-{ssid}"
+    settings.AddConnection(dbus.Dictionary({
+        "connection": {"type": wifi, "id": name, "interface-name": "wlan0"},
+        wifi: {"ssid": dbus.ByteArray(ssid.encode()), "mode": "infrastructure"},
+        security: {"key-mgmt": "wpa-psk", "psk": password},
+    }, signature="sa{sv}"))
+    return name
+
+
 def update_wifi_credentials(ssid: str, password: str):
     """
     Update WiFi credentials using NetworkManager with failsafe mechanisms.
@@ -230,69 +262,12 @@ def update_wifi_credentials(ssid: str, password: str):
     previous_connection_name = _get_current_connection_name()
     previous_ssid = previous_connection.get("current_ssid") if previous_connection.get("connected") else None
 
-    connection_name = f"WiFi-{ssid}"
+    try:
+        connection_name = _save_station(ssid, password)
+    except Exception:
+        raise RuntimeError("Could not save secured Wi-Fi profile") from None
 
     try:
-        # Check for existing connection with same SSID (may have different name)
-        existing_conn = None
-        check_result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"],
-            capture_output=True, text=True, check=False, timeout=5,
-        )
-        if check_result.returncode == 0:
-            for line in check_result.stdout.splitlines():
-                parts = line.split(":")
-                if len(parts) >= 2 and "wireless" in parts[1].lower():
-                    ssid_check = subprocess.run(
-                        ["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", parts[0]],
-                        capture_output=True, text=True, check=False, timeout=5,
-                    )
-                    if ssid_check.returncode == 0 and ssid == ssid_check.stdout.rstrip("\n"):
-                        existing_conn = parts[0]
-                        break
-
-        connection_exists = existing_conn is not None
-        if existing_conn:
-            connection_name = existing_conn
-
-        if connection_exists:
-            # Modify existing connection
-            modify_cmd = [
-                "nmcli", "connection", "modify", connection_name,
-                "wifi.ssid", ssid,
-                "wifi-sec.key-mgmt", "wpa-psk",
-                "wifi-sec.psk", password,
-            ]
-
-            result = subprocess.run(
-                modify_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-
-            if result.returncode != 0:
-                raise RuntimeError("Failed to modify connection")
-        else:
-            # Create new connection
-            add_cmd = [
-                "nmcli", "connection", "add", "type", "wifi", "ifname", "wlan0",
-                "con-name", connection_name, "ssid", ssid,
-                "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password,
-            ]
-
-            result = subprocess.run(
-                add_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-
-            if result.returncode:
-                raise ValueError("Could not add secured Wi-Fi profile")
-
         if not secure_station("id", connection_name):
             raise ValueError("Secured Wi-Fi profile unavailable")
         subprocess.run(

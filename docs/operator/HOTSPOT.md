@@ -4,7 +4,7 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
 
 ## Set the order
 
-1. Save the home and hotspot connections in NetworkManager on the Pi. Use Raspberry Pi Imager or the local network settings. Keep passwords in NetworkManager.
+1. Save the home and hotspot connections in NetworkManager on the Pi. Use Raspberry Pi Imager or the local network settings. Keep passwords in NetworkManager. Settings uses the system D-Bus to save WPA credentials. Setup installs python3-dbus. A failed change can restore a secured connection or start the fallback access point. It will not reconnect an open network.
 2. Run `nmcli -f NAME,UUID,TYPE connection show` locally. Check the saved profiles and disable automatic connection to any networks you do not trust. TeslaUSB does not change NetworkManager's system-wide autoconnect settings.
 3. Create `/etc/teslausb` as root if needed. Use `sudoedit /etc/teslausb/networks.json`. Replace the two example UUIDs below with your saved connection UUIDs. Only root should have write access.
 
@@ -15,7 +15,9 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
 ]
 ```
 
-In automatic mode the Wi-Fi monitor tries visible, secured profiles on `wlan0` in file order. It tries the next profile if authentication fails. It can switch back to home when it becomes visible. A switch may disconnect the dashboard. The monitor leaves the forced access point alone. The list controls TeslaUSB's automatic selection independently of the saved network order in Settings.
+In automatic mode the Wi-Fi monitor tries visible, secured profiles on `wlan0` in file order. It tries the next profile if authentication fails. It can switch back to home when it becomes visible. A switch may disconnect the dashboard. The monitor leaves the forced access point alone. Only visible SSIDs are eligible for explicit retries. NetworkManager handles hidden profiles. After an activation failure, TeslaUSB waits three minutes before retrying that profile. Repeated failures double the delay up to 30 minutes. Reboot clears the delay. While disconnected without a valid list, the monitor can recover a secured saved Wi-Fi profile with autoconnect enabled, in NetworkManager priority order. This recovery grants no bulk access.
+
+The list controls TeslaUSB's automatic selection independently of the saved network order in Settings.
 
 Missing or invalid policies, duplicate UUIDs, open networks, unidentified links and other default interfaces block bulk transfers. A metered indication from NetworkManager also restricts a profile marked unmetered. Use a trusted unmetered connection for setup, updates, manual event uploads and bandwidth tests. Run `sudo python3 scripts/web/services/network_policy.py` from this checkout to test eligibility without changing connections. Exit code zero means eligible.
 
@@ -25,7 +27,7 @@ By default the phone allows status and no bulk transfers. To allow queued cloud 
 
 TeslaUSB reserves the entire selected file group in `/var/lib/teslausb/metered.sqlite` before starting each copy. Failed or interrupted attempts spend their reservation. A group that does not fit stays pending. Keep the database with the installation. Losing or rolling back the database can restore spent allowance.
 
-The allowance counts file payloads. Protocol overhead, metadata checks, status, other applications and local dashboard or file-share traffic are outside the count. Transfers check for link changes about every two seconds plus probe time. Some traffic can cross a new link before the process stops. Use your carrier's controls if you need a billing cap. Keep the Pi on home Wi-Fi throughout installation. Interrupted setup or upgrade downloads require a manual retry. Follow the [backup and recovery guidance](../../readme.md#upgrade-or-recover).
+The allowance counts file payloads. Protocol overhead, metadata checks, status, other applications and local dashboard or file-share traffic are outside the count. Transfers check for link changes about every two seconds plus probe time. Some traffic can cross a new link before the process stops. Use your carrier's controls if you need a billing cap. Keep the Pi on home Wi-Fi throughout installation. Setup checks the official rclone ZIP against the release checksum before installing it. If that fails it tries the distribution package. Check the installed version before using cloud backups. Interrupted setup or upgrade downloads require a manual retry. Follow the [backup and recovery guidance](../../readme.md#upgrade-or-recover).
 
 ## Check progress
 

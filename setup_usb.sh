@@ -595,6 +595,7 @@ REQUIRED_PACKAGES=(
   python3-av
   python3-pil
   python3-yaml
+  python3-dbus
   python3-protobuf
   python3-cryptography
   protobuf-compiler
@@ -876,16 +877,44 @@ else
   echo "All required packages already installed; skipping apt install."
 fi
 
-# Install rclone from official source (distro version is too old for OneDrive)
+# Verify a complete download before changing the installed executable.
+install_official_rclone() (
+  local arch staging version name url digest
+  arch=$(dpkg --print-architecture) || return 1
+  case "$arch" in
+    armhf) arch=arm-v7 ;;
+    arm64|amd64) ;;
+    *) return 1 ;;
+  esac
+  staging=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$staging"' EXIT
+  cd "$staging" || return 1
+  version=$(download curl -fsSL https://downloads.rclone.org/version.txt) || return 1
+  version=${version#rclone }
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  dpkg --compare-versions "${version#v}" ge "$RCLONE_MIN_VERSION" || return 1
+  name="rclone-$version-linux-$arch"
+  url="https://downloads.rclone.org/$version"
+  download curl -fsSL "$url/SHA256SUMS" -o checksums || return 1
+  download curl -fsSL "$url/$name.zip" -o package.zip || return 1
+  digest=$(awk -v file="$name.zip" '$2 == file || $2 == "*" file { print $1 }' checksums)
+  [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  printf '%s  package.zip\n' "$digest" | sha256sum --check --status || return 1
+  python3 -m zipfile -t package.zip >/dev/null || return 1
+  python3 -c 'import shutil,sys,zipfile
+with zipfile.ZipFile("package.zip").open(sys.argv[1]) as src, open("rclone", "xb") as dst:
+    shutil.copyfileobj(src, dst)' "$name/rclone" || return 1
+  install -m 755 rclone /usr/local/bin/rclone.new || return 1
+  mv -f /usr/local/bin/rclone.new /usr/local/bin/rclone
+)
+
 RCLONE_MIN_VERSION="1.65.0"
 RCLONE_CURRENT=$(rclone version 2>/dev/null | head -1 | grep -oP 'v\K[0-9.]+' || echo "0.0.0")
 if [ "$(printf '%s\n' "$RCLONE_MIN_VERSION" "$RCLONE_CURRENT" | sort -V | head -1)" != "$RCLONE_MIN_VERSION" ]; then
   echo "Installing rclone from official source (current: v${RCLONE_CURRENT}, need >= v${RCLONE_MIN_VERSION})..."
-  download bash -o pipefail -c 'curl -fsSL https://rclone.org/install.sh | bash' || {
-    echo "Warning: rclone install from official source failed, falling back to apt"
-    install_packages rclone
-  }
-  echo "  ✓ rclone $(rclone version 2>/dev/null | head -1 | grep -oP 'v[0-9.]+' || echo 'installed')"
+  if ! install_official_rclone && ! install_packages rclone; then
+    echo "Warning: rclone unavailable. Retry setup on trusted Wi-Fi before using cloud backups." >&2
+  fi
 else
   echo "rclone v${RCLONE_CURRENT} already meets minimum v${RCLONE_MIN_VERSION}"
 fi

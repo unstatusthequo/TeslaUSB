@@ -14,6 +14,7 @@ from uuid import UUID
 
 POLICY = Path("/etc/teslausb/networks.json")
 LEDGER = Path("/var/lib/teslausb/metered.sqlite")
+BACKOFF = Path("/run/teslausb-wifi-retries.json")
 WIFI = "wlan0"
 
 
@@ -78,33 +79,73 @@ def _device():
     return _fields("GENERAL.STATE,GENERAL.CON-UUID,GENERAL.METERED", "device", "show", WIFI)
 
 
+def _saved_wifi():
+    output = _command("nmcli", "-t", "-f", "UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY",
+                      "connection", "show")
+    saved = []
+    for line in (output or "").splitlines():
+        try:
+            uid, kind, auto, priority = line.split(":")
+            if kind in ("wifi", "802-11-wireless") and auto == "yes":
+                saved.append((int(priority), str(UUID(uid))))
+        except ValueError:
+            continue
+    return [uid for _, uid in sorted(saved, reverse=True)]
+
+
+def _retry_state():
+    try:
+        data = json.loads(BACKOFF.read_text())
+        return {uid: (float(until), int(delay)) for uid, (until, delay) in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
 def reconnect():
-    """Prefer visible secured profiles in owner order. Stop at a working link."""
-    trusted = profiles()
-    if not trusted:
-        return False
+    """Retry visible secured stations. Saved fallback never grants traffic trust."""
     active = _device()
-    current = active.get("GENERAL.CON-UUID") if _connected(active) else None
-    if current == next(iter(trusted)):
+    connected = active.get("GENERAL.CON-UUID") if _connected(active) else None
+    trusted = profiles()
+    if connected and not trusted:
         return True
-    visible = _command("nmcli", "-e", "no", "-g", "SSID", "device", "wifi", "list",
-                       "ifname", WIFI, "--rescan", "auto", timeout=10)
-    if visible is None:
+    order = list(trusted) or _saved_wifi()
+    if not order:
         return False
-    visible = set(visible.splitlines())
-    for uid in trusted:
-        if uid == current:
+    if connected == order[0] and secure_station("uuid", connected):
+        return True
+    scan = _command("nmcli", "-e", "no", "-g", "SSID", "device", "wifi", "list",
+                    "ifname", WIFI, "--rescan", "auto", timeout=10)
+    if scan is None:
+        return False
+    visible = set(scan.splitlines())
+    retries = _retry_state()
+    for uid in order:
+        if not secure_station("uuid", uid):
+            continue
+        if uid == connected:
             active = _device()
             if _connected(active) and active.get("GENERAL.CON-UUID") == uid:
                 return True
-        if not secure_station("uuid", uid):
+        until, delay = retries.get(uid, (0, 0))
+        if uid != connected and time.monotonic() < until:
             continue
         ssid = _command("nmcli", "-e", "no", "-g", "802-11-wireless.ssid",
                         "connection", "show", "uuid", uid)
-        if ssid and ssid.rstrip("\n") in visible:
-            if _command("nmcli", "--wait", "15", "connection", "up", "uuid", uid,
-                        "ifname", WIFI, timeout=18) is not None:
-                return True
+        if not ssid or ssid.rstrip("\n") not in visible:
+            continue
+        success = _command("nmcli", "--wait", "15", "connection", "up", "uuid", uid,
+                           "ifname", WIFI, timeout=18) is not None
+        if success:
+            retries.pop(uid, None)
+        else:
+            delay = min(1800, max(180, delay * 2))
+            retries[uid] = (time.monotonic() + delay, delay)
+        try:
+            BACKOFF.write_text(json.dumps(retries))
+        except OSError:
+            pass
+        if success:
+            return True
     return False
 
 
@@ -113,19 +154,29 @@ def _connected(device):
 
 
 def current():
+    for _ in range(2):
+        link = _sample()
+        if link is not None:
+            return link
+    return Link("restricted")
+
+
+def _sample():
     device = _device()
     if not _connected(device):
-        return Link("offline" if device else "restricted")
+        return Link("offline") if device else None
     uid = device.get("GENERAL.CON-UUID")
     link = profiles().get(uid)
-    if not link or not secure_station("uuid", uid):
+    if not link:
         return Link("restricted")
+    if not secure_station("uuid", uid):
+        return None
     # A second default route can carry rclone traffic even with Wi-Fi associated.
     routes = []
     for family in ("-4", "-6"):
         out = _command("ip", family, "-o", "route", "show", "default")
         if out is None:
-            return Link("restricted")
+            return None
         routes.extend(out.splitlines())
     if not routes:
         return Link("offline")
@@ -139,13 +190,20 @@ def current():
 
 
 def _remaining(link, reserve=0):
+    if reserve > link.budget:
+        raise Paused("Metered upload budget too small")
     if link.budget == 0:
         return 0
     try:
-        LEDGER.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with closing(sqlite3.connect(LEDGER, timeout=1)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE IF NOT EXISTS usage (uuid TEXT PRIMARY KEY, spent INTEGER NOT NULL)")
+        if reserve:
+            LEDGER.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif not LEDGER.exists():
+            return link.budget
+        mode = "rwc" if reserve else "ro"
+        with closing(sqlite3.connect(f"{LEDGER.as_uri()}?mode={mode}", uri=True, timeout=1)) as db, db:
+            if reserve:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE TABLE IF NOT EXISTS usage (uuid TEXT PRIMARY KEY, spent INTEGER NOT NULL)")
             row = db.execute("SELECT spent FROM usage WHERE uuid=?", (link.uuid,)).fetchone()
             spent = row[0] if row else 0
             if type(spent) is not int or spent < 0:
@@ -184,10 +242,16 @@ def require_upload():
     raise Paused("Waiting for trusted Wi-Fi or metered upload budget")
 
 
-def reserve_upload(size, expected):
+def recheck(expected):
     link = current()
-    if link != expected or link.kind not in ("metered", "unmetered"):
-        raise Paused("Network changed before transfer")
+    if (link.kind != expected.kind or link.uuid != expected.uuid
+            or link.budget < expected.budget or link.kind not in ("metered", "unmetered")):
+        raise Paused("Network changed during transfer")
+    return link
+
+
+def reserve_upload(size, expected):
+    link = recheck(expected)
     if link.kind == "metered":
         if not link.budget:
             raise Paused("Metered uploads disabled")
@@ -208,8 +272,7 @@ def communicate(proc, link, timeout, data=None, *, group=False):
                 if time.monotonic() >= deadline:
                     raise
                 data = None
-                if current() != link:
-                    raise Paused("Network changed during transfer")
+                recheck(link)
     except BaseException:
         if group:
             try:
@@ -230,13 +293,38 @@ def run_unmetered(cmd, *, timeout, capture_output=True, text=True):
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
+def download(cmd):
+    """A detached child must not outlive an interrupted SSH session."""
+    proc = None
+    interrupted = False
+
+    def stop(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    link = require_unmetered()
+    if interrupted:
+        return 1
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    if interrupted:
+        stop(None, None)
+    communicate(proc, link, 3600, group=True)
+    return 1 if interrupted else proc.returncode
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["reconnect"]:
             sys.exit(0 if reconnect() else 1)
         if sys.argv[1:2] == ["download"] and len(sys.argv) > 2:
-            result = run_unmetered(sys.argv[2:], timeout=3600, capture_output=False)
-            sys.exit(result.returncode)
+            sys.exit(download(sys.argv[2:]))
         require_unmetered()
     except (Paused, OSError, subprocess.SubprocessError):
         sys.exit("Transfer paused. Check trusted unmetered Wi-Fi in /etc/teslausb/networks.json.")
