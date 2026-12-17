@@ -702,8 +702,7 @@ def _partial_files(root: int):
         raise error
 
     for directory, dirs, files, fd in os.fwalk('.', dir_fd=root, onerror=scan_error):
-        if '.dead_letter' in dirs:
-            dirs.remove('.dead_letter')
+        dirs[:] = [d for d in dirs if d not in ('.dead_letter', '.conflicts')]
         if directory == os.path.join('.', _STAGING_DIRNAME) and 'recovered' in dirs:
             dirs.remove('recovered')
         for name in files:
@@ -2316,6 +2315,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         return 'error'
 
     pair = _MountPairCopy(jobs, db_path, archive_root, source_path, dest_path) if jobs else None
+    if jobs and jobs[1]['status'] == 'preserved':
+        return pair.defer(state, 'The other version was preserved. Review this source separately.', review=True)
     if jobs and (jobs[1]['status'] == 'claimed' or any(job['foreign_claim'] for job in jobs)):
         return pair.defer(state, 'another reader has an active claim')
 

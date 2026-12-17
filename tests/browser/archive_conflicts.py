@@ -12,7 +12,7 @@ WEB = Path(__file__).parents[2] / "scripts/web"
 KEY = "a" * 64
 CASE = {
     "revision": "b" * 64, "path": "SavedClips/first/front.mp4",
-    "reason": "Changed <img src=x> source",
+    "reason": "Changed <img src=x> source", "directory": ".conflicts/" + "d"*64, "covered": [12],
     "jobs": [{"id": 12, "alias": "part1", "status": "pending", "size": 16, "mtime": 1}],
     "sources": [{"alias": "part1", "status": "present", "size": 19}],
     "archive": {"status": "different", "size": 20},

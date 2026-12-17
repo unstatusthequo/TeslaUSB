@@ -801,7 +801,7 @@ def _iter_archive_mp4_files(archive_root: str):
         # into them (issue #184 Wave 3 — Phase H).
         dirnames[:] = [
             d for d in dirnames
-            if d not in (_DEAD_LETTER_DIRNAME, _STAGING_DIRNAME)
+            if d not in (_DEAD_LETTER_DIRNAME, _STAGING_DIRNAME, '.conflicts')
         ]
         for fn in filenames:
             if not fn.lower().endswith('.mp4'):
@@ -1778,7 +1778,7 @@ def _collect_event_basenames(archive_root: str) -> set:
         ):
             dirnames[:] = [
                 d for d in dirnames
-                if d not in (_DEAD_LETTER_DIRNAME, _STAGING_DIRNAME)
+                if d not in (_DEAD_LETTER_DIRNAME, _STAGING_DIRNAME, '.conflicts')
             ]
             for fn in filenames:
                 if fn.lower().endswith('.mp4'):

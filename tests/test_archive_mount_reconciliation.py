@@ -572,7 +572,11 @@ def test_owner_preservation_resumes_after_publication(historical_pair, monkeypat
 
     pair = historical_pair
     old = _build_minimal_mp4(b'distinct')
-    _existing_archive(pair, old)
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(old)
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.add(pair.edit)
+    pair.dest.parents[2].mkdir()
     assert pair.process() == 'pending'
     case, = _review(pair)['cases']
     assert case['path'] == 'SavedClips/event/front.mp4'
@@ -602,7 +606,8 @@ def test_owner_preservation_resumes_after_publication(historical_pair, monkeypat
         assert pair.claim() is None
     assert _statuses(pair) == [('preserved', 0), ('preserved', 0)]
     assert {p: p.stat().st_ino for p in Path(root).rglob('*.clip')} == copies
-    assert pair.dest.read_bytes() == old
+    assert not pair.dest.exists()
+    assert pair.paths[0].read_bytes() == old
     assert pair.paths[1].read_bytes() == pair.clip
     assert not archive_queue.enqueue_many_for_archive(map(str, pair.paths), db_path=pair.db)
     with sqlite3.connect(pair.db) as conn:
@@ -689,7 +694,7 @@ def test_worker_revalidates_reserved_pairs(historical_pair, monkeypatch, failure
     old = _build_minimal_mp4(b'prior archive')
     _existing_archive(pair, old)
     with sqlite3.connect(pair.db) as conn:
-        conn.execute("UPDATE archive_queue SET status='copied',dest_path=? WHERE id=2",
+        conn.execute("UPDATE archive_queue SET status='copied',dest_path=? WHERE id=1",
                      (str(pair.dest),))
     archive_queue.recover_archive_claims(pair.db)
     assert pair.process() == 'pending'
@@ -709,12 +714,12 @@ def test_worker_revalidates_reserved_pairs(historical_pair, monkeypatch, failure
         archive_worker._pause_event.clear()
         archive_queue.recover_archive_claims(pair.db)
         archive_conflicts.run_next(pair.db, root, None)
-        assert _statuses(pair) == [('preserved', 0), ('copied', 0)]
+        assert _statuses(pair) == [('copied', 0), ('preserved', 0)]
         assert len(_review(pair)['history'][0]['outputs']) == 2
     else:
-        assert _statuses(pair) == [('pending', 0), ('copied', 0)]
+        assert _statuses(pair) == [('copied', 0), ('pending', 0)]
         assert _review(pair)['count'] == 1
-        assert pair.claim()['id'] == 1
+        assert pair.claim()['id'] == 2
 
 
 def test_decisions_are_separate_for_identical_names(historical_pair):
@@ -751,3 +756,113 @@ def test_decisions_are_separate_for_identical_names(historical_pair):
     assert requested.endswith(other)
     assert _statuses(pair) == [('pending', 0)] * 4
     assert len(_review(pair)['history']) == 1
+
+
+def test_completed_claim_history_does_not_block_preservation(historical_pair):
+    from services import archive_conflicts
+
+    pair = historical_pair
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    completed = pair.claim()
+    assert archive_queue.mark_copied(completed['id'], str(pair.dest), db_path=pair.db)
+    archive_queue.recover_archive_claims(pair.db)
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    assert case['can_preserve'] and case['can_recheck']
+    root = str(pair.dest.parents[2])
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('copied', 0), ('preserved', 0)]
+
+
+def test_retry_reuses_copy_after_space_runs_out(historical_pair, monkeypatch):
+    from services import archive_conflicts
+
+    pair = historical_pair
+    root = pair.dest.parents[2]
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    link = os.link
+
+    def stop_on_second(src, dest, **kwargs):
+        if dest == 'archive.clip':
+            raise OSError(errno.ENOSPC, 'disk full')
+        return link(src, dest, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'link', stop_on_second)
+        archive_conflicts.run_next(pair.db, str(root), None)
+    published, = root.rglob('*.clip')
+    inode = published.stat().st_ino
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    assert str(published.relative_to(root)) in _review(pair)['history'][0]['outputs']
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, str(root), None)
+    assert published.stat().st_ino == inode
+    assert len(list(root.rglob('*.clip'))) == 2
+    assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
+
+
+@pytest.mark.parametrize('lost', ['claimed', 'removed'])
+def test_lost_reservation_does_not_block_another_decision(historical_pair, lost):
+    from services import archive_conflicts
+
+    pair = historical_pair
+    root = str(pair.dest.parents[2])
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    with sqlite3.connect(pair.db) as conn:
+        if lost == 'claimed':
+            conn.execute("UPDATE pipeline_queue SET status='in_progress',claimed_by='other' WHERE legacy_id=1")
+        else:
+            conn.execute('DELETE FROM pipeline_queue WHERE legacy_id=1')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    with sqlite3.connect(pair.db) as conn:
+        assert conn.execute('SELECT count(*) FROM archive_decisions WHERE result IS NULL').fetchone()[0] == 0
+        if lost == 'claimed':
+            assert conn.execute('SELECT claimed_by FROM pipeline_queue WHERE legacy_id=1').fetchone()[0] == 'other'
+    archive_queue.recover_archive_claims(pair.db)
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
+
+
+def test_unobserved_alias_survives_until_remounted(historical_pair):
+    from services import archive_conflicts
+
+    pair = historical_pair
+    root = str(pair.dest.parents[2])
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    assert case['covered'] == [2]
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    assert not case['can_preserve']
+    first = {p: p.read_bytes() for p in Path(root).rglob('*.clip')}
+    replacement = _build_minimal_mp4(b'replaced')
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(replacement)
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.clear()
+    pair.mounted.add(pair.edit)
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    assert case['covered'] == [1]
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('preserved', 0), ('preserved', 0)]
+    assert all(p.read_bytes() == data for p, data in first.items())
+    assert replacement in {p.read_bytes() for p in Path(root).rglob('*.clip')}
+    assert pair.claim() is None

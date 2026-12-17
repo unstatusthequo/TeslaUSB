@@ -76,9 +76,10 @@
             });
             confirmation.append(
                 element('div', 'The worker will copy each available version, including the existing archive, ' +
-                    'to separate protected files under .conflicts/' + item.revision + '/ in the archive. ' +
-                    'Originals, partial files and completed jobs stay unchanged. After success, pending jobs ' +
-                    'close as preserved. This cannot verify or recover an older recording.'),
+                    'to separate protected files under ' + item.directory + '/ in the archive. ' +
+                    'Originals, partial files and completed jobs stay unchanged. Only jobs with available ' +
+                    'sources (' + item.covered.map(id => '#' + id).join(', ') + ') close as preserved. ' +
+                    'Unavailable jobs stay pending. This cannot verify or recover an older recording.'),
                 cancel,
                 button('Confirm preservation', () => load({
                     revision: item.revision, action: 'preserve', confirmed: true,

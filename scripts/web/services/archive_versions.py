@@ -211,6 +211,18 @@ def _output_directory(stack, root, revision, *, create=False):
     return target
 
 
+def published(archive_root, directory):
+    with ExitStack() as stack:
+        try:
+            root = _directory(stack, archive_root)
+            target = _output_directory(stack, root, directory)
+            return [os.path.join('.conflicts', directory, name)
+                    for name in ('part1-ro.clip', 'part1.clip', 'archive.clip')
+                    if _file_stamp(target, name) is not None]
+        except OSError:
+            return []
+
+
 def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
     """Recheck identities after copying, inside the worker's final transaction."""
     if len(outputs) < 2:
