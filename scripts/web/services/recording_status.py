@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
+from typing import NamedTuple
 
 import config
 from services.archive_worker import _verify_destination_complete
@@ -21,6 +22,12 @@ CLOCK_TOLERANCE = 5
 MAX_CHECKS_PER_CAMERA = 4
 MAX_ENTRIES = 1024
 GAP_GRACE_SECONDS = 45
+
+
+class Clip(NamedTuple):
+    modified: float
+    path: str
+    size: int
 
 
 def _source_issue(mount):
@@ -50,7 +57,7 @@ def _scan(mount):
             continue
         metadata = entry.stat(follow_symlinks=False)
         if stat.S_ISREG(metadata.st_mode):
-            files[info['camera']][info['session']] = (metadata.st_mtime, entry.path)
+            files[info['camera']][info['session']] = Clip(metadata.st_mtime, entry.path, metadata.st_size)
     return files
 
 
@@ -58,11 +65,11 @@ def _summarize(files, closed, unverified, now, progress):
     # The car clock can drift. Use filenames only for grouping and relative order.
     times = {}
     for clips in files.values():
-        for stamp, (modified, _) in clips.items():
-            times[stamp] = min(times.get(stamp, modified), modified)
+        for stamp, clip in clips.items():
+            times[stamp] = min(times.get(stamp, clip.modified), clip.modified)
 
     verified = set().union(*closed.values())
-    newest = max((mtime for clips in files.values() for mtime, _ in clips.values()),
+    newest = max((clip.modified for clips in files.values() for clip in clips.values()),
                  default=now)
     recent = sorted((stamp for stamp in verified if now - times[stamp] <= COMPARISON_SECONDS),
                     key=lambda stamp: (times[stamp], stamp), reverse=True)[:MAX_CHECKS_PER_CAMERA]
@@ -102,6 +109,28 @@ def _summarize(files, closed, unverified, now, progress):
     return state, rows
 
 
+def _recording_pace(files, closed, now):
+    groups = sorted(set.intersection(*closed.values()))[-3:]
+    if len(groups) < 3:
+        return None
+    try:
+        stamps = [datetime.strptime(group, '%Y-%m-%d_%H-%M-%S') for group in groups]
+    except ValueError:
+        return None
+    for clips in files.values():
+        times = [clips[group].modified for group in groups]
+        if now - times[0] > COMPARISON_SECONDS:
+            return None
+        for i in (1, 2):
+            seconds = (stamps[i] - stamps[i - 1]).total_seconds()
+            if not 45 <= seconds <= 75 or abs(times[i] - times[i - 1] - seconds) > 15:
+                return None
+    span = (stamps[-1] - stamps[0]).total_seconds()
+    total = sum(clips[group].size for clips in files.values() for group in groups[:-1])
+    return dict(bytes_per_second=total / span, files_per_second=2 * len(files) / span,
+                recent_bytes=sum(clips[group].size for clips in files.values() for group in clips))
+
+
 class RecordingMonitor:
     def __init__(self):
         self.lock = threading.Lock()
@@ -112,6 +141,7 @@ class RecordingMonitor:
         self.fixed_count = int(count) if str(count) in ('4', '6') else None
         self.count = self.fixed_count or 4
         self.state = 'inaccessible'
+        self.pace = None
         self.tip = None
         self.advanced = False
         self.unchanged_since = None
@@ -138,8 +168,8 @@ class RecordingMonitor:
         closed = {camera: set() for camera in expected}
         unverified = {camera: set() for camera in expected}
         for camera, clips in expected.items():
-            settled = sorted((mtime, stamp, path) for stamp, (mtime, path) in clips.items()
-                             if now - mtime >= SETTLE_SECONDS)
+            settled = sorted((clip.modified, stamp, clip.path) for stamp, clip in clips.items()
+                             if now - clip.modified >= SETTLE_SECONDS)
             for _, stamp, path in settled[-MAX_CHECKS_PER_CAMERA:]:
                 issue = _source_issue(mount)
                 if issue:
@@ -155,6 +185,9 @@ class RecordingMonitor:
         for row in rows:
             if not row['last_closed_clip']:
                 row['last_closed_clip'] = previous.get(row['camera'])
+        self.pace = None
+        if state == 'active' and all(row['state'] == 'current' for row in rows):
+            self.pace = _recording_pace(expected, closed, now)
         self.count = count
         self.rows = rows
         self.observed_at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
@@ -182,7 +215,8 @@ class RecordingMonitor:
                 self.attempt = self.tip = None
                 rows = [dict(row, state='unknown', gap_at=None) for row in rows]
             return dict(state=self.state, observed_at=self.observed_at,
-                        observation_age_seconds=age, angles=rows)
+                        observation_age_seconds=age, angles=rows,
+                        pace=self.pace if self.state == 'active' else None)
         finally:
             self.lock.release()
 

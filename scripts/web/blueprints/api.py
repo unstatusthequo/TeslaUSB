@@ -22,6 +22,16 @@ def recording_status():
     return response
 
 
+@api_bp.get("/storage/forecast")
+def storage_forecast():
+    from services.storage_forecast import snapshot
+
+    response = jsonify(snapshot())
+    response.cache_control.no_store = True
+    response.headers['Content-Disposition'] = 'attachment; filename="teslausb-storage.json"'
+    return response
+
+
 @api_bp.route("/operation_status")
 def operation_status():
     """
