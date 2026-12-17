@@ -200,6 +200,44 @@ To [review unresolved pairs](#review-local-archive-conflicts), open System Healt
 
 For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
 
+## Preserve an incident offline
+
+Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately. Check the Pi clock and the time shown in a camera filename. In `config.yaml`, set `incident.timezone` to the filename time zone, for example `America/New_York`. The default is `UTC`. The web process reads these settings at startup.
+
+By default, **Preserve incident** requests the previous 120 seconds and the next 60 seconds. Set `before_seconds` and `after_seconds` to whole numbers between 0 and 900. At least one must be positive. Set `expected_cameras` to the angles your vehicle records. TeslaUSB expects front, back and both repeaters by default. It also collects either pillar camera when present. List both pillars explicitly to report a missing pillar even when it never appears.
+
+From the installation directory on the Pi, you can request a window immediately and check its progress.
+
+```sh
+sudo python3 scripts/web/incident.py preserve
+sudo python3 scripts/web/incident.py latest
+sudo python3 scripts/web/incident.py request 1
+```
+
+Replace `1` with the returned request number. The local web process collects clips in the background, including requests left unfinished before a reboot. The CLI alone does not run the collector.
+
+### Use the local button
+
+1. Run `sudo python3 scripts/web/incident.py web-token` on a trusted console. Save the token privately. Repeating this command invalidates the previous token. The token allows requests and status checks. It grants no access to video or release commands.
+2. Open `http://127.0.0.1/incident` on the Pi. From another computer, use an SSH tunnel such as `ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local` with your SSH account, hostname and configured web port. Open `http://127.0.0.1:8080/incident` on that computer. The page accepts loopback connections only.
+3. Enter the token and select **Unlock**. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window in the same time zone extends that request and keeps the cameras required by either press. You can close the page after confirmation.
+
+| Result | What it means |
+| --- | --- |
+| Request received | The Pi committed the window to its private request database. No clips are guaranteed yet. |
+| Collecting | The Pi saves settled clips and retries gaps. Wait for the last nominal minute, the write stability interval and two minutes of extra time. After startup the collector allows at least two minutes for mounts to appear. Copying and final verification can take longer. |
+| Protected | At completion, verified signed copies covered every expected camera and time interval using nominal one-minute segments. |
+| Partial | Some copies succeeded. Check the missing camera names and times. |
+| Failed | No copy verified. Check the clock, key, recording mounts and vault space. |
+
+The collector reads timestamped Tesla MP4s from the archive and already mounted camera volumes. It tries the archive first and saves one recognized original per camera and filename timestamp. It waits for stable writes and complete container headers. It never changes USB mode or the watchdog. If a mode switch holds the recording lock, the collector retries the scan before deciding which clips are missing. Sources can rotate before copying. A gap cannot distinguish an overwritten clip from one never recorded. Clock drift, repeated daylight-saving hours, short clips and incorrect filename zones can make coverage estimates wrong.
+
+After an interrupted copy, the collector can use an archived MP4 with the same filename, size, modification time, SHA-256 and camera metadata. It keeps the original signed selection and ID. The request report lists the last matching archive path tried per ID in `archive_recovery_attempts`. This unsigned record describes an attempt. Check the vault for the result.
+
+Each saved clip has its own signed vault ID. Use [vault status and verification](#verify-a-signed-incident-offline) for each ID before relying on a copy. Request results describe collection time. They do not track later damage or release. The local request database and token digest live in `/var/lib/teslausb-incidents.requests`. The window and its coverage estimate are unsigned. Existing vault size and reserve limits apply to copies.
+
+A physical button could use the same request path without a screen. It still needs wiring, debounce and parked hardware tests. A SavedClips trigger could arrive late or repeat across cameras as files close. Neither trigger is enabled. No phone app, cloud connection or in-motion screen interaction is required.
+
 ## Lock originals in the incident vault
 
 Use an authenticated administrator shell on the Pi, locally or over SSH. No internet connection, cloud account or mode switch is needed. Run these commands from the installation directory. Replace the sample path with an actual event directory.

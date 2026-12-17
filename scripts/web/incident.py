@@ -3,15 +3,21 @@
 import argparse
 from contextlib import redirect_stdout
 import json
+import sqlite3
 import sys
 
 with redirect_stdout(sys.stderr):
     from services import incident_vault as vault
+    from services import incident_window as window
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('preserve', help='request the configured incident window now')
+    commands.add_parser('request', help='look up an incident request').add_argument('id', type=int)
+    commands.add_parser('latest', help='show the latest preservation request')
+    commands.add_parser('web-token', help='enable local incident access and replace any previous token')
     commands.add_parser('init-key', help='create a new incident key without replacing an existing key')
     commands.add_parser('public-key', help='display the incident signing public key')
     verify = commands.add_parser('verify', help='check local evidence against an external checkpoint')
@@ -30,7 +36,15 @@ def main(argv=None):
     release.add_argument('--confirm', required=True, metavar='REPEAT_ID')
     args = parser.parse_args(argv)
     try:
-        if args.command == 'init-key':
+        if args.command == 'preserve':
+            report = window.preserve()
+        elif args.command == 'request':
+            report = window.lookup(args.id)
+        elif args.command == 'latest':
+            report = window.latest()
+        elif args.command == 'web-token':
+            report = window.web_token()
+        elif args.command == 'init-key':
             report = vault.init_key()
         elif args.command == 'public-key':
             report = vault.public_key()
@@ -48,7 +62,7 @@ def main(argv=None):
             report = vault.resume(args.id)
         else:
             report = vault.status(args.id)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
         print(f'Vault operation stopped: {error}', file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2))

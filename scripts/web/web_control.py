@@ -9,6 +9,7 @@ Organized using blueprints for better maintainability.
 import logging
 import signal
 import sys
+import threading
 
 from flask import Flask
 import os
@@ -36,6 +37,7 @@ app.config['USE_X_SENDFILE'] = False  # Disabled - requires nginx/apache
 app.config['TEMPLATES_AUTO_RELOAD'] = False  # Disable template watching - saves memory
 
 # Register blueprints
+from blueprints.incident import incident_bp
 from blueprints import (
     mode_control_bp,
     videos_bp,
@@ -81,6 +83,7 @@ app.register_blueprint(storage_retention_bp)
 app.register_blueprint(jobs_bp)
 app.register_blueprint(system_health_bp)
 app.register_blueprint(settings_advanced_bp)
+app.register_blueprint(incident_bp)
 # Register captive portal blueprint LAST to avoid conflicting with other routes
 app.register_blueprint(captive_portal_bp)
 
@@ -479,7 +482,6 @@ if __name__ == "__main__":
     # Read more in
     # ``services.pipeline_queue_service.backfill_legacy_queues``.
     try:
-        import threading
         _backfill_logger = logging.getLogger('teslausb.pipeline_backfill')
 
         def _run_pipeline_backfill():
@@ -513,6 +515,12 @@ if __name__ == "__main__":
         media_health.start()
     except Exception as exc:
         print(f"Warning: storage monitoring unavailable: {exc}")
+
+    try:
+        from services import incident_window
+        threading.Thread(target=incident_window.run, name='incident-window', daemon=True).start()
+    except Exception as exc:
+        print(f"Warning: incident collection unavailable: {exc}")
 
     signal.signal(signal.SIGTERM, _stop_web)
 
