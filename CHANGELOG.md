@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Last recorded position
+
+- [#21](https://github.com/unstatusthequo/TeslaUSB/issues/21) adds an [optional clip position](readme.md#read-the-last-recorded-position) for separately paired clients. The display shows when the clip recorded the position, when the owner observed it and how old it is. Owners can hide private zones, limit retention, pause sharing and purge the cached position.
+
 ### Offline incident preservation
 
 - [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](readme.md#preserve-an-incident-offline) before use.
