@@ -118,6 +118,17 @@ def test_unverified_card_never_opened(device, bad):
     assert not device.requests
 
 
+@pytest.mark.parametrize('parent,rca', [('spi_master/spi0/spi0.0', '0000'), ('platform', '0000'),
+                                        ('spi_master/spi0/spi0.0', 'aaaa')])
+def test_spi_or_unassigned_card_never_opened(device, parent, rca):
+    card = reader.SYS_DEVICES / parent / 'mmc_host/mmc1' / f'mmc1:{rca}'
+    card.parent.mkdir(parents=True, exist_ok=True)
+    device.card.rename(card)
+    assert reader.read_report(card / 'block/mmcblk0', '7', PIN) == b''
+    device.os.open.assert_not_called()
+    assert not device.requests
+
+
 def test_unsupported_abi_never_opens_device(device):
     device.os.uname.return_value.machine = 'armv7l'
     assert reader.read_report(device.sd, '7', PIN) == b''

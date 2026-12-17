@@ -25,7 +25,7 @@ def _pinned_card(path, pin):
     if not re.search(r'/mmc_host/(mmc[0-9]+)/\1:[a-f0-9]{4}/block/mmcblk[0-9]+\Z', str(path)):
         return None
     card = path.parent.parent
-    if _value(card / 'type') != 'SD':
+    if card.name.endswith(':0000') or _value(card / 'type') != 'SD':
         return None
     raw = _value(card / 'cid')
     if not re.fullmatch(r'5d5342[0-9a-f]{26}', raw):
@@ -70,7 +70,7 @@ def read_report(path, generation, pin):
                 or os.uname().machine not in ('aarch64', 'x86_64')):
             return b''
         if (not path.is_relative_to(SYS_DEVICES) or path.resolve(strict=True) != path
-                or any(part.startswith('usb') for part in path.parts)):
+                or any(part.startswith(('usb', 'spi')) for part in path.parts)):
             return b''
         if pin is None:
             if (not re.search(r'/nvme/(nvme[0-9]+)/\1n[0-9]+\Z', str(path))

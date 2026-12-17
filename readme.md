@@ -114,7 +114,7 @@ The background monitor can read a controller report for a disk that backs the OS
 
 With either option enabled, local code can read `devices[].manufacturer_health` from the v1 snapshot. Each report includes `source` and `age_seconds` at sampling time. Add the snapshot age for the current age. The monitor tries once per hour per identified disk while the service runs. It waits up to two seconds for each helper. A timeout stops the wait, though the kernel may still be handling the request. Reads can wake a device. No self-test runs.
 
-Missing, denied, stale or unsupported reports give `null`. USB bridges, SATA, virtual namespaces and ordinary microSD cards get no health command. Leave permissions unchanged. Clear the card setting or set the NVMe option to `false` and restart to disable a reader. Dashboard checks and alerts remain separate. The Linux `write_latency_ms` estimate describes workload and never supplies a wear percentage.
+Missing, denied, stale or unsupported reports give `null`. USB bridges, SPI readers, SATA, virtual namespaces and ordinary microSD cards get no health command. Leave permissions unchanged. Clear the card setting or set the NVMe option to `false` and restart to disable a reader. Dashboard checks and alerts remain separate. The Linux `write_latency_ms` estimate describes workload and never supplies a wear percentage.
 
 ### Check a spare card offline
 
