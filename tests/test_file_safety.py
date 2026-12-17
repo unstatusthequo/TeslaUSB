@@ -219,3 +219,124 @@ class TestSafeRmtree:
 
     def test_missing_dir_returns_false(self, tmp_path, reset_gadget_dir):
         assert file_safety.safe_rmtree(str(tmp_path / "ghost")) is False
+
+
+@pytest.fixture
+def reserved(tmp_path, monkeypatch):
+    archive = tmp_path / "archive"
+    vault = archive / "incidents"
+    monkeypatch.setattr(file_safety, "VAULT", vault)
+    conflict = archive / ".conflicts" / "revision" / "front.mp4"
+    locked = vault / "selection" / "front.mp4"
+    for path in (locked, conflict):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"original")
+        os.utime(path, (1000, 1000))
+    return locked, conflict
+
+
+def test_private_tree_aliases_cannot_be_deleted(tmp_path, reserved):
+    for index, clip in enumerate(reserved):
+        alias = tmp_path / str(index)
+        alias.symlink_to(clip.parent)
+        path = str(alias / clip.name)
+        assert file_safety.safe_delete_archive_video(path) == (DeleteOutcome.PROTECTED, 0)
+        assert not file_safety.safe_remove(path)
+        assert not file_safety.safe_rmtree(str(alias))
+        assert clip.read_bytes() == b"original"
+
+
+def test_alias_cannot_remove_outgoing_link_from_reserved_tree(tmp_path, reserved):
+    ordinary = tmp_path / "ordinary.mp4"
+    ordinary.touch()
+    for index, clip in enumerate(reserved):
+        alias = tmp_path / str(index)
+        alias.symlink_to(clip.parent)
+        link = clip.parent / "link.mp4"
+        link.symlink_to(ordinary)
+        assert not file_safety.safe_remove(str(alias / link.name))
+        assert link.is_symlink()
+
+
+def test_resolution_error_cannot_authorize_deletion(tmp_path):
+    loop = tmp_path / "recursive.mp4"
+    loop.symlink_to(loop)
+    assert file_safety.safe_delete_archive_video(str(loop)).outcome is DeleteOutcome.PROTECTED
+    assert not file_safety.safe_remove(str(loop))
+    assert loop.is_symlink()
+
+
+def test_incomplete_scan_blocks_recursive_delete(tmp_path, monkeypatch):
+    event = tmp_path / "event"
+    event.mkdir()
+    scan = os.scandir
+
+    def fail_subtree(path):
+        if path == str(event):
+            raise PermissionError()
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", fail_subtree)
+    assert not file_safety.safe_rmtree(str(tmp_path))
+    assert event.exists()
+
+
+@pytest.mark.parametrize("name", ["incidents", ".conflicts"])
+def test_manual_event_delete_refuses_empty_reserved_tree(tmp_path, monkeypatch, name):
+    from flask import Flask
+    from blueprints import videos
+
+    event = tmp_path / "SavedClips" / "event"
+    (event / name).mkdir(parents=True)
+    clip = event / "front.mp4"
+    clip.write_bytes(b"ordinary")
+    monkeypatch.setattr(file_safety, "VAULT", event / "incidents")
+    monkeypatch.setattr(videos, "current_mode", lambda: "edit")
+    monkeypatch.setattr(videos, "get_teslacam_path", lambda: str(tmp_path))
+    monkeypatch.setattr(videos, "get_teslacam_folders", lambda: [])
+    app = Flask(__name__)
+    with app.test_request_context(method="POST"):
+        response = app.make_response(videos.delete_event("SavedClips", "event"))
+    assert response.status_code == 403
+    assert response.get_json()["success"] is False
+    assert (event / name).is_dir()
+    assert clip.read_bytes() == b"ordinary"
+
+
+@pytest.mark.parametrize("delete_unsynced", [True, False])
+def test_forced_age_and_capacity_cleanup_preserve_private_trees(
+    tmp_path, reserved, monkeypatch, delete_unsynced,
+):
+    from types import SimpleNamespace
+    from services import archive_watchdog as watchdog
+    from services.mapping_service import _init_db
+
+    archive = tmp_path / "archive"
+    old, new = archive / "old.mp4", archive / "new.mp4"
+    old.write_bytes(b"expired")
+    os.utime(old, (1000, 1000))
+    new.write_bytes(b"recent")
+    db = str(tmp_path / "geodata.db")
+    _init_db(db).close()
+    monkeypatch.setattr(watchdog, "_archive_root", str(archive))
+    monkeypatch.setattr(watchdog, "_db_path", db)
+    monkeypatch.setattr(watchdog, "_retention_state", watchdog._retention_state.copy())
+    monkeypatch.setattr(watchdog, "_capacity_thresholds_logged", False)
+    monkeypatch.setattr(watchdog, "_resolve_retention_days", lambda: 1)
+    monkeypatch.setattr(watchdog, "_resolve_free_space_target_pct", lambda: 20)
+    monkeypatch.setattr(watchdog, "_resolve_max_archive_size_gb", lambda: 0)
+    monkeypatch.setattr(watchdog, "_safe_disk_usage", lambda _: SimpleNamespace(total=1000, free=0))
+    monkeypatch.setattr(watchdog, "_resolve_delete_unsynced", lambda: delete_unsynced)
+    monkeypatch.setattr(watchdog, "_is_cloud_configured", lambda: True)
+    monkeypatch.setattr(watchdog, "_resolve_cloud_db_path", lambda: str(tmp_path / "cloud.db"))
+    monkeypatch.setattr(watchdog, "_is_synced_to_cloud", lambda *args: True)
+
+    result = watchdog.force_prune_now()
+
+    assert result["deleted_count"] == 1
+    assert result["freed_bytes"] == len(b"expired")
+    assert result["capacity"]["capacity_deleted_count"] == 1
+    assert result["capacity"]["capacity_freed_bytes"] == len(b"recent")
+    assert not old.exists() and not new.exists()
+    for path in reserved:
+        assert path.read_bytes() == b"original"
