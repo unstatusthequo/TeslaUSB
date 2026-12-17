@@ -866,3 +866,36 @@ def test_unobserved_alias_survives_until_remounted(historical_pair):
     assert all(p.read_bytes() == data for p, data in first.items())
     assert replacement in {p.read_bytes() for p in Path(root).rglob('*.clip')}
     assert pair.claim() is None
+
+
+def test_reapproval_after_remount_reuses_verified_bytes(historical_pair, monkeypatch):
+    from services import archive_conflicts, archive_versions
+
+    pair = historical_pair
+    root = str(pair.dest.parents[2])
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    mount_id = archive_versions._mount_id
+    publish = archive_versions.preserve
+
+    def remount_after_publish(*args):
+        outputs = publish(*args)
+        monkeypatch.setattr(archive_versions, '_mount_id', lambda fd: mount_id(fd) + 1)
+        return outputs
+
+    monkeypatch.setattr(archive_versions, 'preserve', remount_after_publish)
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    report = _review(pair)
+    assert len(report['history'][0]['outputs']) == 2
+    assert 'unverified' in report['history'][0]['result']
+    refreshed, = report['cases']
+    assert refreshed['revision'] != case['revision']
+    copies = {p: p.stat().st_ino for p in Path(root).rglob('*.clip')}
+    monkeypatch.setattr(archive_versions, 'preserve', publish)
+    archive_conflicts.submit(pair.db, root, refreshed['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, root, None)
+    assert {p: p.stat().st_ino for p in Path(root).rglob('*.clip')} == copies
+    assert _statuses(pair) == [('pending', 0), ('preserved', 0)]

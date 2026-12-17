@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from services import archive_queue, archive_versions
+from services import archive_queue, archive_versions, archive_worker
 
 _OPEN = """
     FROM archive_reviews r
@@ -115,8 +115,8 @@ def _case(token, manifest):
     else:
         recheck = not any(job['status'] == 'preserved' for job in jobs)
         preserve = files['eligible']
-        step = ('Preserve all available versions or recheck after conditions change.'
-                if preserve else 'Leave pending until the missing version is available. Then recheck.')
+        step = ('Preserve the available versions or leave the jobs pending.' if preserve
+                else 'Leave pending until the missing version is available.')
     return dict(path=manifest['relative'], revision=_revision(token, manifest),
                 directory='.conflicts/' + _storage_id(manifest), covered=_covered(manifest),
                 reason=manifest['reason'], jobs=jobs, sources=sources,
@@ -149,10 +149,11 @@ def _current(conn, root, revision):
     return _manifest(conn, row, root)
 
 
-def _transition(conn, manifest, revision, *, reserve=False, preserve=False):
+def _transition(conn, manifest, revision, action):
+    reserve = action == 'reserve'
     before = 'pending' if reserve else 'reviewing'
     owner = 'review:' + revision
-    covered = _covered(manifest) if preserve else []
+    covered = _covered(manifest) if action == 'preserve' else []
     for job in manifest['jobs']:
         if job['status'] != 'pending':
             continue
@@ -168,7 +169,7 @@ def _transition(conn, manifest, revision, *, reserve=False, preserve=False):
              WHERE legacy_table='archive_queue' AND legacy_id=? AND source_path=? AND status=?
                AND stage='archive_pending' AND claimed_by IS ? AND claimed_at IS NULL
         """, (after, stage, owner if reserve else None, *identity))
-        if (reserve or preserve) and (changed.rowcount != 1 or mirror.rowcount != 1):
+        if action != 'release' and (changed.rowcount != 1 or mirror.rowcount != 1):
             raise Stale
 
 
@@ -185,7 +186,7 @@ def submit(db_path, archive_root, revision, action):
         if (case['revision'] != revision or action not in ('preserve', 'recheck')
                 or not case['can_' + action]):
             raise Stale
-        _transition(conn, manifest, revision, reserve=True)
+        _transition(conn, manifest, revision, 'reserve')
         conn.execute("""
             INSERT INTO archive_decisions(revision,relative,action,manifest) VALUES (?,?,?,?)
         """, (revision, manifest['relative'], action, json.dumps(manifest)))
@@ -204,18 +205,20 @@ def _validate_reservation(conn, root, revision, manifest):
 
 
 def run_next(db_path, archive_root, checkpoint):
-    """Run in the sole worker's task slot. Return a path to recheck, if requested."""
     with closing(_reader(db_path)) as conn:
         request = conn.execute("""
             SELECT * FROM archive_decisions WHERE result IS NULL ORDER BY requested_at LIMIT 1
         """).fetchone()
         if request is None:
             return None
+        archive_worker._record_active('Archive review')
+        if archive_worker._pause_event.is_set() or archive_worker._stop_event.is_set():
+            return None
         revision = request['revision']
         manifest = json.loads(request['manifest'])
-        if checkpoint and any(j['id'] == checkpoint.row_id for j in manifest['jobs']):
-            return None
         try:
+            if checkpoint and any(j['id'] == checkpoint.row_id for j in manifest['jobs']):
+                raise Stale
             _validate_reservation(conn, archive_root, revision, manifest)
             valid = True
         except Stale:
@@ -246,18 +249,18 @@ def run_next(db_path, archive_root, checkpoint):
                 valid = False
         if valid and outputs:
             result = 'Available versions preserved. Historical clip identity remains unverified.'
-            _transition(conn, manifest, revision, preserve=True)
+            _transition(conn, manifest, revision, 'preserve')
             if len(_covered(manifest)) < sum(j['status'] == 'pending' for j in manifest['jobs']):
                 result += ' The unavailable job remains pending.'
         else:
-            _transition(conn, manifest, revision)
+            _transition(conn, manifest, revision, 'release')
             if request['action'] == 'preserve':
                 outputs = archive_versions.published(archive_root, directory)
                 if outputs:
                     result += ' Prior outputs are unverified. Retry with unchanged evidence to reuse them.'
             if valid and request['action'] == 'recheck':
                 result = 'Returned to the worker for another check.'
-                recheck = next(j['source_path'] for j in manifest['jobs'] if j['status'] == 'pending')
+                recheck = next(j['source_path'] for j in manifest['jobs'] if j['id'] in _covered(manifest))
         conn.execute("""
             UPDATE archive_decisions SET result=?, outputs=? WHERE revision=? AND result IS NULL
         """, (result, json.dumps(list(outputs)), revision))

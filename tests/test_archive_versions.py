@@ -287,3 +287,15 @@ def test_unmounted_symlink_is_unsafe(clips):
     view = clips.snapshot()
     assert view['sources'][0]['status'] == 'unsafe'
     assert not view['eligible']
+
+
+def test_protected_directory_is_outside_recovery_and_retention(tmp_path):
+    from services import archive_watchdog
+
+    folder = tmp_path / '.conflicts' / REVISION
+    folder.mkdir(parents=True)
+    for name in ('keep.partial', 'keep.mp4'):
+        (folder / name).write_bytes(b'protected')
+    assert archive_worker._preserve_partial_copies(str(tmp_path)) == 0
+    assert not list(archive_watchdog._iter_archive_mp4_files(str(tmp_path)))
+    assert len(list(folder.iterdir())) == 2

@@ -5,6 +5,7 @@ import re
 from contextlib import ExitStack
 from pathlib import Path
 
+import config
 from services import archive_queue, archive_worker
 
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
@@ -126,7 +127,6 @@ def _inspect(stack, paths, archive_root):
 
 
 def snapshot(paths: tuple[str, str], archive_root: str) -> dict:
-    """Capture JSON-safe file and mount identities without reading clip bytes."""
     with ExitStack() as stack:
         return _inspect(stack, paths, archive_root)[0]
 
@@ -136,7 +136,12 @@ def _check_running():
         raise InterruptedError('preservation interrupted')
 
 
-def _copy_or_verify(src, dst, size, *, copy=False):
+def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
+    fullness = archive_worker._disk_fullness_pct(archive_root)
+    delay, always = archive_worker._adaptive_chunk_pause(config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS, fullness)
+    limit = archive_worker._adaptive_load_threshold(config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD, fullness)
+    interval = max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+    until_pause = interval
     os.lseek(src, 0, os.SEEK_SET)
     os.lseek(dst, 0, os.SEEK_SET)
     remaining = size
@@ -151,6 +156,11 @@ def _copy_or_verify(src, dst, size, *, copy=False):
         elif os.read(dst, len(data)) != data:
             raise OSError('conflict copy differs')
         remaining -= len(data)
+        until_pause -= len(data)
+        if remaining and until_pause <= 0:
+            if delay > 0 and (always or (limit > 0 and os.getloadavg()[0] > limit)):
+                archive_worker._stop_event.wait(delay)
+            until_pause = interval
     if os.read(src, 1) or os.read(dst, 1):
         raise OSError('version length changed')
 
@@ -173,13 +183,13 @@ def _preserve_one(stack, target, name, fd, source, archive_root):
         # Linux removes an interrupted anonymous copy on close. linkat publishes
         # the finished inode without replacing a concurrent or previous result.
         dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
-        _copy_or_verify(src, dst, source.size, copy=True)
+        _copy_or_verify(src, dst, source.size, archive_root, copy=True)
         os.fsync(dst)
         publish = True
     else:
         publish = False
     before = archive_worker._stamp(os.fstat(dst))
-    _copy_or_verify(src, dst, source.size)
+    _copy_or_verify(src, dst, source.size, archive_root)
     _check_running()
     if (archive_worker._stamp(os.fstat(src)) != source
             or archive_worker._stamp(os.fstat(dst)) != before):
@@ -224,7 +234,6 @@ def published(archive_root, directory):
 
 
 def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
-    """Recheck identities after copying, inside the worker's final transaction."""
     if len(outputs) < 2:
         raise OSError('missing conflict copies')
     directory = os.path.dirname(next(iter(outputs)))
@@ -245,7 +254,6 @@ def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
 
 def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
              revision: str) -> dict[str, list[int]]:
-    """Publish or verify each present version before the worker retires any job."""
     if not re.fullmatch('[0-9a-f]{64}', revision):
         raise OSError('invalid conflict revision')
     _check_running()

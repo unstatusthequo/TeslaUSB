@@ -654,7 +654,6 @@ _HEX_256 = re.compile(r'[0-9a-f]{64}')
 
 
 def _archive_owner(key: str) -> bool:
-    """Require the owner header on every request, including after key rotation."""
     if not _HEX_256.fullmatch(key):
         return False
     if not request.is_secure:

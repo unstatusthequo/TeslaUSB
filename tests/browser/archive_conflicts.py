@@ -108,6 +108,8 @@ def test_archive_review(browser, width, origin, lost_response):
         review.get_by_role("button", name=name, exact=True).click()
 
     click("Preserve versions")
+    expect(review).to_contain_text(CASE["directory"])
+    expect(review).to_contain_text("Unavailable jobs stay pending")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     click("Leave pending")
     click("Recheck")

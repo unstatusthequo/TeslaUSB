@@ -52,9 +52,47 @@ After a restart, the archive worker requeues unfinished work without counting a 
 
 As it drains the queue, the worker checks older jobs that use both TeslaCam mount paths for the same clip. It compares the full path within TeslaCam, the recorded file size and modification time, and the files on any mounted aliases. Once a byte-for-byte verified archive satisfies both jobs, the worker completes their queue records together. It can reuse a copy that reached its final location before a restart.
 
-For unresolved pairs, run `sudo journalctl -b -u gadget_web.service --grep='Archive mount jobs'` over SSH. The entries show both job IDs, the clip path, and the reason for deferral. If a clip changed after it was queued, the worker can preserve the settled clip at an empty archive destination and leave the older job pending. Older queue rows carry size and modification time without a content hash, so a replacement with identical metadata may be indistinguishable when only one alias is mounted.
+To [review unresolved pairs](#review-local-archive-conflicts), open System Health. For the service log, run `sudo journalctl -b -u gadget_web.service --grep='Archive mount jobs'` over SSH. The entries show both job IDs, the clip path, and the reason for deferral. If a clip changed after it was queued, the worker can preserve the settled clip at an empty archive destination and leave the older job pending. Older queue rows carry size and modification time without a content hash, so a replacement with identical metadata may be indistinguishable when only one alias is mounted.
 
 For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
+
+## Review local archive conflicts
+
+Open **Settings** > **System Health** > **Archive conflicts** on a phone or computer. The count groups jobs by the complete path within TeslaCam. Two events with a file named `front.mp4` stay separate. Ordinary pending work and an offline drive alone do not raise this count. Use **Failed Jobs** for exhausted retries.
+
+### Enable owner access
+
+The standard Pi web service uses HTTP. Only the count is public on the conflict endpoint. To see details or send decisions, use a private SSH tunnel or a deployment where the app receives HTTPS. Never enter the key on the ordinary LAN page.
+
+1. On the Pi, create the review key once over SSH. The commands leave an existing key in place.
+
+   ```sh
+   sudo mkdir -p -m 700 /etc/teslausb
+   sudo sh -c 'umask 077; set -C; openssl rand -hex 32 > /etc/teslausb/archive-review.key'
+   sudo cat /etc/teslausb/archive-review.key
+   ```
+
+   Keep the key private. The app requires a root-owned directory without group or public write access and a root-owned key with mode `0600` or `0400`.
+
+2. On the device you use for review, forward local port 8080 to the Pi. Replace `pi-host` with its address. On a phone, use the same loopback addresses and ports in your SSH client.
+
+   ```sh
+   ssh -N -L 127.0.0.1:8080:127.0.0.1:80 pi@pi-host
+   ```
+
+3. Keep the tunnel open. Visit `http://127.0.0.1:8080/jobs#archive-conflicts`, enter the key and select **Unlock**. Select **Lock** when finished.
+
+### Choose what to keep
+
+Opening or refreshing a review never queues work. Compare the job IDs, recorded sizes and times, current sources, archive and partials. Older jobs lack content hashes. Matching sizes and times cannot prove which bytes were originally queued. A recovered partial with a matching name might belong to another recording. Leave it in place.
+
+- **Recheck** asks the worker to retry its usual checks. If a view is stale, refresh and review the new evidence. Wait for active copies to finish. A previous conflict between mounted sources requires both sources for verification. Do not force a second mount.
+- **Preserve versions** previews the job IDs and destination. **Confirm preservation** saves every available source and existing archive separately under `.conflicts/` inside the archive. The worker checks the copies byte for byte. Only listed jobs close as `preserved`. An unseen source remains pending. No decision certifies a missing historical version. Originals, prior archives and partials stay intact.
+- **Leave pending** cancels the confirmation. You can also lock the view without selecting an action.
+
+Refresh **Recent activity** to check the outcome, including after a lost connection. The worker resumes an interrupted request if its evidence still matches. After a remount or file change, review the current files again. If space runs out, back up important footage elsewhere before freeing space. Retry after the cause clears. The worker verifies existing protected copies before reuse.
+
+Protected files use the `.clip` extension and keep their original bytes. Copy them off the card and use the original extension to inspect a copy. These files stay outside automatic video cleanup and still consume space. Preservation needs an existing archive directory on Linux with procfs, anonymous temporary files and hard links, as on a typical ext4 installation. Unsupported storage leaves the jobs pending.
 
 ## Set up a spare card
 
