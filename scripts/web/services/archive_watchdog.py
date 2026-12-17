@@ -484,7 +484,7 @@ def _resolve_cloud_db_path() -> Optional[str]:
 
 
 def _is_synced_to_cloud(file_path: str, archive_root: str,
-                       cloud_db_path: str) -> bool:
+                       cloud_db_path: str, destination=None) -> bool:
     """Only an exact, current clip verification allows protected pruning."""
     if not cloud_db_path or not os.path.isfile(cloud_db_path):
         return False
@@ -496,7 +496,7 @@ def _is_synced_to_cloud(file_path: str, archive_root: str,
         conn = sqlite3.connect(cloud_db_path, timeout=5.0)
         try:
             conn.row_factory = sqlite3.Row
-            return verified_archive_clip(conn, file_path, relative)
+            return verified_archive_clip(conn, file_path, relative, destination)
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ValueError, SourceChanged) as exc:
@@ -782,24 +782,35 @@ def _iter_archive_mp4_files(archive_root: str):
             yield full, st.st_mtime, st.st_size
 
 
-def _delete_one_mp4(path: str, db_path: str) -> int:
-    """Atomically delete one mp4 + reconcile geodata.
+class _CloudProtection:
+    def __init__(self, archive_root, cloud_db_path):
+        from services.cloud_archive_service import PruneDestination
 
-    Returns the freed byte count (0 on failure). Uses
-    :func:`mapping_service.purge_deleted_videos` to reconcile the
-    indexed_files row WITHOUT touching trips/waypoints/events. See the
-    docstring on ``purge_deleted_videos`` for why that contract is
-    load-bearing.
+        self.root = archive_root
+        self.db = cloud_db_path
+        self.destination = PruneDestination()
 
-    Routes the actual delete through
-    :func:`services.file_safety.safe_delete_archive_video` — the single
-    doorway that enforces the protected-file guard (Phase 2.1).
-    Geodata is reconciled only when the helper reports
-    :data:`DeleteOutcome.DELETED` (so a 0-byte clip that was actually
-    removed is still reconciled even though ``bytes_freed`` is 0).
-    """
+    def delete_if_verified(self, path):
+        from helpers.config_updater import config_update_lock
+        from services.cloud_rclone_service import _credential_lock
+        from services.file_safety import safe_delete_archive_video
+
+        with _credential_lock, config_update_lock:
+            if not _is_synced_to_cloud(path, self.root, self.db, self.destination):
+                return None
+            return safe_delete_archive_video(path)
+
+
+def _delete_one_mp4(path: str, db_path: str,
+                    protection: Optional[_CloudProtection] = None) -> Optional[int]:
+    """Return bytes freed, zero on refusal or failure, or None for missing cloud proof."""
     from services.file_safety import safe_delete_archive_video, DeleteOutcome
-    result = safe_delete_archive_video(path)
+    if protection is None:
+        result = safe_delete_archive_video(path)
+    else:
+        result = protection.delete_if_verified(path)
+        if result is None:
+            return None
     if result.outcome is not DeleteOutcome.DELETED:
         return 0
     # Reconcile geodata (best-effort — failure here doesn't undo the delete).
@@ -872,7 +883,7 @@ def _run_retention_prune(archive_root: str, db_path: str,
     delete_unsynced = _resolve_delete_unsynced()
     cloud_configured = _is_cloud_configured()
     cloud_db_path = _resolve_cloud_db_path() if cloud_configured else None
-    enforce_cloud_check = not delete_unsynced
+    protection = None if delete_unsynced else _CloudProtection(archive_root, cloud_db_path)
     summary: Dict[str, Any] = {
         'deleted_count': 0,
         'freed_bytes': 0,
@@ -929,44 +940,16 @@ def _run_retention_prune(archive_root: str, db_path: str,
                 if mtime > cutoff:
                     continue
                 age_days = (time.time() - mtime) / 86400.0
-                # PR #213 review finding 2 — every iteration past the
-                # cutoff (whether deleted, kept, or skipped) must
-                # count toward the yield budget so an unsynced
-                # backlog (extended WiFi outage where every old file
-                # is kept-pending-cloud) can't hold the 'retention'
-                # lock for the entire scan. Bumped BEFORE the
-                # cloud-pending ``continue``.
                 files_since_yield += 1
-                if enforce_cloud_check:
-                    if not _is_synced_to_cloud(path, archive_root, cloud_db_path):
-                        summary['kept_unsynced_count'] += 1
-                        logger.warning(
-                            "archive_retention: KEPT %s past retention "
-                            "(age=%.1f days) — not yet synced to cloud",
-                            path, age_days,
-                        )
-                        if files_since_yield >= (
-                            _RETENTION_YIELD_EVERY_N_FILES
-                        ):
-                            files_since_yield = 0
-                            if not _yield_retention_lock():
-                                lock_held = False
-                                summary['status'] = 'yielded_lost_lock'
-                                logger.info(
-                                    "archive_retention: yielded "
-                                    "'retention' lock after %d "
-                                    "scanned/%d deleted and could not "
-                                    "reacquire within %.1fs — bailing "
-                                    "with partial summary; next tick "
-                                    "will resume",
-                                    summary['scanned'],
-                                    summary['deleted_count'],
-                                    _RETENTION_COORDINATOR_WAIT_SECONDS,
-                                )
-                                break
-                        continue
-                freed = _delete_one_mp4(path, db_path)
-                if freed > 0 or not os.path.exists(path):
+                freed = _delete_one_mp4(path, db_path, protection)
+                if freed is None:
+                    summary['kept_unsynced_count'] += 1
+                    logger.warning(
+                        "archive_retention: KEPT %s past retention "
+                        "(age=%.1f days) — not yet synced to cloud",
+                        path, age_days,
+                    )
+                elif freed > 0 or not os.path.exists(path):
                     summary['deleted_count'] += 1
                     summary['freed_bytes'] += freed
                     logger.info(
@@ -1162,7 +1145,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
         cloud_db_path = (
             _resolve_cloud_db_path() if cloud_configured else None
         )
-        enforce_cloud_check = not delete_unsynced
+        protection = None if delete_unsynced else _CloudProtection(archive_root, cloud_db_path)
 
         # Snapshot before. Walk the tree once so a 5000-clip archive
         # doesn't statvfs+walk twice.
@@ -1258,46 +1241,16 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
                 if cap_done and free_done:
                     break
 
-                # PR #213 review finding 2 — every iteration must
-                # count toward the yield budget, regardless of which
-                # branch handles the file. Bumping the counter BEFORE
-                # the cloud-pending ``continue`` ensures an unsynced
-                # backlog (extended WiFi outage) can't hold the
-                # 'retention' lock for thousands of skipped files.
                 files_since_yield += 1
-
-                if enforce_cloud_check:
-                    if not _is_synced_to_cloud(
-                        path, archive_root, cloud_db_path,
-                    ):
-                        summary['capacity_kept_unsynced_count'] += 1
-                        logger.warning(
-                            "archive_capacity: KEPT %s past capacity "
-                            "threshold — not yet synced to cloud",
-                            path,
-                        )
-                        if files_since_yield >= (
-                            _RETENTION_YIELD_EVERY_N_FILES
-                        ):
-                            files_since_yield = 0
-                            if not _yield_retention_lock():
-                                lock_held = False
-                                summary['status'] = 'yielded_lost_lock'
-                                logger.info(
-                                    "archive_capacity: yielded "
-                                    "'retention' lock after %d "
-                                    "deleted and could not reacquire "
-                                    "within %.1fs — bailing with "
-                                    "partial summary; next tick will "
-                                    "resume",
-                                    summary['capacity_deleted_count'],
-                                    _RETENTION_COORDINATOR_WAIT_SECONDS,
-                                )
-                                break
-                        continue
-
-                freed = _delete_one_mp4(path, db_path)
-                if freed > 0 or not os.path.exists(path):
+                freed = _delete_one_mp4(path, db_path, protection)
+                if freed is None:
+                    summary['capacity_kept_unsynced_count'] += 1
+                    logger.warning(
+                        "archive_capacity: KEPT %s past capacity "
+                        "threshold — not yet synced to cloud",
+                        path,
+                    )
+                elif freed > 0 or not os.path.exists(path):
                     summary['capacity_deleted_count'] += 1
                     summary['capacity_freed_bytes'] += freed
                     current_total -= size

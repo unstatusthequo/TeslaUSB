@@ -30,8 +30,11 @@ def cloud_settings():
 
 @lru_cache(maxsize=1)
 def _read_settings(path, inode, mtime, ctime):
-    # Reuse the parsed settings across a prune pass until config.yaml changes.
-    config = yaml.safe_load(path.read_text())
+    return parse_cloud_settings(path.read_text())
+
+
+def parse_cloud_settings(text: str) -> CloudSettings:
+    config = yaml.safe_load(text)
     if not isinstance(config, dict) or not isinstance(config.get("cloud_archive", {}), dict):
         raise ValueError("Invalid cloud settings")
     cloud = config.get("cloud_archive", {})

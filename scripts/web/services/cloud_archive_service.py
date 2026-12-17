@@ -4196,7 +4196,40 @@ def _check_details(row, target):
                 missing=missing, mismatched=mismatched)
 
 
-def verified_archive_clip(conn, path, relative):
+class PruneDestination:
+    """Reuse only the authenticated destination for one protected cleanup pass."""
+
+    def __init__(self):
+        from services.cloud_rclone_service import PruneCredentials
+
+        self.credentials = PruneCredentials()
+        self._settings_digest = None
+        self._settings = None
+
+    def current_target(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from config import CONFIG_YAML
+        from services.cloud_verification import parse_cloud_settings
+        import yaml
+
+        identity = self.credentials.destination_id()
+        if not identity:
+            return None
+        try:
+            data = Path(CONFIG_YAML).read_bytes()
+            digest = sha256(data).digest()
+            if digest != self._settings_digest:
+                self._settings = parse_cloud_settings(data.decode())
+                self._settings_digest = digest
+        except (OSError, ValueError, yaml.YAMLError):
+            return None
+        if not self._settings.provider.strip() or not self._settings.remote_path.strip():
+            return None
+        return _target({"_destination_id": identity}, self._settings)
+
+
+def verified_archive_clip(conn, path, relative, destination=None):
     """Require current proof for this exact clip, even before the first cloud drain."""
     from pathlib import Path
     from services.cloud_verification import file_stamp
@@ -4215,7 +4248,7 @@ def verified_archive_clip(conn, path, relative):
     ).fetchall()
     if not rows:
         return False
-    target = _current_target()
+    target = (destination or PruneDestination()).current_target()
     if target is None:
         return False
     clip = Path(path)
