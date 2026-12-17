@@ -40,6 +40,7 @@ class PortableRecovery(unittest.TestCase):
         self.enterContext(patch.object(boto3, 'Session', return_value=session))
         self.calls = []
         self.fault = None
+        self.provider_date = None
         self.source = self.root / 'synthetic.zip'
         seed = evidence.generate()
         item = dict(member='originals/000.mp4', size=4, sha256=hashlib.sha256(b'test').hexdigest())
@@ -95,6 +96,8 @@ class PortableRecovery(unittest.TestCase):
         else:
             self.assertIn(self.preview['key'] + '?versionId=v1', request.url)
             self.assertEqual(request.headers['x-amz-checksum-mode'], b'ENABLED')
+            if self.provider_date:
+                headers['date'] = self.provider_date
             if self.fault == 'timeout':
                 raise ReadTimeoutError(endpoint_url='private details')
             body = b'x' + self.data[1:] if self.fault == 'checksum' else self.data
@@ -113,6 +116,19 @@ class PortableRecovery(unittest.TestCase):
         self.assertEqual(result['status'], 'immutable')
         self.assertEqual(path.read_bytes(), self.data)
         self.assertEqual(self.calls, ['HEAD', 'GET', 'PUT', 'GET', 'GET'])
+
+    def test_malformed_provider_date(self):
+        for index, date in enumerate(['Wed, 01 Jan 2025 00:00:00 GMT garbage',
+                                      'Bogus, 01 Jan 2025 00:00:00 GMT',
+                                      'Mon, 01 Jan 2025 00:00:00 GMT']):
+            with self.subTest(date=date):
+                self.provider_date = date
+                receipt = self.invoke(self.store, 1)
+                self.assertEqual(receipt['status'], 'retention_unverified')
+                path = self.root / f'recovered-{index}.zip'
+                restored = self.invoke(['restore', str(path), *self.flags, '--version', receipt['version']], 3)
+                self.assertEqual(restored['status'], 'restored_only')
+                self.assertEqual(path.read_bytes(), self.data)
 
     def test_conflict(self):
         self.fault = 'conflict'

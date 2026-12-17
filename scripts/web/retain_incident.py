@@ -5,7 +5,7 @@ import base64
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 import hashlib
 import json
 import os
@@ -145,8 +145,12 @@ def _version(value):
 
 
 def _before_deadline(date, deadline, elapsed):
+    if not isinstance(date, str):
+        return False
     try:
-        return bool(date) and (deadline - parsedate_to_datetime(date)).total_seconds() > elapsed
+        observed = parsedate_to_datetime(date)
+        return (format_datetime(observed, usegmt=True) == date
+                and (deadline - observed).total_seconds() > elapsed)
     except (ValueError, TypeError, OverflowError):
         return False
 
