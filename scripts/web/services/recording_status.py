@@ -5,6 +5,7 @@ import stat
 import threading
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 import config
@@ -15,6 +16,8 @@ UDC = Path('/sys/class/udc')
 CACHE_SECONDS = 20
 SETTLE_SECONDS = 90
 STALE_SECONDS = 300
+FROZEN_SECONDS = 150
+CLOCK_TOLERANCE = 5
 MAX_CHECKS_PER_CAMERA = 4
 MAX_ENTRIES = 1024
 GAP_GRACE_SECONDS = 45
@@ -24,11 +27,9 @@ def _source_issue(mount):
     if (Path(config.STATE_FILE).read_bytes().strip() != b'present'
             or not os.path.ismount(mount)):
         return 'inaccessible'
-    try:
-        if any(path.read_bytes().strip() == b'suspended' for path in UDC.glob('*/state')):
-            return 'sleeping'
-    except OSError:
-        pass
+    states = {path.read_bytes().strip() for path in UDC.glob('*/state')}
+    if states and b'configured' not in states:
+        return 'sleeping' if b'suspended' in states else 'inaccessible'
     return None
 
 
@@ -38,57 +39,56 @@ def _scan(mount):
     if recent.parent.is_symlink() or recent.is_symlink():
         raise OSError('Unexpected recording directory')
     with os.scandir(recent) as entries:
-        for index, entry in enumerate(entries):
-            if index >= MAX_ENTRIES:
-                raise OSError('Incomplete recording directory scan')
-            if not entry.name.lower().endswith('.mp4'):
-                continue
-            info = parse_session_from_filename(entry.name)
-            if not info or info['camera'] not in files:
-                continue
-            metadata = entry.stat(follow_symlinks=False)
-            if stat.S_ISREG(metadata.st_mode):
-                files[info['camera']][info['session']] = (metadata.st_mtime, entry.path)
+        listing = list(islice(entries, MAX_ENTRIES + 1))
+    if len(listing) > MAX_ENTRIES:
+        raise OSError('Incomplete recording directory scan')
+    for entry in listing:
+        if not entry.name.lower().endswith('.mp4'):
+            continue
+        info = parse_session_from_filename(entry.name)
+        if not info or info['camera'] not in files:
+            continue
+        metadata = entry.stat(follow_symlinks=False)
+        if stat.S_ISREG(metadata.st_mode):
+            files[info['camera']][info['session']] = (metadata.st_mtime, entry.path)
     return files
 
 
-def _summarize(files, now):
-    # Filename clocks can drift. Match angles by name, order by file times.
+def _summarize(files, closed, unverified, now, progress):
+    # The car clock can drift. Use filenames only for grouping and relative order.
     times = {}
-    closed = {}
-    unverified = {}
-    for camera, clips in files.items():
+    for clips in files.values():
         for stamp, (modified, _) in clips.items():
             times[stamp] = min(times.get(stamp, modified), modified)
-        settled = sorted((modified, stamp, path) for stamp, (modified, path) in clips.items()
-                         if now - modified >= SETTLE_SECONDS)
-        candidates = settled[-MAX_CHECKS_PER_CAMERA:]
-        closed[camera] = {stamp for _, stamp, path in candidates
-                          if _verify_destination_complete(path)}
-        unverified[camera] = {stamp for _, stamp, _ in candidates} - closed[camera]
 
     verified = set().union(*closed.values())
     newest = max((mtime for clips in files.values() for mtime, _ in clips.values()),
                  default=now)
     recent = sorted((stamp for stamp in verified if now - times[stamp] <= STALE_SECONDS),
-                    key=times.get, reverse=True)
-    if newest > now or now - newest > STALE_SECONDS or (verified and not recent):
+                    key=lambda stamp: (times[stamp], stamp), reverse=True)[:MAX_CHECKS_PER_CAMERA]
+    if (newest > now + CLOCK_TOLERANCE or now - newest > STALE_SECONDS
+            or (verified and not recent) or (times and progress == 'frozen')):
         state = 'stale'
     elif recent:
         state = 'active'
     else:
         state = 'waiting'
 
-    confirmed = [stamp for stamp in recent
-                 if times[recent[0]] - times[stamp] >= GAP_GRACE_SECONDS]
+    confirmed = []
+    if state == 'active' and progress == 'advancing':
+        confirmed = [
+            stamp for stamp in recent
+            if any(later > stamp and times[later] - times[stamp] >= GAP_GRACE_SECONDS
+                   for later in recent)
+        ]
     rows = []
     for camera, clips in files.items():
-        last = max(closed[camera], key=times.get, default=None)
+        last = max(closed[camera], key=clips.get, default=None)
         gap = next((stamp for stamp in confirmed if stamp not in clips), None)
         if state == 'waiting':
             verdict = 'unverified' if unverified[camera] else 'pending'
         elif state == 'stale':
-            verdict, gap = 'unknown', None
+            verdict = 'unknown'
         elif gap:
             verdict = 'gap'
         elif any(now - times[stamp] <= STALE_SECONDS for stamp in unverified[camera]):
@@ -109,21 +109,53 @@ class RecordingMonitor:
         self.observed = None
         self.observed_at = None
         count = config.config['web'].get('recording_cameras')
-        self.fixed_count = int(count) if count in (4, 6) else None
+        self.fixed_count = int(count) if str(count) in ('4', '6') else None
         self.count = self.fixed_count or 4
         self.state = 'inaccessible'
-        self.rows = []
+        self.tip = None
+        self.advanced = False
+        self.unchanged_since = None
+        self.rows = [dict(camera=camera, last_closed_clip=None, state='unknown', gap_at=None)
+                     for camera in config.CAMERA_ANGLES[:self.count]]
+
+    def _progress(self, files, started):
+        tip = max((stamp for clips in files.values() for stamp in clips), default='')
+        if self.tip is None or tip != self.tip:
+            self.advanced = self.tip is not None and tip > self.tip
+            self.unchanged_since = started
+            self.tip = tip
+        if started - self.unchanged_since >= FROZEN_SECONDS:
+            return 'frozen'
+        return 'advancing' if self.advanced else 'initial'
 
     def _observe(self, mount, started):
         now = time.time()
         files = _scan(mount)
+        count = self.count
         if not self.fixed_count and any(files[camera] for camera in config.CAMERA_ANGLES[4:]):
-            self.count = 6
-        expected = {camera: files[camera] for camera in config.CAMERA_ANGLES[:self.count]}
-        state, rows = _summarize(expected, now)
+            count = 6
+        expected = {camera: files[camera] for camera in config.CAMERA_ANGLES[:count]}
+        closed = {camera: set() for camera in expected}
+        unverified = {camera: set() for camera in expected}
+        for camera, clips in expected.items():
+            settled = sorted((mtime, stamp, path) for stamp, (mtime, path) in clips.items()
+                             if now - mtime >= SETTLE_SECONDS)
+            for _, stamp, path in settled[-MAX_CHECKS_PER_CAMERA:]:
+                issue = _source_issue(mount)
+                if issue:
+                    return issue
+                results = closed if _verify_destination_complete(path) else unverified
+                results[camera].add(stamp)
         issue = _source_issue(mount)
         if issue:
             return issue
+        progress = self._progress(expected, started)
+        state, rows = _summarize(expected, closed, unverified, now, progress)
+        previous = {row['camera']: row['last_closed_clip'] for row in self.rows}
+        for row in rows:
+            if not row['last_closed_clip']:
+                row['last_closed_clip'] = previous.get(row['camera'])
+        self.count = count
         self.rows = rows
         self.observed_at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
         self.observed = started
@@ -131,13 +163,14 @@ class RecordingMonitor:
 
     def snapshot(self):
         mount = Path(config.RO_MNT_DIR) / 'part1-ro'
-        with self.lock:
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
             now = time.monotonic()
             try:
                 issue = _source_issue(mount)
                 if issue:
                     self.state = issue
-                    self.attempt = None
                 elif self.attempt is None or now - self.attempt >= CACHE_SECONDS:
                     self.attempt = now
                     self.state = self._observe(mount, now)
@@ -146,12 +179,12 @@ class RecordingMonitor:
             age = None if self.observed is None else int(time.monotonic() - self.observed)
             rows = self.rows
             if self.state in ('sleeping', 'inaccessible'):
-                previous = {row['camera']: row['last_closed_clip'] for row in rows}
-                rows = [dict(camera=camera, last_closed_clip=previous.get(camera),
-                             state='unknown', gap_at=None)
-                        for camera in config.CAMERA_ANGLES[:self.count]]
+                self.attempt = self.tip = None
+                rows = [dict(row, state='unknown', gap_at=None) for row in rows]
             return dict(state=self.state, observed_at=self.observed_at,
                         observation_age_seconds=age, angles=rows)
+        finally:
+            self.lock.release()
 
 
 monitor = RecordingMonitor()

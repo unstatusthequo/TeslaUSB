@@ -25,12 +25,14 @@ TeslaUSB expects front, back and both repeaters. Once it sees either pillar came
 | Status | What it means |
 | --- | --- |
 | Current | The camera has a closed clip for each recent timestamp checked. |
-| Pending | A file may still arrive or finish. Check again after the next minute. |
-| Gap | The angle has no file at the listed time and a later closed clip exists at least 45 seconds further ahead by file time. A late file can clear the gap. |
+| Pending | A file may still arrive or finish. A gap stays pending until the panel sees the camera timestamps advance across checks. |
+| Gap | The angle has no file at the listed time. A later camera timestamp has a closed clip at least 45 seconds newer by file time. A late file can clear the gap. |
 | Unverified | TeslaUSB could not confirm closure. The file may be incomplete, encrypted or unreadable. |
 | Sleeping, inaccessible or stale | USB suspension suggests possible sleep. An unavailable recording mount, old view or clock error also prevents a reliable comparison. Check again when recording resumes. |
 
-The check reads MP4 headers for up to four files per camera that have settled for 90 seconds. It looks for a file header, movie metadata and media data. This cannot confirm playback. It compares only the last five minutes by file modification time. A fresh directory read can still show cached files. If a gap persists, check the original clips before they rotate out.
+The check reads MP4 headers for the four most recently modified files per camera that have settled for 90 seconds. If none passes, the panel keeps the last closed clip it observed for that camera until the web app restarts. The header check looks for the file type, movie metadata and media data. It cannot confirm playback.
+
+The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. After 150 seconds without a new timestamp, the panel marks a nonempty view stale. The car may simply be idle. A large clock difference can also make the view stale. If a gap persists, check the original clips before they rotate out.
 
 ## Download an event
 

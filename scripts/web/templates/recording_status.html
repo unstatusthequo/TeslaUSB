@@ -37,10 +37,10 @@
     const observation = document.getElementById('recording-observation');
     const rows = document.getElementById('recording-angles');
     const messages = {
-        waiting: 'Waiting for the first closed clips',
+        waiting: 'Waiting for verified clips',
         sleeping: 'USB suspended. The car may be sleeping.',
         inaccessible: 'Camera files are inaccessible.',
-        stale: 'Clip timestamps are stale or the clock is off.',
+        stale: 'Stale view. Recording may be idle or the clocks may differ.',
         expired: 'Stale observation. Waiting for an update.',
         offline: 'Recording status unavailable. Retrying automatically.'
     };
@@ -62,7 +62,7 @@
             const gaps = angles.filter(angle => angle.state === 'gap').length;
             const current = angles.filter(angle => angle.state === 'current').length;
             message = gaps ? `Recording gap on ${gaps} of ${angles.length} cameras`
-                           : `${current} of ${angles.length} cameras current`;
+                           : `Closed clips match on ${current} of ${angles.length} cameras`;
         }
         if (summary.textContent !== message) summary.textContent = message;
         rows.replaceChildren();
