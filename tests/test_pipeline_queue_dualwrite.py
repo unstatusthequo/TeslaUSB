@@ -1207,14 +1207,8 @@ class TestIndexingStateTransitions:
 # ---------------------------------------------------------------------------
 
 class TestStateTransitionErrorSwallowing:
-    """Pipeline-side glitches must NEVER abort a legacy mutation."""
-
-    def test_mark_copied_succeeds_when_pipeline_db_missing(
-        self, geodata_db, tmp_path,
-    ):
-        """If geodata.db is removed mid-flight, mark_copied still
-        returns True for the archive_queue row (legacy is the source
-        of truth in PR-B)."""
+    def test_mark_copied_rolls_back_when_mirror_table_missing(self, geodata_db):
+        """A worker must not announce success when queue completion cannot commit."""
         from services import archive_queue
         src = '/tmp/swallow.mp4'
         archive_queue.enqueue_for_archive(
@@ -1232,7 +1226,9 @@ class TestStateTransitionErrorSwallowing:
         ok = archive_queue.mark_copied(
             rid, '/dst/swallow.mp4', db_path=geodata_db,
         )
-        assert ok is True  # legacy succeeded
+        assert ok is False
+        with sqlite3.connect(geodata_db) as db:
+            assert db.execute('SELECT status FROM archive_queue WHERE id=?', (rid,)).fetchone() == ('claimed',)
 
     def test_indexing_producer_dual_writes(self, geodata_db):
         from services import indexing_queue_service

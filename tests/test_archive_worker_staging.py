@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from services import archive_worker
+from services import archive_queue, archive_worker
+from test_archive_worker import replay
 
 
 _FTYP_HEADER = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
@@ -94,14 +95,14 @@ class TestAtomicCopyWithStaging:
 
         monkeypatch.setattr('builtins.open', spy_open)
         try:
-            size = archive_worker._atomic_copy(
+            published = archive_worker._atomic_copy(
                 str(src), str(dest), chunk_size=4096,
                 staging_root=staging,
             )
         finally:
             monkeypatch.setattr('builtins.open', real_open)
 
-        assert size > 0
+        assert published == archive_worker._stamp(dest.stat())
         # Final dest exists.
         assert os.path.isfile(str(dest))
         # No .partial in the dest tree.
@@ -126,10 +127,10 @@ class TestAtomicCopyWithStaging:
         _write_valid_mp4(str(src))
         dest = sub / "front.mp4"
 
-        size = archive_worker._atomic_copy(
+        published = archive_worker._atomic_copy(
             str(src), str(dest), chunk_size=4096,
         )
-        assert size > 0
+        assert published == archive_worker._stamp(dest.stat())
         assert os.path.isfile(str(dest))
         # No .partial leftover anywhere.
         assert not (sub / "front.mp4.partial").exists()
@@ -214,10 +215,11 @@ def test_new_copy_never_overwrites_an_unrecovered_partial(tmp_path):
     assert partial.read_bytes() == b"interrupted"
     assert destination.read_bytes() == b"previous"
     assert archive_worker._preserve_partial_copies(str(archive)) == 1
-    copy()
+    with pytest.raises(archive_worker._CopyDeferred):
+        copy()
     saved, = (staging / "recovered").rglob("*.partial")
     assert saved.read_bytes() == b"interrupted"
-    assert destination.read_bytes() == source.read_bytes()
+    assert destination.read_bytes() == b"previous"
 
 
 def test_cut_during_copy_keeps_previous_archive_and_source(tmp_path):
@@ -246,8 +248,10 @@ _atomic_copy(sys.argv[1], sys.argv[2], 262144, staging_root=sys.argv[3],
     assert archive_worker._preserve_partial_copies(str(archive)) == 1
     saved, = (staging / "recovered").rglob("*.partial")
     assert saved.read_bytes() == expected[:262144]
-    archive_worker._atomic_copy(str(source), str(destination), 65536, staging_root=str(staging))
-    assert destination.read_bytes() == expected
+    with pytest.raises(archive_worker._CopyDeferred):
+        archive_worker._atomic_copy(str(source), str(destination), 65536, staging_root=str(staging))
+    assert destination.read_bytes() == b"previous"
+    assert source.read_bytes() == expected
     assert archive_worker._preserve_partial_copies(str(archive)) == 1
 
 
@@ -263,3 +267,91 @@ def test_copy_refuses_redirected_staging(tmp_path):
             str(source), str(tmp_path / "clip.mp4"), 64, staging_root=str(staging),
         )
     assert not (tmp_path / "clip.mp4").exists()
+
+
+def test_replay_destination_appears_during_publication(replay, monkeypatch):
+    job = replay
+    link = os.link
+    other = b'another recording'
+
+    def race(*args, **kwargs):
+        job.dest.write_bytes(other)
+        return link(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'link', race)
+        assert job.run() == 'pending'
+    assert job.dest.read_bytes() == other
+    assert not list(Path(job.root).rglob('*.partial'))
+    assert job.run() == 'pending'
+    assert job.dest.read_bytes() == other
+    assert job.report()['count'] == 1
+
+
+@pytest.mark.parametrize('failure', ['timestamp', 'file', 'staging', 'event', 'folder', 'archive', 'parent'])
+def test_replay_requires_durable_publication(replay, monkeypatch, failure):
+    import errno
+    import sqlite3
+
+    job = replay
+    dirs = dict(staging=Path(job.root) / '.staging', event=job.dest.parent,
+                folder=job.dest.parents[1], archive=Path(job.root), parent=Path(job.root).parent)
+    sync = os.fsync
+    synced = []
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, 'synthetic metadata error')
+
+    def intercept(fd):
+        path = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        if path.name.endswith('.partial'):
+            assert os.fstat(fd).st_mtime_ns == job.src.stat().st_mtime_ns
+            synced.append('file')
+        else:
+            synced.extend(name for name, directory in dirs.items() if directory == path)
+        if failure in synced:
+            fail()
+        sync(fd)
+
+    with monkeypatch.context() as fault:
+        if failure == 'timestamp':
+            fault.setattr(os, 'utime', fail)
+        fault.setattr(os, 'fsync', intercept)
+        assert job.run() == 'pending'
+    with sqlite3.connect(job.db) as db:
+        assert db.execute('SELECT file_path FROM indexing_queue').fetchall() == []
+    if failure in dirs:
+        assert synced[0] == 'file'
+        inode = job.dest.stat().st_ino
+        assert job.dest.read_bytes() == job.src.read_bytes()
+    else:
+        assert not job.dest.exists()
+    for _ in range(2):
+        archive_queue.recover_archive_claims(job.db)
+    assert job.run() == 'copied'
+    if failure in dirs:
+        assert job.dest.stat().st_ino == inode
+        assert archive_queue.list_queue(db_path=job.db)[0]['attempts'] == 0
+    assert job.dest.stat().st_mtime_ns == job.src.stat().st_mtime_ns
+
+
+def test_replay_interrupted_between_link_and_staging_cleanup(replay, monkeypatch):
+    job = replay
+    link = os.link
+
+    def cut(*args, **kwargs):
+        link(*args, **kwargs)
+        raise SystemExit
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'link', cut)
+        with pytest.raises(SystemExit):
+            job.run()
+    inode = job.dest.stat().st_ino
+    for _ in range(2):
+        assert archive_worker._preserve_partial_copies(job.root) == 1
+        archive_queue.recover_archive_claims(job.db)
+    assert job.run() == 'copied'
+    assert job.dest.stat().st_ino == inode
+    assert job.dest.read_bytes() == job.src.read_bytes()
+    assert job.claim() is None

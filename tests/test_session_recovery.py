@@ -7,6 +7,7 @@ import pytest
 
 from services import archive_queue as queue, archive_worker as worker
 from services.mapping_service import _init_db
+from test_archive_worker import replay
 
 
 @pytest.fixture
@@ -405,7 +406,8 @@ def test_sigterm_during_real_copy_preserves_partial_and_blocks_restart(tmp_path,
     archive = tmp_path / 'archive'
     destination = archive / 'SavedClips' / 'event' / source.name
     destination.parent.mkdir(parents=True)
-    destination.write_bytes(b'previous')
+    previous = destination.with_name('previous.mp4')
+    previous.write_bytes(b'previous')
     path = str(tmp_path / 'geodata.db')
     _init_db(path).close()
     if offline_first:
@@ -445,7 +447,8 @@ else:
     assert len(rows) == 1 + int(offline_first)
     assert all((row['status'], row['attempts']) == ('pending', 0) for row in rows)
     assert source.read_bytes() == original
-    assert destination.read_bytes() == b'previous'
+    assert previous.read_bytes() == b'previous'
+    assert not destination.exists()
     assert worker._preserve_partial_copies(str(archive)) == 1
     partial, = (archive / '.staging/recovered').rglob('*.partial')
     assert partial.read_bytes() == original[:1024]
@@ -495,3 +498,64 @@ def test_unavailable_drive_waits_between_claims(interrupted, tmp_path, monkeypat
         assert db.execute('SELECT status, attempts FROM archive_queue').fetchone() == ('pending', 2)
     assert worker.get_status()['source_unavailable']
     assert sum(waits) > 0
+
+
+@pytest.mark.parametrize('failure', ['queue', 'mirror', 'ignored_delete'])
+def test_replay_commit_failure_is_not_indexed(replay, failure):
+    job = replay
+    with sqlite3.connect(job.db) as db:
+        if failure == 'queue':
+            db.execute("""CREATE TRIGGER cut BEFORE UPDATE ON archive_queue
+                          WHEN NEW.status='copied' BEGIN SELECT RAISE(ABORT,'cut'); END""")
+        elif failure == 'ignored_delete':
+            db.execute("""CREATE TRIGGER cut BEFORE DELETE ON pipeline_queue
+                          BEGIN SELECT RAISE(IGNORE); END""")
+        else:
+            db.execute("""CREATE TRIGGER cut BEFORE INSERT ON pipeline_queue
+                          WHEN NEW.stage='archive_done' BEGIN SELECT RAISE(ABORT,'cut'); END""")
+            db.execute("""CREATE TRIGGER cut_update BEFORE UPDATE ON pipeline_queue
+                          WHEN NEW.stage='archive_done' BEGIN SELECT RAISE(ABORT,'cut'); END""")
+    assert job.run() == 'pending'
+    inode = job.dest.stat().st_ino
+    with sqlite3.connect(job.db) as db:
+        assert db.execute('SELECT * FROM indexing_queue').fetchall() == []
+        assert db.execute('SELECT status,attempts FROM archive_queue').fetchall() == [('pending', 0)]
+        assert db.execute('SELECT stage,status FROM pipeline_queue').fetchall() == [('archive_pending', 'pending')]
+        db.execute('DROP TRIGGER cut')
+        db.execute('DROP TRIGGER IF EXISTS cut_update')
+    for _ in range(2):
+        queue.recover_archive_claims(job.db)
+    assert job.run() == 'copied'
+    assert job.dest.stat().st_ino == inode
+    with sqlite3.connect(job.db) as db:
+        assert db.execute('SELECT file_path FROM indexing_queue').fetchall() == [(str(job.dest),)]
+        assert db.execute('SELECT stage,status FROM pipeline_queue WHERE legacy_table="archive_queue"').fetchall() == [
+            ('archive_done', 'done')]
+
+
+@pytest.mark.parametrize('offline', [False, True])
+def test_replay_unavailable_source_never_certifies_archive(replay, offline):
+    job = replay
+    job.publish()
+    original = job.dest.read_bytes()
+    inode = job.dest.stat().st_ino
+    if offline:
+        job.mounted.clear()
+    else:
+        job.src.unlink()
+    for _ in range(2):
+        assert job.run() == 'pending'
+        queue.recover_archive_claims(job.db)
+        assert job.dest.read_bytes() == original and job.dest.stat().st_ino == inode
+        with sqlite3.connect(job.db) as db:
+            assert db.execute('SELECT * FROM indexing_queue').fetchall() == []
+            assert db.execute('SELECT status,attempts FROM archive_queue').fetchall() == [('pending', 0)]
+    if offline:
+        assert job.report()['count'] == 0
+        job.mounted.add(job.src.parents[3])
+    else:
+        case, = job.report()['cases']
+        assert 'unverified' in case['reason'] and not case['can_preserve']
+        job.src.write_bytes(original)
+    assert job.run() == 'copied'
+    assert job.report()['count'] == 0

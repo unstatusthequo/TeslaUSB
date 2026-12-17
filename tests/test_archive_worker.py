@@ -2603,7 +2603,6 @@ def test_resume_rejects_changed_files(
     src = Path(make_clip("SavedClips/event.mp4", _build_minimal_mp4(bytes(range(256)))))
     dest = Path(archive_root) / "SavedClips/event.mp4"
     dest.parent.mkdir()
-    dest.write_bytes(b"previous archive")
     assert enqueue_for_archive(str(src), db_path=db)
     state = archive_worker._CopyState()
     pause = threading.Event()
@@ -2620,7 +2619,7 @@ def test_resume_rejects_changed_files(
 
     pause.set()
     assert turn() == "pending"
-    assert dest.read_bytes() == b"previous archive"
+    assert not dest.exists()
     partial, = Path(archive_root).rglob("*.partial")
     assert 0 < partial.stat().st_size < src.stat().st_size
     expected = src.read_bytes()
@@ -2820,15 +2819,11 @@ class TestProcessOneClaimSdioSafeguards:
         enqueue_for_archive(clip, db_path=db)
         captured: List[dict] = []
 
+        copy = archive_worker._atomic_copy
+
         def _spy(src, dst, chunk, **kwargs):
             captured.append(kwargs)
-            # Behave like a successful copy so the row reaches 'copied'.
-            # _atomic_copy creates parent dirs; mirror that here.
-            parent = os.path.dirname(dst)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(src, 'rb') as f, open(dst, 'wb') as g:
-                g.write(f.read())
+            return copy(src, dst, chunk, **kwargs)
 
         monkeypatch.setattr(archive_worker, '_atomic_copy', _spy)
         row = claim_next_for_worker('w', db_path=db)
@@ -3606,36 +3601,20 @@ class TestProcessOneClaimAdaptiveWiring:
         )
         captured: dict = {}
 
+        copy = archive_worker._atomic_copy
+
         def _spy(*args, **kwargs):
             captured.update(kwargs)
-            return 1024  # bytes written
+            return copy(*args, **kwargs, sleep_fn=lambda _: None)
 
         monkeypatch.setattr(archive_worker, '_atomic_copy', _spy)
-        monkeypatch.setattr(
-            archive_worker, 'compute_dest_path',
-            lambda src, root, tcam: os.path.join(root, "dest.mp4"),
-        )
-        monkeypatch.setattr(
-            archive_worker.archive_queue, 'mark_copied',
-            lambda *a, **kw: None,
-        )
-        monkeypatch.setattr(
-            archive_worker, '_enqueue_indexed', lambda *a, **kw: None,
-        )
-
-        # Build a synthetic claimed row with fresh stable mtime so the
-        # stable-write gate doesn't preempt the copy.
         src = tmp_path / "clip.mp4"
         src.write_bytes(_build_minimal_mp4(b"X" * 976))
         old_mtime = time.time() - 3600  # 1 hr old → past stable gate
         os.utime(str(src), (old_mtime, old_mtime))
 
-        row = {
-            'id': 1,
-            'source_path': str(src),
-            'expected_size': 1024,
-            'expected_mtime': old_mtime,
-        }
+        assert enqueue_for_archive(str(src), db_path=db)
+        row = claim_next_for_worker('w', db_path=db)
         outcome = archive_worker.process_one_claim(
             row, db, archive_root, teslacam_root=None,
             chunk_size=8192, max_attempts=3,
@@ -3662,34 +3641,20 @@ class TestProcessOneClaimAdaptiveWiring:
         )
         captured: dict = {}
 
+        copy = archive_worker._atomic_copy
+
         def _spy(*args, **kwargs):
             captured.update(kwargs)
-            return 1024
+            return copy(*args, **kwargs, sleep_fn=lambda _: None)
 
         monkeypatch.setattr(archive_worker, '_atomic_copy', _spy)
-        monkeypatch.setattr(
-            archive_worker, 'compute_dest_path',
-            lambda src, root, tcam: os.path.join(root, "dest.mp4"),
-        )
-        monkeypatch.setattr(
-            archive_worker.archive_queue, 'mark_copied',
-            lambda *a, **kw: None,
-        )
-        monkeypatch.setattr(
-            archive_worker, '_enqueue_indexed', lambda *a, **kw: None,
-        )
-
         src = tmp_path / "clip.mp4"
         src.write_bytes(_build_minimal_mp4(b"Y" * 976))
         old_mtime = time.time() - 3600
         os.utime(str(src), (old_mtime, old_mtime))
 
-        row = {
-            'id': 1,
-            'source_path': str(src),
-            'expected_size': 1024,
-            'expected_mtime': old_mtime,
-        }
+        assert enqueue_for_archive(str(src), db_path=db)
+        row = claim_next_for_worker('w', db_path=db)
         archive_worker.process_one_claim(
             row, db, archive_root, teslacam_root=None,
             chunk_size=8192, max_attempts=3,
@@ -4900,3 +4865,331 @@ class TestMoovIncompleteDefer:
         finally:
             archive_worker._MOOV_DEFER_LRU_SIZE = original_size
             archive_worker._moov_defer_counts.clear()
+
+
+@pytest.fixture(params=['legacy', 'pipeline'])
+def replay(request, tmp_path, monkeypatch):
+    """One ordinary job with the canonical recording path and a real queue mirror."""
+    from types import SimpleNamespace
+    from services import archive_conflicts
+
+    db = str(tmp_path / 'geodata.db')
+    _init_db(db).close()
+    mount = tmp_path / 'part1-ro'
+    mounted = {mount}
+    root = tmp_path / 'ArchivedClips'
+    relative = 'SavedClips/event/front.mp4'
+    src = mount / 'TeslaCam' / relative
+    src.parent.mkdir(parents=True)
+    root.mkdir()
+    src.write_bytes(_build_minimal_mp4(b'AAAA'))
+    os.utime(src, ns=(1600000000123456789,) * 2)
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(os.path, 'ismount', lambda p: Path(p) in mounted)
+    monkeypatch.setattr(archive_worker, '_pause_event', threading.Event())
+    monkeypatch.setattr(archive_worker, '_stop_event', threading.Event())
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 0)
+    monkeypatch.setattr(archive_worker, '_check_disk_space_guard', lambda *args: 'ok')
+    assert enqueue_for_archive(str(src), db_path=db)
+
+    def claim(exclude=()):
+        if request.param == 'pipeline':
+            return archive_worker._claim_via_pipeline_reader('worker', db, exclude=exclude)
+        return claim_next_for_worker('worker', db_path=db, exclude=exclude)
+
+    def run(row=None, **kwargs):
+        return archive_worker.process_one_claim(
+            row or claim(), db, str(root), None, chunk_size=32,
+            max_attempts=3, now_fn=lambda: 10**10, **kwargs,
+        )
+
+    def publish():
+        with patch.object(archive_queue, 'mark_copied', side_effect=SystemExit), pytest.raises(SystemExit):
+            run()
+        assert (root / relative).read_bytes() == src.read_bytes()
+        assert archive_queue.recover_archive_claims(db)['requeued'] == 1
+        assert not any(archive_queue.recover_archive_claims(db).values())
+
+    return SimpleNamespace(db=db, src=src, pipeline=request.param == "pipeline", dest=root / relative, mounted=mounted, root=str(root),
+                           relative=relative, claim=claim, run=run, publish=publish,
+                           report=lambda: archive_conflicts.report(db, str(root)))
+
+
+def test_replay_different_bytes_with_identical_metadata(replay, monkeypatch):
+    from hashlib import sha256
+
+    job = replay
+    first = sha256(job.src.read_bytes()).digest()
+    job.publish()
+    job.src.unlink()
+    job.src.write_bytes(_build_minimal_mp4(b'BBBB'))
+    os.utime(job.src, ns=(1600000000123456789,) * 2)
+    second = sha256(job.src.read_bytes()).digest()
+    assert first != second
+    assert job.dest.stat().st_size == job.src.stat().st_size
+    assert job.dest.stat().st_mtime_ns == job.src.stat().st_mtime_ns
+    indexed = []
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', lambda path, _: indexed.append(path))
+    for _ in range(2):
+        outcome = job.run()
+        assert sha256(job.dest.read_bytes()).digest() == first
+        assert sha256(job.src.read_bytes()).digest() == second
+        assert outcome == 'pending' and not indexed
+        case, = job.report()['cases']
+        assert len(case['jobs']) == 1 and case['can_preserve'] and case['can_recheck']
+        assert list_queue(db_path=job.db)[0]['attempts'] == 0
+        archive_queue.recover_archive_claims(job.db)
+
+
+def test_replay_exact_match_keeps_inode_and_indexes_once(replay, monkeypatch):
+    from hashlib import sha256
+
+    job = replay
+    indexed = []
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', lambda path, _: indexed.append(path))
+    job.publish()
+    before = job.dest.stat()
+    digest = sha256(job.dest.read_bytes()).digest()
+    assert job.run() == 'copied'
+    assert job.dest.stat().st_ino == before.st_ino
+    assert job.dest.stat().st_ctime_ns == before.st_ctime_ns
+    assert sha256(job.dest.read_bytes()).digest() == digest
+    for _ in range(2):
+        assert not any(archive_queue.recover_archive_claims(job.db).values())
+        assert job.claim() is None
+    assert indexed == [str(job.dest)]
+    assert job.report()['count'] == 0
+
+
+@pytest.mark.parametrize('changed', ['source', 'archive'])
+def test_replay_rechecks_identity_during_comparison(replay, monkeypatch, changed):
+    job = replay
+    job.publish()
+    target = job.src if changed == 'source' else job.dest
+    replacement = target.with_suffix('.new')
+    replacement.write_bytes(_build_minimal_mp4(b'BBBB'))
+    os.utime(replacement, ns=(job.src.stat().st_mtime_ns,) * 2)
+    original_read = os.read
+    swapped = False
+
+    def swap(fd, size):
+        nonlocal swapped
+        data = original_read(fd, size)
+        if not swapped and os.path.samestat(os.fstat(fd), target.stat()):
+            replacement.replace(target)
+            swapped = True
+        return data
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'read', swap)
+        assert job.run() == 'pending'
+    assert swapped and job.report()['count'] == 0
+    assert job.run() == 'pending'
+    assert job.report()['count'] == 1
+    assert target.read_bytes() == _build_minimal_mp4(b'BBBB')
+    assert list_queue(db_path=job.db)[0]['attempts'] == 0
+
+
+def test_replay_rejects_matching_incomplete_mp4(replay):
+    job = replay
+    job.publish()
+    fragment = job.src.read_bytes()[:-1]
+    job.src.write_bytes(fragment)
+    job.dest.write_bytes(fragment)
+    assert job.run() == 'pending'
+    assert job.report()['count'] == 1
+    assert job.dest.read_bytes() == fragment
+
+
+@pytest.mark.parametrize('change', ['claim', 'mirror', 'generation', 'source', 'archive'])
+def test_replay_commit_rechecks_claim_and_files(replay, monkeypatch, change):
+    job = replay
+    complete = archive_queue.mark_copied
+    indexed = []
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', lambda path, _: indexed.append(path))
+
+    def race(*args, **kwargs):
+        if change == 'claim':
+            archive_queue.recover_archive_claims(job.db)
+            assert claim_next_for_worker('other', db_path=job.db)
+        elif change in ('mirror', 'generation'):
+            with sqlite3.connect(job.db) as db:
+                if change == 'mirror':
+                    db.execute("UPDATE pipeline_queue SET claimed_by='other'")
+                db.execute('UPDATE pipeline_queue SET claimed_at=99')
+        else:
+            target = job.src if change == 'source' else job.dest
+            target.write_bytes(_build_minimal_mp4(b'BBBB'))
+        return complete(*args, **kwargs)
+
+    monkeypatch.setattr(archive_queue, 'mark_copied', race)
+    assert job.run() == 'pending'
+    assert not indexed
+    with sqlite3.connect(job.db) as db:
+        if change == 'claim':
+            assert db.execute('SELECT claimed_by FROM archive_queue').fetchone() == ('other',)
+        elif change in ('mirror', 'generation'):
+            assert db.execute('SELECT status,claimed_at FROM pipeline_queue').fetchone() == ('in_progress', 99)
+        else:
+            assert db.execute('SELECT status,attempts FROM archive_queue').fetchone() == ('pending', 0)
+
+
+def test_replay_comparison_yields_and_restarts_changed_prefix(replay, monkeypatch):
+    from services import archive_versions
+
+    job = replay
+    job.src.write_bytes(_build_minimal_mp4(b'x' * 256))
+    job.publish()
+    state = archive_worker._CopyState()
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 95)
+    monkeypatch.setattr(archive_versions.time, 'monotonic', lambda: 0)
+    for _ in range(5):
+        assert job.run(state=state, time_budget_seconds=0.5) == 'pending'
+        assert state.pause_due == 0.5
+    before = job.dest.stat()
+    with job.dest.open('r+b') as out:
+        out.seek(50)
+        out.write(b'y')
+    os.utime(job.dest, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert job.run(state=state, time_budget_seconds=0.5) == 'pending'
+    assert job.run(state=state, time_budget_seconds=0.5) == 'pending'
+    assert job.report()['count'] == 1
+    assert list_queue(db_path=job.db)[0]['attempts'] == 0
+
+
+def test_replay_budget_resumes_match_and_indexes_once(replay, monkeypatch):
+    from services import archive_versions
+    from types import SimpleNamespace
+
+    job = replay
+    job.src.write_bytes(_build_minimal_mp4(b'x' * 256))
+    job.publish()
+    inode = job.dest.stat().st_ino
+    state = archive_worker._CopyState()
+    indexed = []
+    monkeypatch.setattr(archive_worker, '_enqueue_indexed', lambda path, _: indexed.append(path))
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 95)
+    monkeypatch.setattr(archive_versions, 'time', SimpleNamespace(monotonic=lambda: 0))
+    for _ in range(9):
+        assert job.run(state=state, time_budget_seconds=0.5) == 'pending'
+        assert not indexed and state.pause_due == 0.5
+    assert job.run(state=state, time_budget_seconds=0.5) == 'copied'
+    assert job.dest.stat().st_ino == inode and indexed == [str(job.dest)]
+    assert list_queue(db_path=job.db)[0]['attempts'] == 0
+
+
+@pytest.mark.skipif(not Path('/proc/self/io').exists(), reason='requires Linux process I/O counters')
+def test_ordinary_archive_reads_only_one_payload(replay):
+    job = replay
+    job.src.write_bytes(_build_minimal_mp4(b'x' * (8 << 20)))
+
+    def bytes_read():
+        return int(Path('/proc/self/io').read_text().splitlines()[0].split()[1])
+
+    before = bytes_read()
+    assert job.run() == 'copied'
+    read = bytes_read() - before
+    size = job.src.stat().st_size
+    assert size <= read < size + (1 << 20)
+    assert job.dest.read_bytes() == job.src.read_bytes()
+
+
+@pytest.mark.parametrize('offline', [True, False])
+def test_replay_header_read_failure_waits_for_return(replay, monkeypatch, offline):
+    from services import archive_opaque
+
+    job = replay
+    job.publish()
+    mount, = job.mounted
+    before = job.dest.stat()
+
+    def fail_read(*args):
+        if offline:
+            job.mounted.clear()
+        raise OSError(errno.EIO, 'header unavailable')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(archive_opaque, 'candidate', fail_read)
+        for _ in range(4):
+            job.mounted.add(mount)
+            assert job.run() == 'pending'
+            assert list_queue(db_path=job.db)[0]['attempts'] == 0
+    job.mounted.add(mount)
+    assert job.run() == 'copied'
+    assert job.dest.stat().st_ino == before.st_ino
+
+
+def test_replay_rotated_source_releases_turn_for_large_neighbor(replay, monkeypatch):
+    from types import SimpleNamespace
+    from services import archive_versions
+
+    job = replay
+    job.src.write_bytes(_build_minimal_mp4(b'a' * 256))
+    job.publish()
+    state = archive_worker._CopyState()
+    now = 0
+    stop = threading.Event()
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 10**10 + now)
+    monkeypatch.setattr(archive_worker, 'time', clock)
+    monkeypatch.setattr(archive_versions, 'time', clock)
+    monkeypatch.setattr(archive_worker, '_disk_fullness_pct', lambda _: 95)
+    monkeypatch.setattr(archive_worker, '_stop_event', stop)
+    monkeypatch.setattr(archive_worker, '_use_pipeline_reader_enabled', lambda: job.pipeline)
+    monkeypatch.setattr(archive_worker, '_read_config_or_defaults', lambda: (32, 3, 1, 0.1, 0, 1, 0.25, 0.5))
+    assert job.run(state=state, time_budget_seconds=0.5) == 'pending'
+    job.src.unlink()
+    neighbor = job.src.with_name('neighbor.mp4')
+    neighbor.write_bytes(_build_minimal_mp4(b'b' * 256))
+    dest = job.dest.with_name(neighbor.name)
+    dest.write_bytes(neighbor.read_bytes())
+    assert enqueue_for_archive(str(neighbor), db_path=job.db)
+
+    def wait(timeout):
+        nonlocal now
+        now += max(timeout, 1)
+        if now >= 60 or any(row['status'] == 'copied' for row in list_queue(db_path=job.db)):
+            stop.set()
+        return stop.is_set()
+
+    monkeypatch.setattr(stop, 'wait', wait)
+    monkeypatch.setattr(archive_worker, '_wait_with_wake', wait)
+    archive_worker._drain_queue(job.db, job.root, None, 'worker', state)
+    assert {Path(row['source_path']).name: row['status'] for row in list_queue(db_path=job.db)} == {
+        'front.mp4': 'pending', 'neighbor.mp4': 'copied',
+    }
+    assert job.dest.read_bytes() == _build_minimal_mp4(b'a' * 256)
+    assert dest.read_bytes() == neighbor.read_bytes()
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_replay_destination_io_error_keeps_job_protected(replay, monkeypatch, missing):
+    from services import archive_watchdog
+
+    job = replay
+    job.publish()
+    original = job.dest.read_bytes()
+    if missing:
+        job.src.unlink()
+    lstat = os.lstat
+
+    def unavailable(path, *args, **kwargs):
+        if path == str(job.dest):
+            raise OSError(errno.EIO, 'archive unavailable')
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'lstat', unavailable)
+        fault.setattr(archive_worker, '_is_recent_clips_priority', lambda _: True)
+        fault.setattr(archive_worker, '_clip_has_gps_signal', lambda _: False)
+        assert job.run() == 'pending'
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    assert archive_watchdog._run_retention_prune(job.root, job.db, 30)['deleted_count'] == 0
+    assert job.dest.read_bytes() == original
+    assert list_queue(db_path=job.db)[0]['attempts'] == 0
+    if missing:
+        assert job.run() == 'pending'
+        case, = job.report()['cases']
+        assert 'unverified' in case['reason']
+    else:
+        assert job.run() == 'copied'
