@@ -2549,3 +2549,78 @@ def test_full_archive_recovers_after_publication_before_queue_commit(
         assert sha256(protected.read_bytes()).digest() == digest
         for path in (dest, source):
             assert sha256(path.read_bytes()).digest() == sha256(clip).digest()
+
+
+@pytest.mark.parametrize('when', ['acquire', 'yield', 'remove'])
+def test_prune_keeps_equal_metadata_replacement(db, archive_root, monkeypatch, when):
+    from services import file_safety
+
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda _: _fake_usage(0))
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    first = _make_archive_mp4(archive_root, 'RecentClips/first.mp4', mtime=900)
+    path = Path(_make_archive_mp4(archive_root, 'RecentClips/next.mp4', mtime=1000))
+    replacement = path.with_suffix('.new')
+    replacement.write_bytes(b'Y' * path.stat().st_size)
+    os.utime(replacement, (1000, 1000))
+    acquire = task_coordinator.acquire_task
+    protected = file_safety.is_protected_file
+
+    def swap_before_slot(*args, **kwargs):
+        if replacement.exists() and (when == 'acquire' or (when == 'yield' and not os.path.exists(first))):
+            replacement.replace(path)
+        return acquire(*args, **kwargs)
+
+    def swap_at_guard(candidate):
+        if when == 'remove' and Path(candidate) == path:
+            replacement.replace(path)
+        return protected(candidate)
+
+    monkeypatch.setattr(task_coordinator, 'acquire_task', swap_before_slot)
+    monkeypatch.setattr(file_safety, 'is_protected_file', swap_at_guard)
+    summary = archive_watchdog._run_capacity_prune(archive_root, db)
+    assert not replacement.exists()
+    assert summary['capacity_deleted_count'] == 1
+    assert not os.path.exists(first)
+    assert path.read_bytes() == b'Y' * 100
+
+
+@pytest.mark.parametrize('failure', ['missing', 'schema', 'busy'])
+def test_prune_needs_conflict_state(db, archive_root, monkeypatch, failure):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    clip = Path(_make_archive_mp4(archive_root, 'RecentClips/old.mp4', mtime=1000))
+    with sqlite3.connect(db) as conn:
+        if failure == 'missing':
+            db += '.missing'
+        elif failure == 'schema':
+            conn.execute('DROP TABLE archive_decisions')
+        else:
+            conn.execute('BEGIN IMMEDIATE')
+        summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert (summary['deleted_count'], summary['freed_bytes']) == (0, 0)
+    assert clip.read_bytes() == b'X' * 100
+    if failure == 'missing':
+        assert not os.path.exists(db)
+
+
+def test_cleanup_serializes_unlink_with_reservation(db, archive_root, monkeypatch):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    clip = _make_archive_mp4(archive_root, 'SavedClips/front.mp4', mtime=1000)
+    remove = os.remove
+    blocked = []
+
+    def check_writer(path):
+        if path == clip:
+            with sqlite3.connect(db, timeout=0) as other:
+                try:
+                    other.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as error:
+                    blocked.append(error.sqlite_errorcode)
+        remove(path)
+
+    monkeypatch.setattr(os, 'remove', check_writer)
+    assert archive_watchdog._run_retention_prune(archive_root, db, 30)['deleted_count'] == 1
+    assert blocked == [sqlite3.SQLITE_BUSY]
+    with sqlite3.connect(db, timeout=0) as conn:
+        conn.execute('BEGIN IMMEDIATE')

@@ -979,3 +979,100 @@ def test_reserved_prune(historical_pair, monkeypatch):
     assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
     assert archive_watchdog._run_retention_prune(str(root), pair.db, 30)['deleted_count'] == 0
     assert pair.dest.read_bytes() == old
+
+
+@pytest.mark.parametrize('reserve_on_acquire', [1, 2], ids=['after_scan', 'during_yield'])
+def test_capacity_sees_new_reservation(historical_pair, monkeypatch, reserve_on_acquire):
+    from services import archive_conflicts, archive_watchdog, task_coordinator
+
+    pair = historical_pair
+    root = pair.dest.parents[2]
+    old = _build_minimal_mp4(b'distinct')
+    _existing_archive(pair, old)
+    os.utime(pair.dest, (1000, 1000))
+    other = root / 'SavedClips/other/front.mp4'
+    other.parent.mkdir()
+    other.write_bytes(pair.clip)
+    os.utime(other, (900, 900))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    monkeypatch.setattr(archive_watchdog, '_resolve_free_space_target_pct', lambda: 10)
+    monkeypatch.setattr(archive_watchdog, '_resolve_max_archive_size_gb', lambda: 0)
+    monkeypatch.setattr(archive_watchdog, '_safe_disk_usage',
+                        lambda _: SimpleNamespace(total=10**6, free=0))
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    acquire = task_coordinator.acquire_task
+    calls = 0
+
+    def reserve(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == reserve_on_acquire:
+            assert pair.process() == 'pending'
+            case, = _review(pair)['cases']
+            archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(task_coordinator, 'acquire_task', reserve)
+    result = archive_watchdog._run_capacity_prune(str(root), pair.db)
+    assert calls >= reserve_on_acquire
+    assert result['capacity_deleted_count'] == 1
+    assert result['capacity_freed_bytes'] == len(pair.clip)
+    assert not other.exists()
+    assert pair.dest.read_bytes() == old
+    archive_conflicts.run_next(pair.db, str(root), None)
+    assert {p.read_bytes() for p in root.rglob('*.clip')} == {old, pair.clip}
+
+
+def test_cleanup_during_interrupted_preservation(historical_pair, monkeypatch):
+    from hashlib import sha256
+    from services import archive_conflicts, archive_watchdog
+
+    pair = historical_pair
+    root = pair.dest.parents[2]
+    edit = _build_minimal_mp4(b'editview')
+    pair.paths[0].parent.mkdir(parents=True)
+    pair.paths[0].write_bytes(edit)
+    os.utime(pair.paths[0], (1000, 1000))
+    pair.mounted.add(pair.edit)
+    old = _build_minimal_mp4(b'distinct')
+    _existing_archive(pair, old)
+    os.utime(pair.dest, (1000, 1000))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+
+    def prune():
+        return archive_watchdog._run_retention_prune(str(root), pair.db, 30)['deleted_count']
+
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    assert prune() == 0
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute("""
+            CREATE TRIGGER cut BEFORE UPDATE OF result ON archive_decisions
+            BEGIN SELECT RAISE(ABORT, 'power cut'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match='power cut'):
+        archive_conflicts.run_next(pair.db, str(root), None)
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('DROP TRIGGER cut')
+
+    def outputs():
+        return {p: (p.stat().st_ino, sha256(p.read_bytes()).digest()) for p in root.rglob('*.clip')}
+
+    copies = outputs()
+    assert len(copies) == 3
+    assert {digest for _, digest in copies.values()} == {
+        sha256(data).digest() for data in (old, edit, pair.clip)}
+    for _ in range(2):
+        archive_queue.recover_archive_claims(pair.db)
+        assert prune() == 0
+        assert pair.dest.read_bytes() == old
+    for _ in range(2):
+        archive_conflicts.run_next(pair.db, str(root), None)
+        archive_queue.recover_archive_claims(pair.db)
+    assert _statuses(pair) == [('preserved', 0), ('preserved', 0)]
+    assert _review(pair)['count'] == 0
+    assert prune() == 1
+    assert not pair.dest.exists()
+    assert outputs() == copies
+    assert [p.read_bytes() for p in pair.paths] == [edit, pair.clip]

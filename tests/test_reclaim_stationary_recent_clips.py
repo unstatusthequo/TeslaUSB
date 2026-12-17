@@ -607,3 +607,34 @@ class TestReclaimSafetyGuards:
         assert result['deleted_count'] == 1, \
             "Symlinked archive_root must not silently no-op"
         assert not os.path.exists(real_path)
+
+
+def test_stationary_cleanup_keeps_open_review_and_skips_unknown_state(db, archive_root, monkeypatch):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    relative = 'RecentClips/event/front.mp4'
+    disputed = _make_archive_mp4(archive_root, relative, mtime=OLD_MTIME)
+    other = _make_archive_mp4(archive_root, 'RecentClips/other/front.mp4', mtime=OLD_MTIME)
+    _index(db, disputed)
+    _index(db, other)
+    with sqlite3.connect(db) as conn:
+        jobs = []
+        for mount in archive_queue.recording_mounts():
+            source = os.path.join(mount, 'TeslaCam', relative)
+            row = conn.execute("""
+                INSERT INTO archive_queue(source_path, priority, enqueued_at)
+                VALUES (?, 1, CURRENT_TIMESTAMP)
+            """, (source,))
+            jobs.append(dict(id=row.lastrowid, source_path=source))
+        archive_queue._record_review(conn, jobs, 'distinct bytes')
+
+    def reclaim():
+        return archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+
+    assert reclaim()['deleted_count'] == 1
+    assert os.path.exists(disputed)
+    assert not os.path.exists(other)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT file_path FROM indexed_files').fetchall() == [(disputed,)]
+        conn.execute('DROP TABLE archive_reviews')
+    assert reclaim()['deleted_count'] == 0
+    assert os.path.exists(disputed)
