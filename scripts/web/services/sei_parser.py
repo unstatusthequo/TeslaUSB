@@ -558,7 +558,7 @@ def extract_sei_messages(
             nal_size = struct.unpack('>I', data[cursor:cursor + 4])[0]
             cursor += 4
 
-            if nal_size < 1 or cursor + nal_size > len(data):
+            if nal_size < 1 or cursor + nal_size > end:
                 break
 
             # Extract NAL unit type (lower 5 bits of first byte)

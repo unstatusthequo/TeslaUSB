@@ -396,3 +396,25 @@ def test_receipt_space_recovery_and_concurrent_lock(sealed, monkeypatch, capsys)
     report = export(sealed, capsys)
     assert Path(report['path']).stat().st_ino == inode
     assert len(vault.status(sealed['id'])['evidence']['events']) == 2
+
+
+def test_sample_cannot_cross_scan_limit(archive, capsys, monkeypatch):
+    import test_sei_parser as sei
+    from services import sei_parser
+
+    build = sei._make_sei_nal
+    monkeypatch.setattr(sei, '_make_sei_nal', lambda data: build(data).replace(
+        b'\x42\x42\x42\x69', b'\x42' * 1024**2 + b'\x69', 1))
+    raw = sei.TestExtractSeiMessages()._make_synthetic_mp4([sei._make_sei_protobuf(speed=12)])
+    clip = archive / 'SavedClips/one/front.mp4'
+    clip.write_bytes(raw)
+    os.utime(clip, (1000, 1000))
+    assert next(sei_parser.extract_sei_messages(str(clip))).vehicle_speed_mps == 12
+    monkeypatch.setattr(sei_parser, '_decode_sei_nal', lambda _: pytest.fail('decoded beyond scan limit'))
+    assert not list(sei_parser.extract_sei_messages(str(clip), max_walk_bytes=1024**2))
+    paths = [EVENT + '/front.mp4']
+    sealed = vault.lock(vault.plan(paths)['id'], paths)
+    with zipfile.ZipFile(export(sealed, capsys, '--telemetry')['path']) as package:
+        item, = json.loads(package.read('manifest.json'))['items']
+        assert item['first_sample'] == {}
+        assert package.read(item['member']) == raw
