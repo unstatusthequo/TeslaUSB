@@ -227,12 +227,17 @@ def test_install_refuses_unknown_wifi_before_fetch(tmp_path, script):
     import os
     import shutil
 
-    shutil.copy(ROOT / script, tmp_path)
+    swap = tmp_path / "swap"
+    backup = tmp_path / "swap.old"
+    swap.write_text("legacy")
+    backup.write_text("backup")
+    source = (ROOT / script).read_text().replace("/var/swap", str(swap))
+    (tmp_path / script).write_text(source)
     services = tmp_path / "scripts/web/services"
     services.mkdir(parents=True)
     shutil.copy(policy.__file__, services)
     (tmp_path / ".git").mkdir()
-    for command in ["git", "curl", "nmcli", "systemctl", "apt-get"]:
+    for command in ["git", "curl", "nmcli", "systemctl", "apt-get", "swapoff", "swapon"]:
         path = tmp_path / command
         path.write_text("#!/bin/sh\ntouch attempted-" + command + "\nexit 1\n")
         path.chmod(0o755)
@@ -241,6 +246,8 @@ def test_install_refuses_unknown_wifi_before_fetch(tmp_path, script):
                             capture_output=True, timeout=5)
     assert result.returncode and "Transfer paused" in result.stderr
     assert (tmp_path / "attempted-nmcli").exists()
+    assert backup.read_text() == "backup"
+    assert swap.read_text() == "legacy"
     assert list(tmp_path.glob("attempted-*")) == [tmp_path / "attempted-nmcli"]
 
 
@@ -271,11 +278,47 @@ def test_wifi_credentials_use_settings_bus_not_argv(existing, monkeypatch, caplo
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(ValueError) as error:
         wifi_service.update_wifi_credentials(PRIVATE, password)
-    save = station.Update if existing else settings.AddConnection
-    profile = save.call_args.args[0]
+    station.Update.assert_not_called()
+    profile = settings.AddConnection.call_args.args[0]
+    assert profile["connection"]["uuid"] != HOME
+    assert profile["connection"]["autoconnect"] is False
     assert profile["802-11-wireless-security"] == {"key-mgmt": "wpa-psk", "psk": password}
     assert profile["802-11-wireless"]["ssid"] == PRIVATE.encode()
     assert password not in caplog.text + str(error.value) + repr(commands)
+
+
+@pytest.mark.parametrize("activated", [True, False])
+def test_same_ssid_needs_new_uuid_for_success(radio, monkeypatch, activated):
+    from unittest.mock import Mock
+
+    candidate = "44444444-4444-4444-8444-444444444444"
+    monkeypatch.setattr(wifi_service, "_save_station", lambda *_: candidate)
+    monkeypatch.setattr(wifi_service, "_save_wifi_status", lambda status: None)
+    monkeypatch.setattr(wifi_service, "get_current_wifi_connection",
+                        lambda: dict(connected=True, current_ssid=PRIVATE))
+    monkeypatch.setattr(wifi_service.time, "sleep", lambda _: None)
+    promote = Mock()
+    monkeypatch.setattr(wifi_service, "_promote_new_connection", promote)
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        if "up" in cmd and activated:
+            radio.active = candidate
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = wifi_service.update_wifi_credentials(PRIVATE, "synthetic-password")
+    assert result["success"] is activated
+    assert result["action"] == ("connected" if activated else "reverted")
+    up = next(cmd for cmd in commands if "up" in cmd)
+    assert up[up.index("up"):] == ["up", "uuid", candidate, "ifname", "wlan0"]
+    if activated:
+        promote.assert_called_once_with(candidate)
+        assert policy.current().kind == "restricted"
+    else:
+        promote.assert_not_called()
+        assert policy.current().uuid == HOME
 
 
 def test_preferred_auth_failure_backs_off_across_monitor_cycles(radio, monkeypatch):
@@ -344,7 +387,8 @@ def test_download_reaps_detached_child_on_signal(tmp_path, sig):
         assert not (tmp_path / "finished").exists()
 
 
-def test_budget_increase_and_one_missing_probe_do_not_abort(radio, monkeypatch):
+@pytest.mark.parametrize("miss", [1, 2])
+def test_budget_increase_and_one_missing_probe_do_not_abort(radio, monkeypatch, miss):
     class Transfer:
         attempts = 0
 
@@ -357,19 +401,39 @@ def test_budget_increase_and_one_missing_probe_do_not_abort(radio, monkeypatch):
         def kill(self):
             pytest.fail("A confirmed unchanged link should keep its reservation")
 
-    before = policy.Link("metered", PHONE, 100)
     radio.active = PHONE
+    policy.POLICY.write_text(json.dumps([dict(uuid=PHONE, metered=True, upload_bytes=100)]))
+    before = policy.reserve_upload(30, policy.require_upload())
     policy.POLICY.write_text(json.dumps([dict(uuid=PHONE, metered=True, upload_bytes=200)]))
     command = radio.command
     calls = 0
 
     def transient(*args, **kw):
         nonlocal calls
-        calls += 1
-        return None if calls == 1 else command(*args, **kw)
+        if args[-3:] == ("device", "show", "wlan0"):
+            calls += 1
+            if calls == miss:
+                return None
+        return command(*args, **kw)
 
     monkeypatch.setattr(radio, "command", transient)
     assert policy.communicate(Transfer(), before, 10) == ("done", "")
+    assert policy.status()["upload_bytes_remaining"] == 170
+
+
+@pytest.mark.parametrize("confirmation", [{}, {"GENERAL.STATE": "30 (disconnected)"}])
+def test_missing_or_changed_confirmation_never_grants_access(radio, monkeypatch, confirmation):
+    samples = 0
+    device = policy._device()
+
+    def sample():
+        nonlocal samples
+        samples += 1
+        return device if samples % 2 else confirmation
+
+    monkeypatch.setattr(policy, "_device", sample)
+    assert policy.current().kind == "restricted"
+    assert samples == (4 if not confirmation else 2)
 
 
 @pytest.mark.parametrize("valid", [True, False])
