@@ -1500,6 +1500,8 @@ def test_bad_credentials_do_not_disable_protection(cloud_cleanup, monkeypatch, f
     "cloud_archive: {provider: simulated, provider: ''}",
     "cloud_archive: {provider: simulated, delete_unsynced: false, delete_unsynced: true}",
     "cloud_archive: {<<: {provider: simulated, delete_unsynced: on}}",
+    "cloud_archive: {<<: {provider: simulated}, <<: {provider: ''}}",
+    "cloud_archive: {provider: simulated, <<: {delete_unsynced: false}, <<: {delete_unsynced: true}}",
     "cloud_archive: {provider: simulated, <<: {delete_unsynced: false, delete_unsynced: true}}",
 ])
 def test_uncertain_settings_keep_clip(cloud_cleanup, yaml_text):
