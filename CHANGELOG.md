@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Power loss recovery
+
+- [#42](https://github.com/unstatusthequo/TeslaUSB/issues/42) keeps unreadable cloud tracking data in place, retries interrupted uploads without resetting their counts and includes committed WAL data in migration and clock repair backups. Geodata changes and their schema version commit together.
+
+- Archive jobs record indexing work at completion and check missing copies against the original source identity. App deletions and retention retire the repair record first. Incomplete clips retain their retry counts across boots. Age pruning waits for verified time. Disk and load pauses tolerate clock changes.
+
+- Settings, access-point changes and legacy cleanup migration share a dedicated writer lock so web startup cannot block USB presentation during settings updates. They validate and sync private files before publication and retain the prior settings in `config.yaml.previous`.
+
+- USB migration leaves SD card archive overrides alone. Disabled archive overrides use the default retention period. The archive worker and settings page agree on whole-day values such as `180.0`. A quoted `"true"` can extend retention but cannot shorten it.
+
+- USB cleanup skips stale JSON and waits for verified settings. Age rules also require a synchronized clock. To enable an older YAML override at boot, review and save the rules in **Auto-Cleanup Settings**.
+
+- Boot cleanup verifies the writable camera mount and its backing image before scanning and again before deletion. The installed task normally skips cleanup because the car already has access. The legacy wrapper no longer mounts images for cleanup.
+
+- A repeated boot check or stability update retries the state directory sync without rewriting the counter or changing this boot’s recovery decision.
+
 ### Local status service
 
 - [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](readme.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.

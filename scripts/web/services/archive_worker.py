@@ -64,6 +64,7 @@ from __future__ import annotations
 import collections
 import errno
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -132,15 +133,8 @@ _RECENT_CLIPS_STABLE_WRITE_AGE_SECONDS = 90.0
 # (~30–360 MB SDIO per iteration). 10 defers × ~30 s backoff =
 # ~5 minutes — well past Tesla's 60 s segment-close window, so any
 # row still failing after that is genuinely broken, not still
-# being written. Reset on process restart (in-memory only — see
-# ``_moov_defer_counts`` below).
+# being written. The count survives restarts in archive_queue.
 _MOOV_DEFER_CAP = 10
-# Cap on the size of the per-source_path defer counter dict to prevent
-# unbounded memory growth across long-running drives. Tesla writes
-# ~hundreds of RecentClips per drive; over weeks the dict could
-# accumulate. When the LRU exceeds this size, the oldest entry is
-# evicted. 2048 × ~150 bytes/entry ≈ 300 KB — negligible on Pi Zero 2 W.
-_MOOV_DEFER_LRU_SIZE = 2048
 # task_coordinator wait when acquiring the archive slot. The archive
 # worker is a periodic priority task (per the task_coordinator
 # docstring) — it BLOCK-waits for a slot rather than yielding cyclically.
@@ -236,7 +230,7 @@ _state: Dict[str, Any] = {
     'last_load_pause_loadavg': None,
 }
 
-# Disk-space self-pause epoch (seconds). When set in the future, the
+# Disk-space self-pause deadline (monotonic seconds). When set in the future, the
 # worker loop idles instead of claiming new rows. Set when the disk
 # falls below the configured critical threshold during
 # :func:`process_one_claim`; cleared automatically once the deadline
@@ -247,7 +241,7 @@ _disk_space_pause_until: float = 0.0
 # config import order stays simple; tests monkeypatch this directly.
 _DEFAULT_DISK_SPACE_PAUSE_SECONDS: float = 300.0
 
-# Load-pause self-pause epoch (seconds). When set in the future, the
+# Load-pause self-pause deadline (monotonic seconds). When set in the future, the
 # worker loop is idling because 1-min loadavg crossed the configured
 # threshold (SDIO bus contention guard — see copilot-instructions.md).
 # Mirrors the disk-pause pattern so the status endpoint can show
@@ -773,44 +767,9 @@ class _CopyMoovIncomplete(OSError):
     drifts, and the row eventually transitions through
     ``mark_source_gone`` when the producer's stat() resolves None.
 
-    Backstop #2 (this is the safety net for the "stable+corrupt" case):
-    ``_process_one_file`` keeps a per-source_path defer count in
-    ``_moov_defer_counts``; after ``_MOOV_DEFER_CAP`` defers it falls
-    through to the regular ``mark_failed`` path so the row can
-    eventually dead_letter rather than re-amplifying SDIO IO forever.
+    Persist deferrals with claim release so repeated short boots also
+    reach the normal failure and dead-letter limits.
     """
-
-
-# Per-source_path counter for ``_CopyMoovIncomplete`` defers, used by
-# ``_process_one_file`` to enforce ``_MOOV_DEFER_CAP``. OrderedDict
-# acts as a simple LRU: when an entry is read, it's moved to the end;
-# when ``len`` exceeds ``_MOOV_DEFER_LRU_SIZE`` the oldest entry is
-# popped. In-memory only — restarts reset the counter, which is the
-# desired behavior (a process restart is itself a recovery event).
-# Module-level so the singleton archive worker thread can read/mutate
-# without lock contention; not safe for use from multiple threads.
-_moov_defer_counts: 'collections.OrderedDict[str, int]' = collections.OrderedDict()
-
-
-def _bump_moov_defer_count(source_path: str) -> int:
-    """Increment and return the moov-incomplete defer count for
-    ``source_path``. Maintains LRU eviction of ``_moov_defer_counts``
-    so the dict can't grow unbounded across long-running drives.
-    """
-    count = _moov_defer_counts.get(source_path, 0) + 1
-    _moov_defer_counts[source_path] = count
-    _moov_defer_counts.move_to_end(source_path)
-    while len(_moov_defer_counts) > _MOOV_DEFER_LRU_SIZE:
-        _moov_defer_counts.popitem(last=False)
-    return count
-
-
-def _reset_moov_defer_count(source_path: str) -> None:
-    """Drop the per-path moov-defer counter (called on a successful
-    copy or a transition to a terminal status). Best-effort — no-op
-    if the path isn't tracked.
-    """
-    _moov_defer_counts.pop(source_path, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1241,34 +1200,13 @@ def _write_dead_letter_sidecar(archive_root: str,
 
 
 def _enqueue_indexed(dest_path: str, db_path: str) -> None:
-    """Enqueue the archived dest into indexing_queue.
-
-    Looked up at call time (not import time) so tests can monkeypatch
-    ``indexing_queue_service.enqueue_for_indexing`` cleanly. Failure
-    here doesn't roll back the archive — the indexer's boot catch-up
-    scan will pick the file up later anyway.
-
-    Phase 3c.1 (#100): the indexing queue API moved to
-    ``services.indexing_queue_service``. Tests that previously
-    monkey-patched ``mapping_service.enqueue_for_indexing`` should
-    target the new module instead.
-    """
+    """Mirror the indexing job already committed with archive completion."""
     try:
-        from services import indexing_queue_service as queue_svc
-        if hasattr(queue_svc, 'enqueue_for_indexing'):
-            # queue_svc.enqueue_for_indexing is positional
-            # (db_path, file_path) — keep the call site aligned.
-            queue_svc.enqueue_for_indexing(
-                db_path, dest_path, source='archive',
-            )
-        elif hasattr(queue_svc, 'enqueue_many_for_indexing'):
-            queue_svc.enqueue_many_for_indexing(
-                db_path, [(dest_path, None)], source='archive',
-            )
-        else:
-            logger.warning(
-                "indexing_queue_service has no enqueue API; skipping",
-            )
+        from services import indexing_queue_service as queue
+        queue._dual_write_pipeline_indexing(
+            db_path, dest_path, queue.canonical_key(dest_path),
+            queue.priority_for_path(dest_path), 'archive',
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning(
             "enqueue_for_indexing failed for %s: %s", dest_path, e,
@@ -1584,9 +1522,10 @@ def get_disk_pause_state() -> Dict[str, Any]:
     """
     warn_mb, crit_mb = _resolve_disk_thresholds_mb()
     with _state_lock:
+        remaining = _disk_space_pause_until - time.monotonic()
         return {
-            'paused_until_epoch': float(_disk_space_pause_until),
-            'is_paused_now': _disk_space_pause_until > time.time(),
+            'paused_until_epoch': time.time() + remaining if remaining > 0 else 0.0,
+            'is_paused_now': remaining > 0,
             'last_pause_at': _state.get('last_disk_pause_at'),
             'last_free_mb': _state.get('last_disk_pause_free_mb'),
             'last_total_mb': _state.get('last_disk_pause_total_mb'),
@@ -1615,9 +1554,10 @@ def get_load_pause_state() -> Dict[str, Any]:
     except Exception:  # noqa: BLE001
         threshold = float(_LOAD_PAUSE_THRESHOLD)
     with _state_lock:
+        remaining = _load_pause_until - time.monotonic()
         return {
-            'paused_until_epoch': float(_load_pause_until),
-            'is_paused_now': _load_pause_until > time.time(),
+            'paused_until_epoch': time.time() + remaining if remaining > 0 else 0.0,
+            'is_paused_now': remaining > 0,
             'last_pause_at': _state.get('last_load_pause_at'),
             'last_loadavg': _state.get('last_load_pause_loadavg'),
             'threshold': threshold,
@@ -2451,6 +2391,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     outcome = _check_recording_source(row, source_path, dest_path, db_path, state, missing=st is None)
     if outcome:
         return outcome
+    if row.get('recovery_stamp') and tuple(json.loads(row['recovery_stamp'])) != _stamp(st):
+        return _defer_claim(row, db_path, state, 'source changed after archive completion')
     age = now_fn() - st.st_mtime
     expected_size = row.get('expected_size')
     expected_mtime = row.get('expected_mtime')
@@ -2580,7 +2522,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         else:
             archive_queue.release_mount_claim(row, db_path=db_path)
         _disk_space_pause_until = (
-            now_fn() + _resolve_disk_space_pause_seconds()
+            time.monotonic() + _resolve_disk_space_pause_seconds()
         )
         try:
             usage = shutil.disk_usage(archive_root)
@@ -2693,7 +2635,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # rotates RecentClips slots, the producer's stat() resolves
         # to a different size/mtime, and the row reaches
         # ``mark_source_gone`` when the file finally vanishes.
-        defer_count = _bump_moov_defer_count(job_path)
+        defer_count = (row.get('incomplete_defers') or 0) + 1
         if defer_count > _MOOV_DEFER_CAP:
             # Backstop for the rare "stable + corrupt" case (bad SD
             # block, Tesla crashed mid-segment then never rotated):
@@ -2709,7 +2651,6 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                 "being written: %r",
                 source_path, defer_count, _MOOV_DEFER_CAP, e,
             )
-            _reset_moov_defer_count(job_path)
             new_status = archive_queue.mark_failed(
                 row_id,
                 f"copy: moov-incomplete after {defer_count} defers: {e!r}",
@@ -2739,9 +2680,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         )
         st = _safe_stat(source_path)
         if st is None:
-            _reset_moov_defer_count(job_path)
             return _check_recording_source(row, source_path, dest_path, db_path, state, missing=True)
-        archive_queue.release_mount_claim(row, db_path=db_path, observed=None if pair else st)
+        archive_queue.release_mount_claim(row, db_path=db_path, observed=None if pair else st, incomplete=True)
         return 'pending'
     except (OSError, shutil.Error) as e:
         if _drive_unavailable(source_path):
@@ -2765,10 +2705,6 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             _write_dead_letter_sidecar(archive_root, row_for_sidecar)
         return new_status
 
-    # Success — mark copied AND enqueue into the indexer queue.
-    # Drop any moov-defer counter for this source so a row that
-    # recovered after N < cap defers doesn't leave stale state behind.
-    _reset_moov_defer_count(job_path)
     if pair:
         try:
             if not pair.current_matches:
@@ -2787,6 +2723,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         try:
             committed = archive_queue.mark_copied(
                 row_id, dest_path, db_path=db_path, claim=row, still_verified=unchanged,
+                source_stamp=_stamp(st) if source_path == job_path else None,
             )
         except (OSError, sqlite3.Error):
             committed = False
@@ -3185,7 +3122,8 @@ def _claim_via_pipeline_reader(
         # what the DB actually persisted).
         adapted['pipeline_claimed_by'] = pipeline_row['claimed_by']
         adapted['pipeline_claimed_at'] = pipeline_row['claimed_at']
-        adapted['opaque_seen'] = legacy_row.get('opaque_seen')
+        for field in ('opaque_seen', 'incomplete_defers', 'recovery_stamp'):
+            adapted[field] = legacy_row.get(field)
         adapted['claimed_at'] = legacy_row.get('claimed_at')
         adapted['claimed_by'] = legacy_row.get('claimed_by')
     return adapted
@@ -3231,6 +3169,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
     from services import archive_conflicts, archive_versions
     review = archive_versions.Preservation(chunk_size=chunk_size, pause=chunk_pause_seconds,
                                            load=load_pause_threshold, budget=time_budget_seconds)
+    repair_at = time.monotonic() + 60
     retry_at: Optional[float] = None
     retry: Optional[str] = None
     while not _stop_event.is_set():
@@ -3278,8 +3217,8 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                 # epoch the current pause window expires; if it's
                 # already in the future we're still inside the same
                 # window and stay quiet.
-                already_paused = _load_pause_until > time.time()
-                _load_pause_until = time.time() + load_pause_seconds
+                already_paused = _load_pause_until > time.monotonic()
+                _load_pause_until = time.monotonic() + load_pause_seconds
                 if not already_paused:
                     # Pin ``last_pause_at`` to the moment the pause
                     # actually started — within a sustained pause
@@ -3303,7 +3242,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
                 if _stop_event.wait(timeout=load_pause_seconds):
                     break
                 continue
-            elif _load_pause_until > 0 and _load_pause_until <= time.time():
+            elif _load_pause_until > 0 and _load_pause_until <= time.monotonic():
                 # Trailing edge: log once when we leave the pause
                 # window so the user can see "back to normal".
                 logger.info(
@@ -3317,9 +3256,9 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         # ``_disk_space_pause_until`` when free space crosses the
         # critical threshold; the loop idles here until the deadline
         # passes (the watchdog tick will then re-evaluate).
-        if _disk_space_pause_until > time.time():
+        if _disk_space_pause_until > time.monotonic():
             _idle_event.set()
-            remaining = _disk_space_pause_until - time.time()
+            remaining = _disk_space_pause_until - time.monotonic()
             _wait_with_wake(min(remaining, idle_sleep))
             continue
 
@@ -3509,6 +3448,12 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
         elif row is None:
             if not state.deferred:
                 _set_state(last_drained_at=time.time())
+                if time.monotonic() >= repair_at:
+                    try:
+                        archive_queue.repair_missing_batch(db_path)
+                    except sqlite3.Error as error:
+                        logger.warning("Archive repair deferred: %s", error)
+                    repair_at = time.monotonic() + 60
             _wait_with_wake(idle_sleep)
         else:
             # Inter-file pause. Don't honor wake() here — we just

@@ -227,7 +227,7 @@ class TestPruneNowEndpoint:
         assert body['started'] is False
 
     def test_runs_synchronously_and_returns_summary(
-        self, client, db, archive_root, monkeypatch,
+        self, client, db, archive_root, monkeypatch, synchronized_clock,
     ):
         # Plant an old mp4 we expect the prune to delete.
         old_mtime = time.time() - (40 * 86400)

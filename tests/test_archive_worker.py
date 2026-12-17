@@ -4505,16 +4505,6 @@ class TestMoovIncompleteDefer:
     first attempted the copy.
     """
 
-    @pytest.fixture(autouse=True)
-    def _reset_moov_defer_counts(self):
-        # Module-level OrderedDict is shared across tests in this class;
-        # reset before each test so per-source_path counts don't leak
-        # between tests (would otherwise trip the cap test or pollute
-        # the "5 defers" assertion in the no-bump test).
-        archive_worker._moov_defer_counts.clear()
-        yield
-        archive_worker._moov_defer_counts.clear()
-
     def test_copy_moov_incomplete_is_distinct_oserror_subclass(self):
         # Production code in ``process_one_claim`` dispatches on the
         # exception type. Subclassing ``OSError`` keeps backward
@@ -4784,11 +4774,8 @@ class TestMoovIncompleteDefer:
         )
         # Counter resets on escalation so the "next" pick (after the
         # mark_failed-to-pending transition) starts fresh.
-        assert clip not in archive_worker._moov_defer_counts, (
-            "counter must reset on cap escalation — otherwise the "
-            "first re-attempt after a mark_failed would immediately "
-            "re-escalate, defeating the regular retry path"
-        )
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('SELECT incomplete_defers FROM archive_queue').fetchone() == (0,)
 
     def test_moov_defer_count_resets_on_successful_copy(
             self, db, archive_root, teslacam_root, make_clip,
@@ -4813,7 +4800,8 @@ class TestMoovIncompleteDefer:
             chunk_size=4096, max_attempts=3,
         )
         assert outcome == 'pending'
-        assert archive_worker._moov_defer_counts.get(clip) == 1
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('SELECT incomplete_defers FROM archive_queue').fetchone() == (1,)
         # Swap in a complete MP4 (uses the same _build_minimal_mp4
         # helper that make_clip uses by default).
         good_mp4 = _build_minimal_mp4()
@@ -4832,39 +4820,8 @@ class TestMoovIncompleteDefer:
         assert outcome == 'copied', (
             f"second pick should have succeeded, got {outcome!r}"
         )
-        assert clip not in archive_worker._moov_defer_counts, (
-            "successful copy must drop the counter for source_path"
-        )
-
-    def test_moov_defer_lru_evicts_oldest_when_full(self):
-        # Direct unit test of _bump_moov_defer_count's LRU semantics:
-        # past _MOOV_DEFER_LRU_SIZE entries, oldest-by-insertion-order
-        # gets evicted on next add.
-        original_size = archive_worker._MOOV_DEFER_LRU_SIZE
-        try:
-            # Use a tiny size for fast, deterministic test.
-            archive_worker._MOOV_DEFER_LRU_SIZE = 3
-            archive_worker._moov_defer_counts.clear()
-            archive_worker._bump_moov_defer_count('/path/a')
-            archive_worker._bump_moov_defer_count('/path/b')
-            archive_worker._bump_moov_defer_count('/path/c')
-            assert len(archive_worker._moov_defer_counts) == 3
-            # Adding a 4th evicts /path/a (oldest).
-            archive_worker._bump_moov_defer_count('/path/d')
-            assert len(archive_worker._moov_defer_counts) == 3
-            assert '/path/a' not in archive_worker._moov_defer_counts
-            assert '/path/b' in archive_worker._moov_defer_counts
-            assert '/path/c' in archive_worker._moov_defer_counts
-            assert '/path/d' in archive_worker._moov_defer_counts
-            # Re-touching /path/b moves it to the end (most-recently-used).
-            archive_worker._bump_moov_defer_count('/path/b')
-            archive_worker._bump_moov_defer_count('/path/e')
-            # /path/c is now the oldest and should be evicted.
-            assert '/path/c' not in archive_worker._moov_defer_counts
-            assert '/path/b' in archive_worker._moov_defer_counts
-        finally:
-            archive_worker._MOOV_DEFER_LRU_SIZE = original_size
-            archive_worker._moov_defer_counts.clear()
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('SELECT incomplete_defers FROM archive_queue').fetchone() == (0,)
 
 
 @pytest.fixture(params=['legacy', 'pipeline'])
@@ -5163,6 +5120,7 @@ def test_replay_rotated_source_releases_turn_for_large_neighbor(replay, monkeypa
 
 
 @pytest.mark.parametrize('missing', [True, False])
+@pytest.mark.usefixtures("synchronized_clock")
 def test_replay_destination_io_error_keeps_job_protected(replay, monkeypatch, missing):
     from services import archive_watchdog
 

@@ -670,6 +670,7 @@ def test_stationary_cleanup_cannot_follow_recent_into_recovered(db, archive_root
 
 
 @pytest.mark.parametrize('cleanup', ['stationary', 'age'])
+@pytest.mark.usefixtures("synchronized_clock")
 def test_replacement_during_yield_survives_cleanup(db, archive_root, monkeypatch, cleanup):
     from pathlib import Path
 

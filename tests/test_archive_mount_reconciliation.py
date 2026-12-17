@@ -956,6 +956,7 @@ def test_opaque_aliases_require_conflict_review(historical_pair):
         assert conn.execute("SELECT COUNT(*) FROM archive_reviews").fetchone()[0] == 1
 
 
+@pytest.mark.usefixtures("synchronized_clock")
 def test_reserved_prune(historical_pair, monkeypatch):
     from hashlib import sha256
     from services import archive_conflicts, archive_watchdog
@@ -1023,6 +1024,7 @@ def test_capacity_sees_new_reservation(historical_pair, monkeypatch, reserve_on_
     assert {p.read_bytes() for p in root.rglob('*.clip')} == {old, pair.clip}
 
 
+@pytest.mark.usefixtures("synchronized_clock")
 def test_cleanup_during_interrupted_preservation(historical_pair, monkeypatch):
     from hashlib import sha256
     from services import archive_conflicts, archive_watchdog
@@ -1126,6 +1128,7 @@ def test_critical_cleanup_after_preservation_runs_out_of_space(historical_pair, 
     assert {p.read_bytes() for p in root.rglob('*.clip')} == {old, pair.clip}
 
 
+@pytest.mark.usefixtures("synchronized_clock")
 def test_single_replay_review_survives_low_space_and_another_cut(replay, monkeypatch):
     from hashlib import sha256
     from services import archive_conflicts, archive_watchdog

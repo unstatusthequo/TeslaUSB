@@ -392,6 +392,9 @@ def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, p
     replace = os.replace
 
     def interrupt(src, dest):
+        if Path(dest) == config.with_suffix('.yaml.previous'):
+            return replace(src, dest)
+        assert Path(dest) == config
         if published:
             replace(src, dest)
         raise SystemExit('power cut')
@@ -406,6 +409,7 @@ def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, p
         fault.setattr(config_updater.os, 'replace', interrupt)
         with pytest.raises(SystemExit, match='power cut'):
             config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
+    assert 'boot_fsck_enabled: true' in config.with_suffix('.yaml.previous').read_text()
     assert boot_settings() == ('false test.img' if published else 'true test.img')
     config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
     assert boot_settings() == 'false test.img'

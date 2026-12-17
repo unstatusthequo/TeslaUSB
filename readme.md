@@ -160,6 +160,10 @@ Clips you add to TeslaCam in Edit Mode keep one archive job when you return to P
 
 A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. The worker publishes a complete, validated copy only at an empty destination. Keep the archive on a Linux filesystem that supports hard links and directory sync, such as ext4. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists and the destination is empty.
 
+Archive completion and the indexing job commit together. The worker checks up to 64 completed jobs at startup and another batch each idle minute. It can recopy a missing destination for a new single-source job when the mounted source still matches the saved device, inode, size and timestamps. Older jobs, copies made through a different mount and disputed versions need manual review. Use TeslaUSB to delete archived clips. It records the deletion before unlinking. Removing a file outside TeslaUSB can trigger a new copy.
+
+Incomplete MP4 deferrals count across restarts. Age-based cleanup waits for clock synchronization if the current boot record is missing, invalid, or reports unverified time. A clock jump of more than five seconds during a scan stops that pass. Capacity limits still apply. Disk and load pauses use elapsed time even if the wall clock changes.
+
 At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.
 
 | What you see | What to check |
@@ -387,7 +391,23 @@ See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for syn
 3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
+**USB cleanup normally skips the installed boot sequence.** TeslaUSB presents the camera image to the car first. The deferred cleanup task leaves exported images and read-only mounts alone. It never mounts or remounts an image to delete files. To run cleanup yourself, switch to Edit mode when parked and review **Preview Cleanup**.
+
+Automatic cleanup requires the configured camera image to be mounted exclusively at `part1` with write access and the USB gadget removed. The task checks the mount and image again after scanning. If it cannot verify either, it keeps the clips and reports the reason in `boot_cleanup.log`. USB presentation continues.
+
+**To set automatic cleanup rules**, open **Auto-Cleanup Settings** and select **Configure Auto-Cleanup**. For each folder, choose **Run cleanup on boot** and the age, size or count rules you want. Select **Save Settings**. Check **Preview Cleanup** before relying on a rule. Manual previews can include folders with boot cleanup off.
+
+Older YAML overrides lack the separate age checkbox. Review and save those rules again to enable boot cleanup. A fresh migration preserves explicit switches from `cleanup_config.json` in `cleanup.usb_rules`. A disabled or missing folder override in `cleanup.policies`, a different retention period or an unfinished migration blocks automatic USB cleanup for the affected folders. The boot task skips age rules until the clock is synchronized. Size and count limits can still apply. USB migration ignores archive rows. For SD card retention, set an enabled **ArchivedClips** override in **Storage & Retention**. A disabled row uses the default period.
+
+The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explicit YAML boolean `enabled: true` can shorten the default period. For older settings with a quoted switch such as `"true"`, the worker and settings page use the longer of the override and the default. Review the displayed period before saving. An invalid enabled period pauses age cleanup until corrected. Space limits still apply.
+
+**If a settings update fails**, check free space and reread `config.yaml`. A directory sync error can leave the complete new file visible. Settings writers coordinate through `.config.yaml.lock`. Leave that file in place between updates. The previous validated settings are in `config.yaml.previous`. Protect this file like the live configuration. Compare both offline before restoring anything, especially cloud retention settings. Cleanup migration keeps the old JSON until Python and `yq` agree on the published policies. If `cleanup_config.json.migrated` already exists, migration keeps it and tries numbered backups through `.migrated.9`. If all names are occupied, the JSON stays in place and USB cleanup waits.
+
+**If database recovery stops**, check free space and competing writers first. Cloud tracking leaves an unreadable database in place. Preserve the database and its adjacent `-wal` and `-shm` files together while offline. Retry after resolving storage errors. Older geodata upgrades need room for a verified snapshot and the migration itself.
+
 **If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. The third unresolved startup in ten minutes skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
+
+If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 
 After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
 

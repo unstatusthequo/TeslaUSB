@@ -48,6 +48,8 @@ from typing import Any, Dict, Optional
 import yaml
 from flask import Blueprint, jsonify, request
 
+from helpers.archive_retention import live_default, override_days
+
 logger = logging.getLogger(__name__)
 
 storage_retention_bp = Blueprint(
@@ -96,7 +98,7 @@ def _coerce_int(value: Any, default: int, lo: int, hi: int) -> int:
         return default
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if n < lo:
         return lo
@@ -153,6 +155,12 @@ def _resolve_cleanup_block(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, An
                     hi=RETENTION_DAYS_MAX,
                 ),
             }
+    if 'ArchivedClips' in sanitized_policies:
+        days = override_days(policies_raw, live_default(cfg))
+        row = sanitized_policies['ArchivedClips']
+        row['enabled'] = days is not None and days > 0
+        if row['enabled']:
+            row['retention_days'] = days
     # Allow 0 for default_retention_days (means "inherit from legacy") so
     # we don't shadow the resolver chain on a fresh git pull.
     raw_default = raw.get('default_retention_days')
@@ -252,23 +260,17 @@ def api_cleanup_status():
     cleanup = _resolve_cleanup_block(cfg)
     status = _watchdog_status()
     retention_block = status.get('retention') if isinstance(status.get('retention'), dict) else {}
-    # Resolve the days the watchdog will actually use. Prefer the
-    # watchdog's most recent value (always reflects the resolver chain
-    # for the live install). Fall back to calling the resolver directly
-    # if the watchdog hasn't been initialized yet — this matters when
-    # cleanup.default_retention_days==0 ("inherit from legacy") and we
-    # need the UI to show what would resolve.
-    resolved_days = retention_block.get('retention_days')
-    if not resolved_days:
-        try:
-            from services import archive_watchdog
-            resolved_days = int(archive_watchdog._resolve_retention_days())
-        except Exception:  # noqa: BLE001
-            resolved_days = cleanup['default_retention_days'] or 30
+    # The last run can predate a change to the archive policy.
+    try:
+        from services import archive_watchdog
+        resolved_days = archive_watchdog._resolve_retention_days()
+    except Exception:
+        logger.exception("Cannot verify the current archive period")
+        resolved_days = 0
     return jsonify({
         'success': True,
         'config': cleanup,
-        'resolved_retention_days': int(resolved_days or 30),
+        'resolved_retention_days': resolved_days,
         'last_run': {
             'at': retention_block.get('last_prune_at'),
             'deleted_count': retention_block.get('last_prune_deleted'),
