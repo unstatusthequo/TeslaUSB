@@ -503,7 +503,7 @@ install_official_rclone
     assert binary.read_text() == ("verified" if valid else "previous")
 
 
-@pytest.mark.parametrize("outcome", ["stale", "disconnect", "switch", "bounce"])
+@pytest.mark.parametrize("outcome", ["stale", "disconnect", "switch", "bounce", "drop", "stale_open", "open"])
 def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch, outcome):
     from unittest.mock import Mock
 
@@ -512,6 +512,11 @@ def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch
         dict(name="stale", uuid=PHONE, ssid=PRIVATE, active=False),
         dict(name="open", uuid=OPEN, ssid=PRIVATE, active=False),
     ]
+    if outcome in ("stale_open", "open"):
+        radio.active = OPEN
+        if outcome == "open":
+            saved[0]["active"] = False
+            saved[2]["active"] = True
     monkeypatch.setattr(wifi_service, "get_saved_networks", lambda: saved)
     monkeypatch.setattr(wifi_service, "get_current_wifi_connection",
                         lambda: dict(connected=bool(radio.active), current_ssid=PRIVATE))
@@ -523,7 +528,10 @@ def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch
     def run(cmd, **kwargs):
         if "up" in cmd:
             changes.append(cmd[cmd.index("up"):])
-            radio.active = dict(stale=HOME, switch=PHONE, disconnect=None, bounce=PHONE)[outcome]
+            if HOME in cmd:
+                radio.active = HOME if outcome == "drop" else None
+            else:
+                radio.active = dict(stale=HOME, switch=PHONE, disconnect=None, bounce=PHONE, drop=PHONE)[outcome]
         if "delete" in cmd:
             changes.append(cmd[cmd.index("delete"):])
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -532,15 +540,19 @@ def test_forget_active_profile_requires_confirmed_replacement(radio, monkeypatch
 
     def probe(*args, **kwargs):
         result = command(*args, **kwargs)
-        if outcome == "bounce" and radio.active == PHONE and "device" in args:
-            radio.active = HOME
+        if outcome in ("bounce", "drop") and radio.active == PHONE and "device" in args:
+            radio.active = HOME if outcome == "bounce" else None
         return result
 
     monkeypatch.setattr(radio, "command", probe)
     monkeypatch.setattr(subprocess, "run", run)
     result = wifi_service.forget_network("working")
     assert result["success"] == (outcome == "switch")
-    expected = [["up", "uuid", PHONE, "ifname", "wlan0"]]
+    expected = [] if outcome in ("stale_open", "open") else [["up", "uuid", PHONE, "ifname", "wlan0"]]
+    if outcome in ("disconnect", "drop"):
+        expected.append(["up", "uuid", HOME, "ifname", "wlan0"])
+    if outcome == "drop":
+        assert radio.active == HOME
     if outcome == "switch":
         expected.append(["delete", "uuid", HOME])
     assert changes == expected
@@ -566,23 +578,27 @@ def test_saved_profiles_with_duplicate_names_are_not_deleted(radio, monkeypatch)
     assert all("delete" not in cmd for cmd in commands)
 
 
-@pytest.mark.parametrize("failure", ["gate", "download", "swap", "session", "cleanup", "none"])
+@pytest.mark.parametrize("failure", [
+    "gate", "download", "swap", "session", "cleanup", "official", "fallback", "none",
+])
 def test_setup_interrupted_package_preparation_restores_workers(tmp_path, failure):
     source = (ROOT / "setup_usb.sh").read_text()
     helpers = source[source.index("apt_update_safe()"):source.index("cleanup_old_services()")]
-    main = source[source.index("# Legacy units"):source.index("# Verify a complete download")]
+    main = source[source.index("# Legacy units"):source.index("# Ensure hostapd/dnsmasq")]
     main = main.replace("/etc/systemd/system", str(tmp_path))
     helpers = helpers.replace("/var/lib/apt/lists", str(tmp_path / "lists"))
     fixture = """
 set -euo pipefail
 failure=$1
+mkdir stage
+export TMPDIR=$PWD/stage
 SCRIPT_DIR=$PWD GADGET_DIR=tmp MNT_DIR=tmp TARGET_USER=test POLICY=policy
 REQUIRED_PACKAGES=(missing)
 systemctl() {
     echo "$*" >> units
     case "$1" in
         is-active) case "${!#}" in
-            gadget_web.service|chime_scheduler.timer|cups-browsed.service|smbd) return 0 ;;
+            gadget_web.service|chime_scheduler.timer|chime_scheduler.service|cups-browsed.service|smbd) return 0 ;;
             teslausb-session.service) test -e ready ;;
             *) return 3 ;;
         esac ;;
@@ -592,11 +608,18 @@ systemctl() {
 }
 python3() { [ "$failure" != gate ] && [ ! -e interrupted ]; }
 download() {
+    if [ "$1" = curl ]; then
+        if [ "$failure" = official ]; then touch "$SCRIPT_DIR/interrupted"; kill -HUP "$$"; fi
+        return 1
+    fi
     if [ "$failure" = download ] || [ "$failure" = cleanup ]; then touch interrupted; return 1; fi
 }
-dpkg() { return 1; }
+dpkg() { if [ "$1" = --print-architecture ]; then echo arm64; else return 1; fi; }
 apt-get() { :; }
-install_packages() { :; }
+rclone() { echo "rclone v1.50.0"; }
+install_packages() {
+    if [ "$1" = rclone ] && [ "$failure" = fallback ]; then touch interrupted; kill -HUP "$$"; fi
+}
 sed() { :; }
 enable_install_swap() { [ "$failure" != swap ]; }
 disable_install_swap() { touch cleaned; [ "$failure" != cleanup ]; }
@@ -606,8 +629,12 @@ disable_install_swap() { touch cleaned; [ "$failure" != cleanup ]; }
     assert (result.returncode == 0) == (failure == "none"), result.stderr
     units = (tmp_path / "units").read_text().splitlines()
     assert not (tmp_path / "unsafe").exists()
+    assert "start chime_scheduler.service" not in units
+    assert not list((tmp_path / "stage").iterdir())
+    if failure in ("official", "fallback"):
+        assert (tmp_path / "interrupted").exists()
     for unit in ("gadget_web.service", "chime_scheduler.timer"):
-        if failure in ("gate", "download", "swap", "cleanup") and f"stop {unit}" in units:
+        if failure not in ("session", "none") and f"stop {unit}" in units:
             assert units.index("enable --now teslausb-session.service") < units.index(f"start {unit}")
         else:
             assert f"start {unit}" not in units
