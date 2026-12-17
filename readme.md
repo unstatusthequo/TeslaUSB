@@ -297,6 +297,10 @@ Opening or refreshing a review never queues work. Compare the job IDs, recorded 
 
 Refresh **Recent activity** to check the outcome, including after a lost connection. The worker resumes an interrupted request if its evidence still matches. After a remount or file change, review the current files again. If space runs out, back up important footage elsewhere before freeing space. Retry after the cause clears. The worker verifies existing protected copies before reuse.
 
+Age limits, space pressure and **Reclaim stationary RecentClips** leave the disputed archive file in place while a review or decision is pending. This protection applies even when you allow deletion of unsynced clips. Cleanup can still remove eligible files with the same name in other events.
+
+If cleanup cannot check the conflict records, it skips the file. A partial preservation or an interrupted request keeps the original protected. Once the worker records a resolution for both jobs, normal retention applies to the original again. Protected copies and recovered partials stay outside cleanup.
+
 Protected files use the `.clip` extension and keep their original bytes. Copy them off the card and use the original extension to inspect a copy. These files stay outside automatic video cleanup and still consume space. Preservation needs an existing archive directory on Linux with procfs, anonymous temporary files and hard links, as on a typical ext4 installation. Unsupported storage leaves the jobs pending.
 
 ## Set up a spare card
