@@ -1496,6 +1496,7 @@ def test_bad_credentials_do_not_disable_protection(cloud_cleanup, monkeypatch, f
     "cloud_archive: {provider: null}", "cloud_archive: {provider: ' '}",
     "cloud_archive: {provider: simulated, delete_unsynced: 'true'}",
     "cloud_archive: {provider: simulated, delete_unsynced: 1}",
+    "cloud_archive: {provider: simulated, delete_unsynced: on}",
     "cloud_archive: {provider: simulated, provider: ''}",
     "cloud_archive: {provider: simulated, delete_unsynced: false, delete_unsynced: true}",
 ])
@@ -1521,7 +1522,14 @@ def test_protection_can_start_mid_pass(cloud_cleanup, monkeypatch, initial, chan
         assert real_yield()
         monkeypatch.setattr(archive_watchdog, "_yield_retention_lock", real_yield)
         if change == "unreadable":
-            settings.chmod(0)
+            read = Path.read_bytes
+
+            def fail_read(path):
+                if path == settings:
+                    raise PermissionError()
+                return read(path)
+
+            monkeypatch.setattr(Path, "read_bytes", fail_read)
         else:
             settings.write_text("cloud_archive: {" + change + "}")
         return True

@@ -15,6 +15,7 @@ class CloudSettings:
     provider: str
     remote_path: str
     delete_unsynced: bool | None
+    valid: bool = True
 
     @property
     def allow_unverified_cleanup(self) -> bool:
@@ -40,18 +41,21 @@ def cloud_settings() -> CloudSettings:
         _settings_cache = digest, settings
         return settings
     except (OSError, ValueError, yaml.YAMLError):
-        return CloudSettings("", "", False)
+        return CloudSettings("", "", False, valid=False)
 
 
 class _CloudSettingsLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         # PyYAML otherwise lets a second key silently override protection.
         seen = set()
-        for key, _ in node.value:
+        for key, value in node.value:
             if key.value in ("cloud_archive", "provider", "remote_path", "delete_unsynced"):
                 if key.value in seen:
                     raise ValueError("Duplicate cloud setting")
                 seen.add(key.value)
+            if (key.value == "delete_unsynced" and value.tag == "tag:yaml.org,2002:bool"
+                    and value.value.lower() not in ("true", "false")):
+                raise ValueError("Use true, false or null for delete_unsynced")
         return super().construct_mapping(node, deep=deep)
 
 

@@ -174,6 +174,7 @@ def index():
         cloud_retry_max_attempts=int(_cloud.get('retry_max_attempts', 5)),
         keep_clips_until_synced=not settings.allow_unverified_cleanup,
         automatic_retention=settings.delete_unsynced is None,
+        cloud_settings_valid=settings.valid,
         kept_unsynced_count=_get_last_prune_kept_unsynced_count(),
         **ctx,
     )
@@ -227,7 +228,11 @@ def save_settings():
         }
 
         # Disabled checkboxes are absent even if credentials return before POST.
-        provider = cloud_settings().provider
+        settings = cloud_settings()
+        if not settings.valid:
+            flash("Check cloud_archive in config.yaml before saving cloud settings.", "danger")
+            return redirect(url_for('cloud_archive.index'))
+        provider = settings.provider
         provider_connected = bool(provider) and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
         delete_unsynced = None
         if provider_connected and request.form.get('retention_provider') == provider:

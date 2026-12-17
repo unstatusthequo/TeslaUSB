@@ -94,7 +94,7 @@ def cloud_page(tmp_path, monkeypatch):
     templates = Path(config.__file__).parent / "templates"
     app = Flask(__name__, template_folder=str(templates))
     app.jinja_loader = ChoiceLoader([
-        DictLoader({"base.html": "{% block content %}{% endblock %}"}), app.jinja_loader,
+        DictLoader({"base.html": "{% block content %}{% endblock %}{% block scripts %}{% endblock %}"}), app.jinja_loader,
     ])
     app.secret_key = "test-only"
     app.register_blueprint(page.cloud_archive_bp)
@@ -113,6 +113,15 @@ def test_disabled_form_cannot_opt_out_after_reconnect(cloud_page, base_form):
     assert response.status_code == 302
     assert yaml.safe_load(settings.read_text())["cloud_archive"]["delete_unsynced"] is None
     assert 'name="retention_provider" value="dropbox"' in client.get("/cloud/").get_data(as_text=True)
+
+
+def test_saving_other_settings_cannot_normalize_ambiguous_opt_out(cloud_page, base_form):
+    client, settings, credentials = cloud_page
+    credentials.touch()
+    ambiguous = "cloud_archive: {provider: dropbox, delete_unsynced: false, delete_unsynced: true}"
+    settings.write_text(ambiguous)
+    assert client.post("/cloud/settings", data=base_form).status_code == 302
+    assert settings.read_text() == ambiguous
 
 
 @pytest.mark.parametrize("updated,keep", [
@@ -165,6 +174,9 @@ def test_disconnect_interrupted_before_provider_clear(cloud_page, tmp_path, monk
         interrupted.setattr(os, "replace", no_space)
         assert client.post("/cloud/api/disconnect").status_code == 500
     assert not credentials.exists()
+    html = client.get("/cloud/").get_data(as_text=True)
+    assert "Finish disconnect" in html
+    assert ("Automatic protection ends" in html) is (policy == "null")
     assert yaml.safe_load(settings.read_text())["cloud_archive"]["provider"] == "dropbox"
     failed = client.post("/cloud/api/connect", json={"provider": "dropbox", "token": "invalid"})
     assert failed.status_code == 400

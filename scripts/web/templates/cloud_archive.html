@@ -152,7 +152,7 @@
                     <span style="color: var(--success-text); font-size: 1.2em;">&#10003;</span>
                     <strong style="color: var(--text-primary);">{{ provider|replace('-', ' ')|title }}</strong>
                 </span>
-                <span style="font-size: var(--text-sm); color: var(--text-secondary);">Connected</span>
+                <span style="font-size: var(--text-sm); color: var(--text-secondary);">Credentials on file</span>
                 <button type="button" class="action-btn danger" onclick="disconnectProvider()"
                         style="margin-left: auto;">Disconnect</button>
             </div>
@@ -239,7 +239,12 @@
             </div>
 
             {% else %}
-            {# ---- Not connected state ---- #}
+            {% if not cloud_settings_valid %}
+            <p>Check <code>cloud_archive</code> in <code>config.yaml</code>. Cleanup keeps clips while the settings are unavailable.</p>
+            {% elif provider %}
+            <p>{{ provider }} is still selected, but its credentials are unavailable. Reconnect below or finish disconnecting.</p>
+            <button type="button" class="action-btn danger" onclick="disconnectProvider()">Finish disconnect</button>
+            {% endif %}
             <p style="margin: 0 0 var(--space-3); color: var(--text-secondary);">
                 Set up a cloud storage provider to automatically archive dashcam footage.
             </p>
@@ -576,7 +581,7 @@
                     {% if not provider_connected %}
                         <p style="font-size: var(--text-xs); color: var(--text-muted); margin: 4px 0 0;">
                             {% if keep_clips_until_synced %}
-                                Unverified clips stay protected while disconnected. Reconnect to verify backups or change this setting.
+                                Unverified clips stay protected. Reconnect to verify backups or change this setting.
                             {% else %}
                                 Age and space cleanup can remove clips without a verified backup.
                                 {% if automatic_retention %}Selecting a provider enables protection.{% endif %}
