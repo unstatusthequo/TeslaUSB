@@ -1,5 +1,6 @@
 """Inspect the Pi watchdog without opening it. Setup may retire a legacy claim."""
 import argparse
+import fcntl
 import os
 import stat
 import tempfile
@@ -24,6 +25,15 @@ def path_only(fdinfo):
     raise OSError("watchdog descriptor flags unavailable")
 
 
+def watchdog_fd(fd):
+    try:
+        return os.readlink(fd) in ("/dev/watchdog0", "/dev/watchdog") and not path_only(
+            fd.parent.parent / "fdinfo" / fd.name
+        )
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 def holders(proc):
     """The legacy device and watchdog0 share one exclusive open."""
     for process in proc.iterdir():
@@ -31,16 +41,9 @@ def holders(proc):
             continue
         try:
             for fd in (process / "fd").iterdir():
-                try:
-                    target = os.readlink(fd)
-                except FileNotFoundError:
-                    continue
-                if target not in ("/dev/watchdog0", "/dev/watchdog"):
-                    continue
-                if path_only(process / "fdinfo" / fd.name):
-                    continue
-                yield int(process.name), (process / "comm").read_text().strip()
-                break
+                if watchdog_fd(fd):
+                    yield int(process.name), (process / "comm").read_text().strip(), fd
+                    break
         except (FileNotFoundError, ProcessLookupError):
             continue  # A process exited during enumeration.
 
@@ -50,6 +53,7 @@ def observe(root):
     if not device.is_dir():
         print("WARNING: watchdog0 unavailable. Check OS support.")
         return None
+    owners = list(holders(root / "proc"))
     if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
         print("WARNING: Unrecognized watchdog0. Check the device and owner manually.")
         return None
@@ -58,19 +62,18 @@ def observe(root):
         return None
 
     timeout = int((device / "timeout").read_text())
-    owners = list(holders(root / "proc"))
-    if len(owners) != 1 or timeout <= 0:
+    if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2]):
         print("WARNING: watchdog0 active but owner or timeout unverified.")
         return None
-    pid, name = owners[0]
-    return pid, name, timeout
+    pid, name, fd = owners[0]
+    return pid, name, timeout, fd
 
 
 def check(root, *, setup=False):
     observed = observe(root)
     if observed is None:
         return False
-    pid, name, timeout = observed
+    pid, name, timeout, _ = observed
     print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")
     if timeout >= 95:
         print("WARNING: Timeout meets or exceeds the 95 s USB stability delay.")
@@ -101,30 +104,54 @@ def check_claim(root, setup, observed):
         line.strip() for line in original.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    if not any(line.startswith("watchdog-device") for line in settings):
-        return True
-    print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
+    claimed = any(line.startswith("watchdog-device") for line in settings)
+    if claimed:
+        print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
     if not (
-        setup and settings == LEGACY_SETTINGS
-        and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+        setup and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
         and info.st_nlink == 1
         and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
         and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
     ):
+        return not claimed
+
+    if claimed and settings != LEGACY_SETTINGS:
         print("Configuration unchanged. Review watchdog.conf and the service journal.")
         return False
+    if not claimed:
+        disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
+        if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
+            return True
 
+    directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Serialize cooperating installers. An editor can still race the last lstat.
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if claimed:
+            replace_claim(config, original, info, root, observed)
+        else:
+            verify_config(config, info)
+        # Repeat this barrier if the last run stopped after the rename.
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    if claimed:
+        print("Commented out the legacy device and timeout. Load checks remain configured.")
+        print("Verify ownership after the next normal reboot.")
+    return True
+
+
+def verify_config(config, info):
+    current = config.lstat()
+    if not os.path.samestat(info, current) or current.st_ctime_ns != info.st_ctime_ns:
+        raise OSError("watchdog.conf changed during setup")
+
+
+def replace_claim(config, original, info, root, observed):
     updated = "".join(
         "# " + line if line.strip() in LEGACY_SETTINGS[:2] else line
         for line in original.splitlines(keepends=True)
     )
-    replace_claim(config, updated, info, root, observed)
-    print("Commented out the legacy device and timeout. Load checks remain configured.")
-    print("Verify ownership after the next normal reboot.")
-    return True
-
-
-def replace_claim(config, updated, info, root, observed):
     out = tempfile.NamedTemporaryFile(
         dir=config.parent, prefix=".watchdog.conf.", mode="w", encoding="utf-8", delete=False
     )
@@ -136,15 +163,8 @@ def replace_claim(config, updated, info, root, observed):
             os.fsync(out.fileno())
         if observe(root) != observed:
             raise OSError("watchdog owner, state or timeout changed during setup")
-        current = config.lstat()
-        if not os.path.samestat(info, current) or current.st_ctime_ns != info.st_ctime_ns:
-            raise OSError("watchdog.conf changed during setup")
-        directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.replace(out.name, config)
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        verify_config(config, info)
+        os.replace(out.name, config)
     finally:
         Path(out.name).unlink(missing_ok=True)
 

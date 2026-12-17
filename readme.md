@@ -410,6 +410,8 @@ sudo systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
 sudo journalctl -b --grep='watchdog|wd_keepalive'
 ```
 
+Avoid editing `/etc/watchdog.conf` or changing the watchdog owner during setup. Setup locks the configuration directory against other TeslaUSB migrations. An editor that ignores the lock or a change of owner can still race the final checks.
+
 On the reference Trixie Pi, systemd (PID 1) held the active Broadcom watchdog at 60 seconds. Use the helper's observed timeout for your device. The late reboot timeout is separate. A running service can report a busy device and still perform load checks. The 95-second USB stability delay starts after successful presentation. It cannot detect a stalled application while systemd keeps feeding the watchdog.
 
 - **Systemd owns the device.** Setup leaves PID 1 in control. It no longer installs a second daemon or runs package autoremove. For a recognized legacy TeslaUSB configuration only, setup comments out the daemon's device and 90-second timeout in `/etc/watchdog.conf`. It preserves load checks and leaves running services alone. Verify the next boot has no new busy errors. Updating the checkout alone leaves the original configuration in place. If setup warns that verification or a write failed, check the file and rerun the read-only checks before rebooting.
