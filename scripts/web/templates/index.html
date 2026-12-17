@@ -156,6 +156,11 @@
                         Loading…
                     </span>
                 </p>
+                <a class="btn btn-secondary" href="{{ url_for('jobs.failed_jobs_page') }}#archive-conflicts"
+                   style="justify-content:space-between; flex-wrap:wrap;">
+                    Archive conflicts
+                    <strong id="health-conflict-count">View</strong>
+                </a>
                 <div id="system-health-rows"
                      style="display:grid;
                             grid-template-columns:auto auto 1fr;
@@ -2216,6 +2221,9 @@ if (document.getElementById('fsck-status-container')) {
                     msg + '</div>';
         }
         rowsBox.innerHTML = html;
+        var count = (payload.archive || {}).conflict_count;
+        document.getElementById('health-conflict-count').textContent =
+            Number.isInteger(count) ? count + ' open' : 'View';
     }
 
     function jumpToJobs() {

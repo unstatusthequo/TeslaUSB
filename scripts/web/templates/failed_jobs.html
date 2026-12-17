@@ -2,9 +2,36 @@
 {% block content %}
 <div class="container" style="max-width: 1100px;">
 
+    <h1 style="margin: 0 0 16px; font-size: 1.5rem;">Jobs</h1>
+    <details id="archive-conflicts" class="settings-section">
+        <summary>Archive conflicts <strong id="conflict-count">Checking…</strong></summary>
+        <div class="section-content">
+            <p>Each conflict groups local archive jobs for one clip path.
+               A backlog or an offline drive alone does not count as a conflict.</p>
+            <p id="conflict-connect">Open this page directly over HTTPS or through an SSH tunnel
+               to localhost to review clips. See the README for setup.</p>
+            <form id="conflict-unlock" autocomplete="off" hidden>
+                <label for="conflict-key">Archive review key</label>
+                <div class="review-controls">
+                    <input type="password" class="settings-form-input" id="conflict-key"
+                           autocomplete="off" required pattern="[a-f0-9]{64}" title="64 lowercase hexadecimal characters">
+                    <button class="btn btn-primary" type="submit">Unlock</button>
+                </div>
+                <p>Read <code>/etc/teslausb/archive-review.key</code> on the Pi. See the README for setup.</p>
+            </form>
+            <div class="review-controls">
+                <button class="btn btn-secondary" type="button" id="conflict-refresh">Refresh</button>
+                <button class="btn btn-secondary" type="button" id="conflict-lock" hidden>Lock</button>
+            </div>
+            <p id="conflict-status" role="status" tabindex="-1"></p>
+            <div id="conflict-report"></div>
+        </div>
+    </details>
+    <script src="{{ url_for('static', filename='js/archive_conflicts.js') }}" defer></script>
+
     <header style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
         <div>
-            <h1 style="margin: 0 0 4px; font-size: 1.5rem;">Failed Jobs</h1>
+            <h2 style="margin: 0 0 4px; font-size: 1.25rem;">Failed Jobs</h2>
             <p style="margin: 0; color: var(--text-secondary); font-size: 0.875rem;">
                 Tasks that hit their retry cap. Review the error, fix the cause, then retry.
             </p>
@@ -26,7 +53,7 @@
         </summary>
         <div style="padding: 0 14px 14px; font-size: 0.875rem; color: var(--text-primary); line-height: 1.5;">
             <p style="margin: 8px 0;">A <strong>failed job</strong> is a background task — archive copy, video index, cloud upload, or live event upload — that retried multiple times and gave up. Each card shows what failed and a recommendation for what to do.</p>
-            <p style="margin: 8px 0;"><strong>Failed</strong> vs <strong>queued</strong>: a failed job has stopped retrying and needs your decision. A "queued" or "pending" item on the Health card is just waiting in line for the worker — it isn't failed, it'll process when the worker reaches it. Big queue numbers (hundreds queued) mean the worker is catching up after a backlog, not that anything is broken.</p>
+            <p style="margin: 8px 0;"><strong>Failed</strong> vs <strong>queued</strong>: a failed job has stopped retrying and needs your decision. Most pending jobs are waiting in line. Check Archive conflicts above for jobs that need review. Retry and Delete below apply only to failed jobs.</p>
             <p style="margin: 8px 0;"><strong>Retry</strong> resets the row so the worker picks it up again. Use this when the underlying cause is fixed (network is back, free space is restored, permissions corrected).</p>
             <p style="margin: 8px 0;"><strong>Delete</strong> removes the queue row only — it never deletes the underlying video file from disk. Producers (file watcher, boot scan, archive worker) may legitimately re-enqueue the same file later if it still exists.</p>
             <p style="margin: 8px 0;"><strong>Clip value</strong> badge: <span class="job-value job-value-event" style="display:inline-flex; vertical-align:middle;">Event clip</span> = Tesla recorded it because something happened (high value). <span class="job-value job-value-recent" style="display:inline-flex; vertical-align:middle;">Rolling buffer</span> = RecentClips, written continuously while the car is powered (driving or Sentry standby) and rotated hourly. <span class="job-value job-value-index" style="display:inline-flex; vertical-align:middle;">Map / trip data</span> = re-derivable from the video.</p>
@@ -78,7 +105,7 @@
     <div id="emptyState" style="display: none; padding: 40px 20px; text-align: center; background: var(--bg-secondary); border: 1px dashed var(--border-color); border-radius: 8px;">
         <svg aria-hidden="true" style="width: 48px; height: 48px; color: var(--accent-success, #22C55E); margin: 0 auto 12px;"><use href="{{ url_for('static', filename='icons/lucide-sprite.svg') }}#icon-check-circle"></use></svg>
         <h2 style="margin: 0 0 4px; font-size: 1.125rem;">No failed jobs</h2>
-        <p style="margin: 0; color: var(--text-secondary); font-size: 0.875rem;">Every background task is healthy.</p>
+        <p style="margin: 0; color: var(--text-secondary); font-size: 0.875rem;">No failed jobs match this filter.</p>
     </div>
 
     <div id="loadingState" style="display: none; padding: 40px 20px; text-align: center; color: var(--text-secondary); font-size: 0.875rem;">
@@ -92,6 +119,47 @@
 </div>
 
 <style>
+#archive-conflicts {
+    scroll-margin-top: calc(var(--topbar-height) + 12px);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    font-size: 0.875rem;
+    line-height: 1.5;
+}
+#archive-conflicts [hidden] { display: none; }
+#archive-conflicts .section-content, #conflict-report:not(:empty) {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: minmax(0, 1fr);
+}
+#archive-conflicts p, #archive-conflicts h3 { margin: 0; }
+#archive-conflicts p { color: var(--text-secondary); }
+#conflict-status:empty, #conflict-report:empty { display: none; }
+#archive-conflicts #conflict-status {
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    padding: 10px;
+    border-radius: 6px;
+}
+#conflict-count {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.8125rem;
+    background: var(--bg-primary);
+}
+#conflict-count.open { background: var(--msg-warning-bg); color: var(--msg-warning-text); }
+#conflict-unlock .review-controls { margin: 6px 0; }
+#conflict-key { flex: 1 1 240px; min-width: 0; max-width: 460px; }
+.review-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+#conflict-report .job-card { grid-template-columns: minmax(0, 1fr); }
+#conflict-report .review-evidence {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: 10px;
+    background: var(--bg-primary);
+    padding: 10px;
+    border-radius: 6px;
+}
 .failed-pill {
     display: inline-flex; align-items: center; gap: 6px;
     min-height: 44px; padding: 8px 14px;
