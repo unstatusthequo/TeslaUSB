@@ -210,6 +210,58 @@ def test_opt_out_rechecks_connection_at_save(cloud_page, base_form, tmp_path, mo
     _assert_cleanup_keeps_clip(tmp_path, monkeypatch)
 
 
+def test_access_point_save_cannot_revert_keep(cloud_page, base_form, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from blueprints import cloud_archive as page
+    from helpers.config_updater import config_update_lock
+    from services import ap_service
+
+    client, settings, credentials = cloud_page
+    settings.write_text("cloud_archive: {provider: dropbox, delete_unsynced: true}")
+    credentials.touch()
+    monkeypatch.setattr(ap_service, "CONFIG_YAML", str(settings))
+    read, resume = Event(), Event()
+    load = ap_service.load_config_yaml
+    save = page._update_config_yaml
+
+    def pause_after_read(stream):
+        cfg = load(stream)
+        read.set()
+        assert resume.wait(5)
+        return cfg
+
+    def save_keep(*args, **kwargs):
+        # Let a serialized writer finish before waiting for its lock.
+        if config_update_lock.locked():
+            resume.set()
+        return save(*args, **kwargs)
+
+    def simulate(command, **kwargs):
+        if command[:3] == ["sudo", "-n", "mv"]:
+            assert Path(command[4]) == settings
+            Path(command[3]).replace(settings)
+        return SimpleNamespace(returncode=0, stdout="{}")
+
+    monkeypatch.setattr(ap_service, "load_config_yaml", pause_after_read)
+    monkeypatch.setattr(page, "_update_config_yaml", save_keep)
+    monkeypatch.setattr(ap_service.subprocess, "run", simulate)
+    form = dict(base_form, retention_provider="dropbox", keep_clips_until_synced="on")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ap = pool.submit(ap_service.update_ap_config, "sample", "")
+        try:
+            assert read.wait(5)
+            assert client.post("/cloud/settings", data=form).status_code == 302
+        finally:
+            resume.set()
+        assert ap.result(timeout=5)
+    saved = yaml.safe_load(settings.read_text())
+    assert saved["offline_ap"]["ssid"] == "sample"
+    assert saved["cloud_archive"]["delete_unsynced"] is False
+    _assert_cleanup_keeps_clip(tmp_path, monkeypatch)
+
+
 @pytest.mark.parametrize("updated,keep", [
     ("cloud_archive: {provider: '', delete_unsynced: null}", False),
     ("cloud_archive: {provider: '', delete_unsynced: false}", True),
