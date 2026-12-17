@@ -657,8 +657,8 @@ install_pkg_safe() {
 }
 
 enable_install_swap() {
-  INSTALL_SWAP="/var/swap/teslausb_pkg.swap"
-  if swapon --show | grep -q "$INSTALL_SWAP" 2>/dev/null; then
+  local path="/var/swap/teslausb_pkg.swap"
+  if swapon --show | grep -q "$path" 2>/dev/null; then
     echo "Temporary swap already active"
     return
   fi
@@ -669,7 +669,8 @@ enable_install_swap() {
     swapon /var/swap/fsck.swap 2>/dev/null && return
   fi
   # Create temporary 1GB swap
-  mkdir -p /var/swap
+  mkdir -p /var/swap || return 1
+  INSTALL_SWAP=$(mktemp /var/swap/teslausb_pkg.XXXXXX) || return 1
   if fallocate -l 1G "$INSTALL_SWAP" 2>/dev/null || dd if=/dev/zero of="$INSTALL_SWAP" bs=1M count=1024 status=none; then
     chmod 600 "$INSTALL_SWAP"
     mkswap "$INSTALL_SWAP" >/dev/null 2>&1 || { echo "mkswap failed"; return 1; }
@@ -683,32 +684,44 @@ enable_install_swap() {
 
 disable_install_swap() {
   if [ -n "${INSTALL_SWAP-}" ] && [ -f "$INSTALL_SWAP" ]; then
-    swapoff "$INSTALL_SWAP" 2>/dev/null || true
+    if ! swapoff "$INSTALL_SWAP" 2>/dev/null; then
+      local active
+      active=$(swapon --show=NAME --noheadings) || return 1
+      if grep -Fxq "$INSTALL_SWAP" <<< "$active"; then
+        return 1
+      fi
+    fi
     rm -f "$INSTALL_SWAP"
   fi
 }
 
 stop_nonessential_services() {
-  # Stop heavy memory users during package install (keep WiFi up)
-  echo "Stopping memory-intensive services..."
-  systemctl is-active smbd >/dev/null 2>&1 && systemctl stop smbd 2>/dev/null || true
-  systemctl is-active nmbd >/dev/null 2>&1 && systemctl stop nmbd 2>/dev/null || true
-  systemctl is-active cups.service >/dev/null 2>&1 && systemctl stop cups.service 2>/dev/null || true
-  systemctl is-active cups-browsed.service >/dev/null 2>&1 && systemctl stop cups-browsed.service 2>/dev/null || true
-  systemctl is-active ModemManager.service >/dev/null 2>&1 && systemctl stop ModemManager.service 2>/dev/null || true
-  systemctl is-active packagekit.service >/dev/null 2>&1 && systemctl stop packagekit.service 2>/dev/null || true
-  systemctl is-active lightdm.service >/dev/null 2>&1 && systemctl stop lightdm.service 2>/dev/null || true
-  echo "  Stopped active services to free memory"
+  local unit
+  for unit in smbd nmbd cups.service cups-browsed.service ModemManager.service packagekit.service lightdm.service; do
+    if systemctl is-active --quiet "$unit" && systemctl stop "$unit"; then
+      STOPPED_SERVICES+=("$unit")
+    fi
+  done
 }
 
-start_nonessential_services() {
-  echo "Restarting services..."
-  systemctl is-enabled smbd >/dev/null 2>&1 && systemctl start smbd 2>/dev/null || true
-  systemctl is-enabled nmbd >/dev/null 2>&1 && systemctl start nmbd 2>/dev/null || true
-  # Only restart if enabled (don't re-enable lightdm if we just disabled it)
-  systemctl is-enabled lightdm.service >/dev/null 2>&1 && systemctl start lightdm.service 2>/dev/null || true
-  systemctl is-enabled cups.service >/dev/null 2>&1 && systemctl start cups.service 2>/dev/null || true
-  echo "  Services restarted"
+restore_package_services() {
+  local unit
+  disable_install_swap || echo "Could not clean up temporary installation swap" >&2
+  for unit in "${STOPPED_SERVICES[@]}"; do
+    systemctl start "$unit" || echo "Could not restart $unit" >&2
+  done
+  STOPPED_SERVICES=()
+}
+
+restore_interrupted_setup() {
+  local unit
+  restore_package_services
+  # Never start a writer with legacy ordering or replay a one-shot chime.
+  if [ "$SESSION_READY" = yes ] && systemctl is-active --quiet teslausb-session.service; then
+    for unit in "${STOPPED_WRITERS[@]}"; do
+      systemctl start "$unit" || echo "Could not restart $unit" >&2
+    done
+  fi
 }
 
 # ===== Clean up old/unused services from previous installations =====
@@ -813,9 +826,17 @@ cleanup_old_services
 optimize_memory_for_setup
 
 # Legacy units can run the updated scripts before the session unit exists.
+INSTALL_SWAP=""
+STOPPED_SERVICES=()
+STOPPED_WRITERS=()
+SESSION_READY=no
+trap restore_interrupted_setup EXIT
 for unit in chime_scheduler.timer chime_scheduler.service gadget_web.service; do
   if systemctl is-active --quiet "$unit"; then
     systemctl stop "$unit"
+    if [ "$unit" != chime_scheduler.service ]; then
+      STOPPED_WRITERS+=("$unit")
+    fi
   fi
 done
 
@@ -838,6 +859,7 @@ for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler; do
 done
 systemctl daemon-reload
 systemctl enable --now teslausb-session.service
+SESSION_READY=yes
 
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -855,19 +877,18 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   enable_install_swap || { echo "ERROR: Failed to enable swap. Cannot proceed."; exit 1; }
 
   # Run apt-get update
-  apt_update_safe || { disable_install_swap; start_nonessential_services; exit 1; }
+  apt_update_safe
 
   # Install packages one at a time to avoid OOM on low-memory systems
   for pkg in "${MISSING_PACKAGES[@]}"; do
     if ! install_pkg_safe "$pkg"; then
-      python3 "$POLICY" || { disable_install_swap; start_nonessential_services; exit 1; }
+      python3 "$POLICY"
       echo "Warning: install of $pkg reported an error"
     fi
   done
 
   # Cleanup
-  disable_install_swap
-  start_nonessential_services
+  restore_package_services
 
   # Remove orphaned packages to save disk space
   echo "Removing orphaned packages..."
@@ -876,6 +897,8 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
 else
   echo "All required packages already installed; skipping apt install."
 fi
+
+trap - EXIT
 
 # Verify a complete download before changing the installed executable.
 install_official_rclone() (

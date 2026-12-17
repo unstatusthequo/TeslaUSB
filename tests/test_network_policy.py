@@ -616,3 +616,40 @@ disable_install_swap() { touch cleaned; [ "$failure" != cleanup ]; }
     assert "start nmbd" not in units
     if failure == "download":
         assert (tmp_path / "interrupted").exists() and (tmp_path / "cleaned").exists()
+
+
+@pytest.mark.parametrize("mode", ["existing", "refused", "busy", "normal"])
+def test_setup_removes_only_its_inactive_temporary_swap(tmp_path, mode):
+    source = (ROOT / "setup_usb.sh").read_text()
+    helpers = source[source.index("enable_install_swap()"):source.index("stop_nonessential_services()")]
+    swap_dir = tmp_path / "swap"
+    swap_dir.mkdir()
+    old = swap_dir / "teslausb_pkg.swap"
+    old.write_text("previous")
+    helpers = helpers.replace("/var/swap", str(swap_dir))
+    fixture = """
+set -eu
+mode=$1
+old=$2
+INSTALL_SWAP=""
+swapon() {
+    case "$1" in
+        --show*) if [ "$mode" = existing ]; then echo "$old"; elif [ -f active ]; then cat active; fi ;;
+        *) [ "$mode" != refused ] || return 1; echo "$1" > active ;;
+    esac
+}
+swapoff() { [ "$mode" != busy ] && rm -f active; }
+fallocate() { :; }
+dd() { return 1; }
+mkswap() { :; }
+enable_install_swap || [ "$mode" = refused ]
+disable_install_swap || [ "$mode" = busy ]
+"""
+    subprocess.run(["bash", "-c", helpers + fixture, "swap", mode, str(old)],
+                   cwd=tmp_path, check=True, capture_output=True, timeout=5)
+    assert old.read_text() == "previous"
+    remaining = set(swap_dir.iterdir()) - {old}
+    if mode == "busy":
+        assert remaining == {Path((tmp_path / "active").read_text().strip())}
+    else:
+        assert not remaining

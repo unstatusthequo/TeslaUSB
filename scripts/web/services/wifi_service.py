@@ -111,37 +111,6 @@ def get_current_wifi_connection():
         }
 
 
-def _activate_connection(connection_name: str, timeout: int = 30):
-    """Try to activate a NetworkManager connection. Returns success boolean."""
-    if not secure_station("id", connection_name):
-        return False
-    import time
-    try:
-        result = subprocess.run(
-            ["sudo", "-n", "nmcli", "connection", "up", connection_name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-        if result.returncode == 0:
-            # Give it a moment to stabilize
-            time.sleep(3)
-            current = get_current_wifi_connection()
-            return current.get("connected", False)
-
-        # Even if returncode != 0, wait and check if connection happened
-        # NetworkManager can be finicky with reporting
-        for _ in range(5):  # Check up to 5 times over 10 seconds
-            time.sleep(2)
-            current = get_current_wifi_connection()
-            if current.get("connected", False):
-                return True
-        return False
-    except Exception:
-        return False
-
-
 def _promote_new_connection(uid: str):
     """Set uid to priority 100 and decrement all other wireless connections by 10."""
     try:
@@ -285,7 +254,8 @@ def get_saved_networks():
     try:
         # 1. Get all wireless connections with priority
         conn_result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT-PRIORITY", "connection", "show"],
+            ["nmcli", "-t", "-e", "no", "-f", "UUID,TYPE,AUTOCONNECT-PRIORITY,NAME",
+             "connection", "show"],
             capture_output=True, text=True, check=False, timeout=5,
         )
         if conn_result.returncode != 0:
@@ -293,13 +263,10 @@ def get_saved_networks():
 
         wireless_conns = []
         for line in conn_result.stdout.splitlines():
-            parts = line.split(":")
-            if len(parts) >= 3 and "wireless" in parts[1].lower():
-                try:
-                    priority = int(parts[2]) if parts[2] else 0
-                except ValueError:
-                    priority = 0
-                wireless_conns.append({"name": parts[0], "priority": priority})
+            parts = line.split(":", 3)
+            if len(parts) == 4 and parts[1] in ("wifi", "802-11-wireless"):
+                uid, _, priority, name = parts
+                wireless_conns.append({"name": name, "uuid": uid, "priority": int(priority or 0)})
 
         if not wireless_conns:
             return []
@@ -320,24 +287,13 @@ def get_saved_networks():
                     if ssid not in visible or int(signal or 0) > int(visible[ssid] or 0):
                         visible[ssid] = signal
 
-        # 3. Get current active connection on wlan0
-        active_result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"],
-            capture_output=True, text=True, check=False, timeout=5,
-        )
-        active_name = None
-        if active_result.returncode == 0:
-            for line in active_result.stdout.splitlines():
-                parts = line.split(":")
-                if len(parts) >= 2 and parts[1] == "wlan0":
-                    active_name = parts[0]
-                    break
+        active = active_uuid()
 
         # 4. For each connection, get its SSID
         networks = []
         for conn in wireless_conns:
             ssid_result = subprocess.run(
-                ["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", conn["name"]],
+                ["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", conn["uuid"]],
                 capture_output=True, text=True, check=False, timeout=5,
             )
             ssid = ssid_result.stdout.rstrip("\n") if ssid_result.returncode == 0 else ""
@@ -348,7 +304,8 @@ def get_saved_networks():
                 "name": conn["name"],
                 "ssid": ssid or conn["name"],
                 "priority": conn["priority"],
-                "active": conn["name"] == active_name,
+                "uuid": conn["uuid"],
+                "active": conn["uuid"] == active,
                 "signal": signal,
                 "in_range": in_range,
             })
@@ -594,58 +551,42 @@ def connect_to_network(connection_name: str) -> dict:
 
 
 def forget_network(connection_name: str) -> dict:
-    """Remove a saved WiFi network.
-
-    Safety guards:
-    - Refuse to delete the only saved network
-    - If deleting the active connection, connect to next-priority first
-    - If all else fails, start AP fallback
-
-    Returns dict with success, message, and any failover actions.
-    """
-    import time as _time
-
-    # 1. Count total wireless connections
+    """Keep the active profile until another secured station is connected."""
     saved = get_saved_networks()
     if len(saved) <= 1:
         return {"success": False, "message": "Cannot forget the only saved network"}
+    matches = [n for n in saved if n["name"] == connection_name]
+    if len(matches) != 1:
+        return {"success": False, "message": "Select a unique saved network"}
 
-    # 2. Check if this is the active connection
-    target = next((n for n in saved if n["name"] == connection_name), None)
-    if target is None:
-        return {"success": False, "message": f"Network '{connection_name}' not found"}
+    target = matches[0]["uuid"]
+    active = active_uuid()
+    if not active:
+        return {"success": False, "message": "Cannot verify the active Wi-Fi profile"}
 
-    is_active = target.get("active", False)
-
-    # 3. If active, switch to next-priority network first
-    if is_active:
-        alternatives = [n for n in saved if n["name"] != connection_name]
-        switched = False
-        for alt in alternatives:
-            if _activate_connection(alt["name"], timeout=15):
-                switched = True
+    if target == active:
+        for network in saved:
+            uid = network["uuid"]
+            if uid != target and secure_station("uuid", uid) and _activate_uuid(uid):
+                active = uid
                 break
-            _time.sleep(1)
+        else:
+            message = "No verified replacement. Kept the saved profile."
+            if not active_uuid():
+                message += (" Fallback AP requested." if _start_fallback_ap()
+                            else " Could not start the fallback AP.")
+            return {"success": False, "message": message}
 
-        if not switched:
-            # Start AP fallback
-            _start_fallback_ap()
-
-    # 4. Delete the connection
+    if active_uuid() != active:
+        return {"success": False, "message": "Wi-Fi changed. Kept the saved profile."}
     try:
-        result = subprocess.run(
-            ["sudo", "-n", "nmcli", "connection", "delete", connection_name],
-            capture_output=True, text=True, check=False, timeout=10,
+        subprocess.run(
+            ["sudo", "-n", "nmcli", "connection", "delete", "uuid", target],
+            capture_output=True, check=True, timeout=10,
         )
-        if result.returncode != 0:
-            return {"success": False, "message": f"Failed to delete: {result.stderr.strip()}"}
-    except subprocess.TimeoutExpired:
-        return {"success": False, "message": "Delete command timed out"}
-
-    msg = f"Network '{connection_name}' forgotten"
-    if is_active:
-        msg += " (switched to alternate network)"
-    return {"success": True, "message": msg}
+    except (OSError, subprocess.SubprocessError):
+        return {"success": False, "message": "Could not forget the selected network"}
+    return {"success": True, "message": f"Network '{connection_name}' forgotten"}
 
 
 def reorder_networks(ordered_names: list) -> dict:
