@@ -954,3 +954,28 @@ def test_opaque_aliases_require_conflict_review(historical_pair):
     assert not pair.dest.exists()
     with sqlite3.connect(pair.db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM archive_reviews").fetchone()[0] == 1
+
+
+def test_reserved_prune(historical_pair, monkeypatch):
+    from hashlib import sha256
+    from services import archive_conflicts, archive_watchdog
+
+    pair = historical_pair
+    root = pair.dest.parents[2]
+    old = _build_minimal_mp4(b'distinct')
+    _existing_archive(pair, old)
+    os.utime(pair.dest, (1000, 1000))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    archive_queue.recover_archive_claims(pair.db)
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    summary = archive_watchdog._run_retention_prune(str(root), pair.db, 30)
+    archive_conflicts.run_next(pair.db, str(root), None)
+    assert summary['deleted_count'] == 0
+    assert pair.dest.read_bytes() == old
+    assert sorted(sha256(p.read_bytes()).digest() for p in root.rglob('*.clip')) == sorted(
+        sha256(data).digest() for data in (old, pair.clip))
+    assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
+    assert archive_watchdog._run_retention_prune(str(root), pair.db, 30)['deleted_count'] == 0
+    assert pair.dest.read_bytes() == old
