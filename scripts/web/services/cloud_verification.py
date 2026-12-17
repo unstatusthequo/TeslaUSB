@@ -45,8 +45,9 @@ def cloud_settings() -> CloudSettings:
 
 
 class _CloudSettingsLoader(yaml.SafeLoader):
-    def construct_mapping(self, node, deep=False):
-        # PyYAML otherwise lets a second key silently override protection.
+    def flatten_mapping(self, node):
+        # Validate inherited keys too, before PyYAML collapses duplicates into a dict.
+        super().flatten_mapping(node)
         seen = set()
         for key, value in node.value:
             if key.value in ("cloud_archive", "provider", "remote_path", "delete_unsynced"):
@@ -56,7 +57,6 @@ class _CloudSettingsLoader(yaml.SafeLoader):
             if (key.value == "delete_unsynced" and value.tag == "tag:yaml.org,2002:bool"
                     and value.value.lower() not in ("true", "false")):
                 raise ValueError("Use true, false or null for delete_unsynced")
-        return super().construct_mapping(node, deep=deep)
 
 
 def parse_cloud_settings(text: str) -> CloudSettings:
