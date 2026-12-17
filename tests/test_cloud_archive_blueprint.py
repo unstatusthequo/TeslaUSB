@@ -124,6 +124,29 @@ def test_saving_other_settings_cannot_normalize_ambiguous_opt_out(cloud_page, ba
     assert settings.read_text() == ambiguous
 
 
+@pytest.mark.parametrize("writer", ["sync", "migration", "access_point"])
+def test_config_rewrite_cannot_turn_ambiguous_policy_into_opt_out(cloud_page, monkeypatch, writer):
+    from services import ap_service, archive_watchdog, cleanup_service
+
+    client, settings, _ = cloud_page
+    ambiguous = "cloud_archive: {provider: dropbox, delete_unsynced: on, archived_clips_retention_days: 8}"
+    settings.write_text(ambiguous)
+    assert not archive_watchdog._resolve_delete_unsynced()
+    if writer == "sync":
+        response = client.post("/cloud/api/toggle_sync", json={"enabled": False})
+        assert not response.get_json()["success"]
+    elif writer == "migration":
+        cleanup_service.migrate_legacy_cleanup_config(str(settings.parent), config_yaml_path=str(settings))
+    else:
+        monkeypatch.setattr(ap_service, "CONFIG_YAML", str(settings))
+        with patch.object(ap_service.subprocess, "run") as command:
+            with pytest.raises(RuntimeError, match="delete_unsynced"):
+                ap_service.update_ap_config("sample", "")
+            command.assert_not_called()
+    assert settings.read_text() == ambiguous
+    assert not archive_watchdog._resolve_delete_unsynced()
+
+
 @pytest.mark.parametrize("updated,keep", [
     ("cloud_archive: {provider: '', delete_unsynced: null}", False),
     ("cloud_archive: {provider: '', delete_unsynced: false}", True),
