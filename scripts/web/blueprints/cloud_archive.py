@@ -17,6 +17,7 @@ from config import (
     CLOUD_ARCHIVE_DB_PATH,
     CLOUD_PROVIDER_CREDS_PATH,
 )
+from services.cloud_verification import cloud_settings
 from utils import get_base_context
 
 cloud_archive_bp = Blueprint('cloud_archive', __name__, url_prefix='/cloud')
@@ -59,29 +60,13 @@ def _get_cloud_config_cached() -> dict:
         with open(CONFIG_YAML, 'r') as f:
             cfg = yaml.safe_load(f) or {}
         data = cfg.get('cloud_archive', {})
+        if not isinstance(data, dict):
+            return {}
         _cloud_config_cache['data'] = data
         _cloud_config_cache['ts'] = now
         return data
     except Exception:
         return _cloud_config_cache.get('data', {})
-
-
-def _resolve_keep_clips_until_synced(cloud_cfg: dict) -> bool:
-    """Translate ``cloud_archive.delete_unsynced`` into the UI toggle state.
-
-    The web UI exposes a positive-framed toggle ("Keep clips until
-    backed up to cloud") which is the inverse of the backend
-    ``delete_unsynced`` boolean. When the YAML key is unset
-    (``None``), fall back to the same auto-default the watchdog uses:
-    ``True`` when a cloud provider is configured, ``False`` otherwise.
-    """
-    raw = cloud_cfg.get('delete_unsynced', None) if cloud_cfg else None
-    if raw is None:
-        provider_set = bool((cloud_cfg or {}).get("provider", CLOUD_ARCHIVE_PROVIDER)) and os.path.isfile(
-            CLOUD_PROVIDER_CREDS_PATH
-        )
-        return provider_set
-    return not bool(raw)
 
 
 def _get_last_prune_kept_unsynced_count() -> int:
@@ -131,16 +116,13 @@ def index():
     # values flow through both the template render and the form-submit
     # handler so the next "Save" call also writes back the canonical form.
     from config import _normalize_cloud_folder_list, _CLOUD_DEFAULT_FOLDERS
-    import yaml
-    _provider = CLOUD_ARCHIVE_PROVIDER
+    settings = cloud_settings()
     _sync_folders = list(CLOUD_ARCHIVE_SYNC_FOLDERS)
     _priority_order = list(CLOUD_ARCHIVE_PRIORITY_ORDER)
     _max_upload_mbps = CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
-    _remote_path = CLOUD_ARCHIVE_REMOTE_PATH
     _sync_enabled = True
     try:
         _cloud = _get_cloud_config_cached()
-        _provider = _cloud.get('provider', '') or _provider
         _sync_folders = _normalize_cloud_folder_list(
             _cloud.get('sync_folders', _sync_folders), _sync_folders,
         )
@@ -148,11 +130,10 @@ def index():
             _cloud.get('priority_order', _priority_order), _sync_folders,
         )
         _max_upload_mbps = int(_cloud.get('max_upload_mbps', _max_upload_mbps))
-        _remote_path = _cloud.get('remote_path', _remote_path)
         _sync_enabled = bool(_cloud.get('sync_enabled', True))
     except Exception:
         pass
-    provider_connected = bool(_provider) and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
+    provider_connected = bool(settings.provider) and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
 
     # Get token expiry for connected providers — but SKIP when sync is
     # running because get_connection_status() spawns rclone which competes
@@ -174,14 +155,14 @@ def index():
         sync_status=sync_status,
         sync_stats=sync_stats,
         sync_history=sync_history,
-        provider=_provider,
+        provider=settings.provider,
         provider_connected=provider_connected,
         token_expiry=_token_expiry,
         sync_enabled=_sync_enabled,
         sync_folders=_sync_folders,
         priority_order=_priority_order,
         max_upload_mbps=_max_upload_mbps,
-        remote_path=_remote_path,
+        remote_path=settings.remote_path,
         cloud_reserve_gb=_cloud.get('cloud_reserve_gb', 1),
         sync_non_event_videos=bool(_cloud.get('sync_non_event_videos', False)),
         cloud_auto_cleanup=bool(_cloud.get('cloud_auto_cleanup', False)),
@@ -191,10 +172,8 @@ def index():
         # the worker re-reads the value on every failure so a Settings
         # change takes effect on the next iteration without restart.
         cloud_retry_max_attempts=int(_cloud.get('retry_max_attempts', 5)),
-        # Phase 1 item 1.3 — retention-respects-cloud toggle + counter.
-        # ``keep_clips_until_synced`` is the UI-friendly inversion of the
-        # backend ``cloud_archive.delete_unsynced`` config key.
-        keep_clips_until_synced=_resolve_keep_clips_until_synced(_cloud),
+        keep_clips_until_synced=not settings.allow_unverified_cleanup,
+        automatic_retention=settings.delete_unsynced is None,
         kept_unsynced_count=_get_last_prune_kept_unsynced_count(),
         **ctx,
     )
@@ -247,31 +226,11 @@ def save_settings():
             'cloud_archive.retry_max_attempts': cloud_retry_max_attempts,
         }
 
-        # Phase 1 item 1.3 — UI toggle is positive-framed
-        # ("keep_clips_until_synced"), backend key is its inverse
-        # ("delete_unsynced"). Only persist when a cloud provider is
-        # connected: when no provider is configured the template renders
-        # the toggle disabled (browsers do not submit disabled
-        # checkboxes), so the form won't carry the user's intended
-        # state. Writing ``delete_unsynced=true`` in that case would
-        # silently override the documented null/auto-default and break
-        # the auto-protection promised when the user later connects a
-        # provider. PR #96 review fix.
-        #
-        # Provider-connected check mirrors the GET handler at L160:
-        # provider name from cloud_archive.provider in YAML AND a
-        # creds file actually present on disk.
-        try:
-            _cloud_cfg = _get_cloud_config_cached()
-            _provider = (_cloud_cfg.get('provider', '') or '').strip()
-        except Exception:  # noqa: BLE001
-            _provider = ''
-        provider_connected = bool(_provider) and os.path.isfile(
-            CLOUD_PROVIDER_CREDS_PATH
-        )
-
-        delete_unsynced = None  # for log line
-        if provider_connected:
+        # Disabled checkboxes are absent even if credentials return before POST.
+        provider = cloud_settings().provider
+        provider_connected = bool(provider) and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
+        delete_unsynced = None
+        if provider_connected and request.form.get('retention_provider') == provider:
             keep_until_synced = 'keep_clips_until_synced' in request.form
             delete_unsynced = not keep_until_synced
             config_updates['cloud_archive.delete_unsynced'] = delete_unsynced
