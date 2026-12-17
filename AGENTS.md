@@ -64,9 +64,10 @@ code and test results. Record any remaining risks in the PR.
 ## Continue work across context windows
 
 Keep one active owner per issue. On the project Mac mini, new session
-starts are frozen until the user reopens them. Only **TeslaUSB Context
-Manager** and verified continuations of sessions running at the freeze
-are authorized. A handoff continues the same task, permissions, branch,
+starts are frozen until the user reopens them. The exceptions are the
+**TeslaUSB Context Manager**, verified continuations of sessions running
+at the freeze, and the single **TeslaUSB Post-merge Hardware QA** chat.
+A handoff continues the same task, permissions, branch,
 worktree and PR. Never start another issue or agent to fill a free slot.
 Keep all required reviews. If a reviewer is unavailable, hold the merge.
 
@@ -90,6 +91,21 @@ checkpoints or credentials.
 4. If anything is uncertain, keep the existing chat and checkout intact.
    Never infer permission from a percentage, timeout or missing lock.
    Allow normal compaction when a safe transfer is unavailable.
+
+## Track hardware validation after merge
+
+Send authorized post-merge test handoffs to the existing **TeslaUSB
+Post-merge Hardware QA** chat. Its ID is in
+`~/.local/share/teslausb-test-pi/hardware-qa.thread` on the Mac mini.
+That chat maintains `deferred-qa.md` in the same directory. Link the PR,
+merged commit, evidence and remaining checks. Separate software results
+from physical validation. Reuse prior tests and avoid duplicate runs.
+
+Hardware QA may run isolated synthetic Pi tests only after a Management
+grant and matching reservation. Respect any narrower limits on a test.
+Get separate user approval before deployment, reboot, service or USB
+changes, destructive tests or vehicle use. Never transfer credentials or
+use real footage. Leave unavailable checks pending.
 
 ## Reserve the shared test Pi
 
