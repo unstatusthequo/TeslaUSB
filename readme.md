@@ -38,7 +38,7 @@ The panel compares up to four timestamps from the last five minutes by file modi
 
 Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapshot. **Download redacted JSON** saves the displayed sample in your browser. It includes aggregate sizes, rates, durations, counts and status codes. It excludes filenames, clip times, coordinates, media, credentials, logs and error messages. TeslaUSB sends nothing to a support service.
 
-- **Recording headroom** estimates additional recording before the current free space runs out. It uses the smaller of TeslaCam free space and the space behind the sparse image after allowing for the archive reserve. Rotation can reuse space. Concurrent copies and downloads can use it sooner.
+- **Recording headroom** estimates additional recording before the current free space runs out. It uses the smaller of TeslaCam free space and the space behind the sparse image after allowing for the archive reserve. The read-only view can show stale free space while the car writes. Rotation can reuse space. Concurrent copies and downloads can use it sooner.
 - **RecentClips retained** converts the visible camera files' bytes into recording time at the observed rate. This estimate cannot prove continuous coverage. The rate needs three complete, recent groups about a minute apart with consistent file times. Check **Recording Status** if the estimate stays unknown.
 - **Local backlog** counts outstanding jobs, including copies in progress and jobs under review. Sizes come from the queue and can change. Missing sizes make the total and both drain estimates unknown. **Oldest wait** starts at enqueue time on the Pi. A missing or busy database gives unknown results.
 - **Drain if idle** assumes no arrivals. **Catch-up during recording** subtracts the observed camera file rate from recent copies per second. **Cannot keep up** assumes every angle enters the archive. Filtering, event bursts and file sizes can change that result. The estimates need at least three completions, the latest within ten minutes. Times below one second or above 24 hours stay unknown.
@@ -48,7 +48,7 @@ Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapsho
 
 Use a separate offline x86-64 Linux workstation with a native PCI SD reader, disk sequence support and no configured loop devices. Use only an idle, hardware write-locked spare that Linux reports as read-only. Keep the active TeslaUSB card in the Pi. USB readers and gadget hosts are unsupported.
 
-Confirm the spare's whole device name and that none of its partitions is mounted. Stop other raw disk tools. With read access to the card, replace `N` below with its device number. Do not swap cards during the check.
+Confirm the spare's whole device name and that none of its partitions is mounted. Stop other raw disk tools. The kernel can grant the block device claim while another program still has a raw reader open. With read access to the card, replace `N` below with its device number. Do not swap cards during the check.
 
 ```sh
 python3 scripts/check_spare_media.py --confirm-spare /dev/mmcblkN

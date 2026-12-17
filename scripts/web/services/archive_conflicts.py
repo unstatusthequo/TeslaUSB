@@ -31,6 +31,10 @@ def _reader(db_path):
     return conn
 
 
+def has_open(conn):
+    return conn.execute('SELECT 1 ' + _OPEN + ' LIMIT 1').fetchone() is not None
+
+
 def count(db_path):
     with closing(_reader(db_path)) as conn:
         return conn.execute('SELECT COUNT(*) ' + _OPEN).fetchone()[0]

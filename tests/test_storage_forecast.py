@@ -202,3 +202,20 @@ def test_unknown_size_cannot_mask_insufficient_space(forecast):
 def test_clock_changes_invalidate_copy_rate(monkeypatch, times):
     monkeypatch.setattr(archive_worker, '_recent_copy_completions', times)
     assert archive_worker._compute_drain_rate(now=100)['rate_per_sec'] is None
+
+
+def test_unmount_during_space_check_discards_parent_capacity(forecast, monkeypatch):
+    import shutil
+    usage = shutil.disk_usage
+
+    def during_switch(path):
+        if path == forecast.mount:
+            monkeypatch.setattr('os.path.ismount', lambda path: False)
+            return SimpleNamespace(free=50000 * MIB)
+        return usage(path)
+
+    monkeypatch.setattr(shutil, 'disk_usage', during_switch)
+    data = forecast.client.get(URL).json
+    assert data['camera_free_bytes'] is data['recording_seconds'] is None
+    assert data['catch_up_seconds'] is None
+    assert data['drain_seconds'] == 20

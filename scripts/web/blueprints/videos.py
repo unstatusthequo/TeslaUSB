@@ -388,15 +388,15 @@ def download_event(folder, event_name):
     if not video_files:
         return "No videos found for this event", 404
 
+    from services import event_zip
     if request.args.get('space') == '1':
-        from services.storage_forecast import zip_space
-        response = jsonify(zip_space(video_files))
+        response = jsonify(event_zip.estimate(video_files))
         response.cache_control.no_store = True
         return response
 
     # Event ZIPs can exceed the RAM-backed /tmp on the Pi.
     from config import GADGET_DIR as _gadget_dir
-    temp_dir = os.path.join(_gadget_dir, '.cache', 'zip_temp')
+    temp_dir = os.path.join(_gadget_dir, event_zip.STAGING)
     try:
         os.makedirs(temp_dir, exist_ok=True)
         with tempfile.NamedTemporaryFile(suffix='.zip', dir=temp_dir) as temp:

@@ -1,15 +1,13 @@
-import math
 import os
 import shutil
 import sqlite3
-import stat
 import time
 from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
 import config
-from services import archive_conflicts, archive_watchdog, archive_worker, recording_status
+from services import archive_conflicts, archive_watchdog, archive_worker, event_zip, recording_status
 
 
 class Backlog(NamedTuple):
@@ -37,9 +35,7 @@ def _backlog():
                     FROM archive_queue WHERE status IN ('pending','claimed','reviewing')
                 )
             """).fetchone()
-            needs_review = review or conn.execute(
-                'SELECT 1 ' + archive_conflicts._OPEN + ' LIMIT 1'
-            ).fetchone()
+            needs_review = review or archive_conflicts.has_open(conn)
     except sqlite3.Error:
         return None
     now = int(time.time())
@@ -84,8 +80,14 @@ def snapshot():
     mount = Path(config.RO_MNT_DIR) / 'part1-ro'
     if (sample and sample['state'] == 'active' and sample['observation_age_seconds'] < 90
             and os.path.ismount(mount)):
-        camera = _free(mount)
-        pace = sample['pace']
+        try:
+            before = mount.stat()
+            measured = shutil.disk_usage(mount).free
+            if os.path.ismount(mount) and os.path.samestat(before, mount.stat()):
+                camera = measured
+                pace = sample['pace']
+        except OSError:
+            pass
     backing = _free(config.IMG_CAM_PATH)
     free = _free(config.ARCHIVE_DIR)
     queue = _backlog()
@@ -120,37 +122,5 @@ def snapshot():
         oldest_seconds=queue and queue.oldest_seconds, holds=holds,
         copies_per_second=rate, copy_samples=worker['drain_rate_samples'],
         drain_seconds=drain, catch_up_seconds=catch_up, falling_behind=behind,
-        zip_free_bytes=zip_free_bytes(),
+        zip_free_bytes=event_zip.free_bytes(),
     )
-
-
-def zip_free_bytes():
-    directory = Path(config.GADGET_DIR)
-    try:
-        for part in ('.cache', 'zip_temp'):
-            child = directory / part
-            try:
-                info = child.lstat()
-            except FileNotFoundError:
-                break
-            if not stat.S_ISDIR(info.st_mode):
-                return None
-            directory = child
-        return shutil.disk_usage(directory).free
-    except OSError:
-        return None
-
-
-def zip_space(video_files):
-    try:
-        total = 0
-        for path, _ in video_files:
-            info = os.stat(path, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode):
-                return dict(estimated_bytes=None, free_bytes=None)
-            total += info.st_size
-    except OSError:
-        return dict(estimated_bytes=None, free_bytes=None)
-    # Allow 1% for expansion and 4 KiB per entry for ZIP metadata.
-    estimate = total + math.ceil(total * .01) + 4096 * (len(video_files) + 1)
-    return dict(estimated_bytes=estimate, free_bytes=zip_free_bytes())
