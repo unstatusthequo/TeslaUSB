@@ -162,3 +162,55 @@ def test_long_timeout_reports_stability_risk(pi, capsys):
     (pi / "sys/class/watchdog/watchdog0/timeout").write_text("120")
     assert watchdog.check(pi)
     assert "95 s USB stability delay" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["owner", "inactive", "timeout", "config"])
+def test_changes_during_migration_cancel_the_write(pi, monkeypatch, change):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    device = pi / "sys/class/watchdog/watchdog0"
+    sync = watchdog.os.fsync
+
+    def change_during_flush(fd):
+        sync(fd)
+        if change == "owner":
+            (pi / "proc/1/fd/9").unlink()
+            process(pi, 1003, "watchdog", "/dev/watchdog")
+        elif change == "inactive":
+            (device / "state").write_text("inactive")
+        elif change == "timeout":
+            (device / "timeout").write_text("120")
+        else:
+            conf.write_text("# updated by operator\n")
+
+    monkeypatch.setattr(watchdog.os, "fsync", change_during_flush)
+    with pytest.raises(OSError, match="changed"):
+        watchdog.check(pi, setup=True)
+    expected = "# updated by operator\n" if change == "config" else LEGACY
+    assert conf.read_text() == expected
+    assert list(conf.parent.iterdir()) == [conf]
+
+
+def test_directory_flush_failure_reports_uncertain_durability(pi, monkeypatch):
+    import stat
+
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    sync = watchdog.os.fsync
+
+    def fail_directory_flush(fd):
+        if stat.S_ISDIR(watchdog.os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "directory flush failed")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watchdog.os, "fsync", fail_directory_flush)
+        with pytest.raises(OSError, match="directory flush failed"):
+            watchdog.check(pi, setup=True)
+    assert "# watchdog-device = /dev/watchdog" in conf.read_text()
+    assert watchdog.check(pi, setup=True)
+    assert watchdog.check(pi)
