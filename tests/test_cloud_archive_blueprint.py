@@ -235,26 +235,16 @@ class TestSaveSettingsCloudProtectionPersistence:
         )
         assert last['cloud_archive.max_upload_mbps'] == 5
 
-    def test_provider_set_but_creds_missing_skips_write(
-        self, client, base_form, captured_updates,
-    ):
-        """provider_connected requires BOTH a non-empty provider name
-        AND the creds file present. If creds file is missing
-        (e.g. user removed it manually), the toggle is rendered
-        disabled and we must skip the write.
-        """
-        with patch(
-            'blueprints.cloud_archive._get_cloud_config_cached',
-            return_value={'provider': 'dropbox'},
-        ), patch(
-            'blueprints.cloud_archive.os.path.isfile', return_value=False,
-        ):
-            r = client.post('/cloud/settings',
-                            data=base_form,
-                            follow_redirects=False)
-        assert r.status_code in (302, 303)
-        last = captured_updates['last']
-        assert 'cloud_archive.delete_unsynced' not in last
+    def test_credentials_lost_after_page_load_cannot_opt_out(self, cloud_page, base_form):
+        client, settings, credentials = cloud_page
+        credentials.touch()
+        assert 'name="retention_provider"' in client.get("/cloud/").get_data(as_text=True)
+        credentials.unlink()
+        form = dict(base_form, retention_provider="dropbox", max_upload_mbps="15")
+        assert client.post("/cloud/settings", data=form).status_code == 302
+        saved = yaml.safe_load(settings.read_text())["cloud_archive"]
+        assert saved["delete_unsynced"] is None
+        assert saved["max_upload_mbps"] == 15
 
     @pytest.mark.parametrize("checked", [False, True])
     def test_connected_toggle_persists_explicit_policy(self, cloud_page, base_form, checked):

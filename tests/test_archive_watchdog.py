@@ -1557,6 +1557,8 @@ def test_auto_requires_current_clip_proof_after_reconnect(cloud_cleanup):
     _record_synced(cloud_db, "SentryClips/event", status="pending")
     edited.write_bytes(b"Y" * 100)
     os.utime(edited, (12345, 12345))
+    credentials.write_bytes(b"interrupted")
+    assert run() == 0
     rclone.remove_credentials()
     assert run() == 0
     rclone.save_credentials("simulated", {"access_token": "other"})

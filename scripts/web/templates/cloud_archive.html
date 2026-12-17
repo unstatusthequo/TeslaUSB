@@ -600,7 +600,7 @@
                     {% endif %}
                     {% if kept_unsynced_count and kept_unsynced_count > 0 %}
                         <p style="font-size: var(--text-xs); color: var(--text-secondary); margin: 8px 0 0;">
-                            <strong>{{ kept_unsynced_count }}</strong> cleanup decision{{ '' if kept_unsynced_count == 1 else 's' }} deferred at the last cleanup pending backup verification.
+                            Cloud protection blocked <strong>{{ kept_unsynced_count }}</strong> deletion{{ '' if kept_unsynced_count == 1 else 's' }} during the last cleanup.
                         </p>
                     {% endif %}
                 </div>
