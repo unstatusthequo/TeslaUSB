@@ -37,7 +37,7 @@ def _require_cloud_archive():
 # Helper: atomic config.yaml update
 # ---------------------------------------------------------------------------
 
-def _update_config_yaml(updates: dict):
+def _update_config_yaml(updates):
     """Atomically update config.yaml — delegates to shared helper."""
     from helpers.config_updater import update_config_yaml
     update_config_yaml(updates)
@@ -228,26 +228,30 @@ def save_settings():
         }
 
         # Disabled checkboxes are absent even if credentials return before POST.
-        settings = cloud_settings()
-        if not settings.valid:
+        if not cloud_settings().valid:
             flash("Check cloud_archive in config.yaml before saving cloud settings.", "danger")
             return redirect(url_for('cloud_archive.index'))
-        provider = settings.provider
-        provider_connected = bool(provider) and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)
-        delete_unsynced = None
-        if provider_connected and request.form.get('retention_provider') == provider:
-            keep_until_synced = 'keep_clips_until_synced' in request.form
-            delete_unsynced = not keep_until_synced
-            config_updates['cloud_archive.delete_unsynced'] = delete_unsynced
+        provider = request.form.get('retention_provider')
+        if provider:
+            from services.cloud_rclone_service import _credential_lock
 
-        _update_config_yaml(config_updates)
+            def for_current_provider(cfg):
+                if (cfg.get('cloud_archive', {}).get('provider') == provider
+                        and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)):
+                    config_updates['cloud_archive.delete_unsynced'] = 'keep_clips_until_synced' not in request.form
+                return config_updates
+
+            with _credential_lock:
+                _update_config_yaml(for_current_provider)
+        else:
+            _update_config_yaml(config_updates)
 
         flash("Cloud sync settings saved.", "success")
         logger.info(
             "Cloud sync settings updated: folders=%s, priority=%s, "
-            "bw=%d Mbps, delete_unsynced=%s (provider_connected=%s)",
+            "bw=%d Mbps, delete_unsynced=%s",
             sync_folders, priority_order, max_upload_mbps,
-            delete_unsynced, provider_connected,
+            config_updates.get('cloud_archive.delete_unsynced'),
         )
     except Exception:
         logger.exception("Failed to save cloud sync settings")
