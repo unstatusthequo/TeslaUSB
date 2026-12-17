@@ -180,6 +180,10 @@ class CopySlice:
             raise archive_worker._CopyTimeBudgetExceeded('yielding opaque snapshot')
 
 
+class DifferentBytes(OSError):
+    """A comparison found unequal bytes or lengths."""
+
+
 def _stream_original(src, dst, size, policy, *, before=None):
     interval = policy.interval
     hashing = dst is None
@@ -206,7 +210,7 @@ def _stream_original(src, dst, size, policy, *, before=None):
             if os.write(dst, data) != len(data):
                 raise OSError('short preservation write')
         elif os.read(dst, len(data)) != data:
-            raise OSError('preserved copy differs')
+            raise DifferentBytes('preserved copy differs')
         remaining -= len(data)
         until_pause -= len(data)
         delay = 0
@@ -231,9 +235,13 @@ def verify_playable(source, dest, stamp, expected, policy):
 
         if not unchanged():
             raise archive_worker._CopyDeferred('recording changed before readback')
-        _stream_original(src.fileno(), dst.fileno(), expected.size, policy, before=stamp)
-        if not unchanged():
-            raise archive_worker._CopyDeferred('recording changed during readback')
+        try:
+            if stamp.size != expected.size:
+                raise DifferentBytes('archive length differs')
+            _stream_original(src.fileno(), dst.fileno(), expected.size, policy, before=stamp)
+        finally:
+            if not unchanged():
+                raise archive_worker._CopyDeferred('recording changed during readback')
 
 
 def _check_space(archive_root, size):
@@ -331,8 +339,27 @@ def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
                 raise OSError('conflict copy replaced')
 
 
+class Preservation:
+    """One owner decision. Only a private SD partial can stay open between turns."""
+
+    def __init__(self, **limits):
+        self.limits = limits
+        self.revision = None
+        self.outputs = {}
+        self.policy = None
+        self.worked = False
+        self.pause_due = 0
+
+    def close(self):
+        if self.policy and self.policy.partial:
+            self.policy.partial.close()
+        self.policy = None
+        self.outputs = {}
+        self.revision = None
+
+
 def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
-             revision: str) -> dict[str, list[int]]:
+             revision: str, progress=None) -> dict[str, list[int]]:
     if not re.fullmatch('[0-9a-f]{64}', revision):
         raise OSError('invalid conflict revision')
     _check_running()
@@ -343,13 +370,31 @@ def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
         target = _output_directory(stack, root, revision, create=True)
         required = sum(stamp.size for alias, (_, stamp) in files.items()
                        if _file_stamp(target, alias + '.clip') is None)
-        _check_space(archive_root, required)
-        outputs = {}
+        progress = progress or Preservation()
+        if progress.policy and progress.policy.partial:
+            required -= progress.policy.stamp.size
+        _check_space(archive_root, max(0, required))
+        outputs = progress.outputs
+        if outputs:
+            verify_outputs(archive_root, outputs)
         for alias, (fd, stamp) in files.items():
             _check_running()
             name = alias + '.clip'
             path = os.path.join('.conflicts', revision, name)
-            outputs[path] = _preserve_one(stack, target, name, fd, stamp, archive_root)
+            if path in outputs:
+                continue
+            policy = CopySlice(archive_root, prior=progress.policy, **progress.limits)
+            progress.policy = policy
+            try:
+                outputs[path] = _preserve_one(stack, target, name, fd, stamp, archive_root, policy=policy)
+            except archive_worker._CopyTimeBudgetExceeded:
+                progress.pause_due = policy.pause_due
+                raise
+            if policy.partial:
+                policy.partial.close()
+            progress.policy = None
+            if policy.deadline is not None and len(outputs) < len(files):
+                raise archive_worker._CopyTimeBudgetExceeded('yielding between versions')
         os.fsync(target)
         if snapshot(paths, archive_root) != view:
             raise OSError('conflict evidence changed during preservation')

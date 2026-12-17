@@ -11,6 +11,7 @@ python -m pytest -q -rs --tb=short \
   tests/test_{safe_mode,session,image_presentation,web_fsck,repair_copy}.py \
   tests/test_{session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
   tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py \
+  tests/test_{archive_versions,archive_opaque,archive_opaque_store,pipeline_queue_dualwrite}.py \
   tests/test_{cloud_archive_blueprint,rclone_lsf_batched}.py
 ```
 
@@ -27,6 +28,9 @@ claiming coverage. Each run creates fresh images, clips and databases.
 | Lose credentials between cleanup passes or run out of space during disconnect (#72) | With a provider selected, automatic protection keeps unverified clips through two restarts. Restore matching credentials and check exact clip evidence. A completed disconnect ends automatic protection. Explicit keep survives. | [Watchdog](../../tests/test_archive_watchdog.py), [Cloud page](../../tests/test_cloud_archive_blueprint.py), [destination](../../tests/test_prune_destination.py) |
 | Full archive, then stop after publication but before the queue commit (#42) | Capacity cleanup keeps the pending backup. Repeated recovery leaves matching SHA-256 hashes, a consistent SQLite database, one completed job in each archive queue and one indexing job. | [Archive watchdog](../../tests/test_archive_watchdog.py) |
 | Run cleanup during a review, after reservation, on low space or after a failed decision commit (#70) | Both queue readers retain the disputed bytes. Two restarts reuse the same protected copies with matching SHA-256 hashes. Normal retention resumes only after both jobs finish. | [Mount reconciliation](../../tests/test_archive_mount_reconciliation.py) |
+| Interrupt publication at the hard link, timestamp, file or directory sync, or either queue update (#71) | Both readers retain existing bytes. Two restarts reuse a complete match at its original inode. Only a successful commit triggers indexing. | [Staging](../../tests/test_archive_worker_staging.py), [session recovery](../../tests/test_session_recovery.py) |
+| Replace a source with equal size and nanosecond mtime, race publication, change either file during comparison or lose the claim (#71) | Compare stable bytes and check MP4 structure. Defer changes, retain a missing source's archive as unverified and expose a single disputed job for review. A new copy reads the payload once. | [Worker](../../tests/test_archive_worker.py), [session recovery](../../tests/test_session_recovery.py) |
+| Run out of space between versions or interrupt the owner's decision (#71) | Protect the original, resume without duplicate outputs or failed attempts and let another job run between bounded turns. After confirmed preservation, only the original returns to normal cleanup. | [Conflict recovery](../../tests/test_archive_mount_reconciliation.py) |
 | Reserve a decision or replace a clip during a yield. Lose access to the conflict database (#70) | Age, capacity, critical cleanup and stationary reclamation skip disputed, changed or uncertain files. An eligible clip with the same name in another event still prunes. | [Archive watchdog](../../tests/test_archive_watchdog.py), [stationary cleanup](../../tests/test_reclaim_stationary_recent_clips.py), [destination checks](../../tests/test_prune_destination.py) |
 
 The tests simulate resets, disk usage and command timeouts. They run the

@@ -158,7 +158,7 @@ The Pi presents **TeslaCam**, **LightShow**, and an optional **Music** drive to 
 
 Clips you add to TeslaCam in Edit Mode keep one archive job when you return to Present Mode. The archive worker reads from the mounted TeslaCam view. When it continues a job from the other mount, it saves any suspended copy in `.staging/recovered/` before it starts a fresh copy.
 
-A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. Only a complete, validated copy replaces the destination. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists.
+A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. The worker publishes a complete, validated copy only at an empty destination. Keep the archive on a Linux filesystem that supports hard links and directory sync, such as ext4. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists and the destination is empty.
 
 At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.
 
@@ -185,6 +185,10 @@ The [session service](templates/teslausb-session.service) records one active ses
 If TeslaUSB cannot save the new session, USB presentation and the web app stay off. Over SSH, check `sudo journalctl -b -u teslausb-session.service` and `df -h /var/lib/teslausb`. Preserve the card before fixing storage errors. Install the updated scripts and units together with [setup_usb.sh](setup_usb.sh) on a spare card.
 
 After a restart, the archive worker requeues unfinished work without counting a failed copy. It waits for an unavailable drive and reports missing clips once the drive is mounted. Look for incomplete copies in `~/ArchivedClips/.staging/recovered/` under the default configuration. You may need `sudo` to inspect them over SSH. These files can be incomplete or unplayable. They stay on disk until you remove them. Back up important files first. Keep the staging directory and archive on the same filesystem. If recovery cannot save a partial or update the queue, the worker pauses and retries.
+
+An interruption can leave a complete recording in the archive before the job finishes. On retry, the worker compares the source and archive byte for byte in bounded turns. It checks MP4 structure and verifies that both files stayed the same. An exact match keeps the existing file. The worker syncs the file and directories and commits both queue records before it requests indexing. New copies need only one pass through the recording.
+
+If the files differ, or the source is missing on a mounted drive, check [Archive conflicts](#review-local-archive-conflicts). The existing recording stays in place. A missing source leaves its identity unverified. An offline drive alone leaves the job pending until the drive returns.
 
 As it drains the queue, the worker checks older jobs that use both TeslaCam mount paths for the same clip. It compares the full path within TeslaCam, the recorded file size and modification time, and the files on any mounted aliases. Once a byte-for-byte verified archive satisfies both jobs, the worker completes their queue records together. It can reuse a copy that reached its final location before a restart.
 
@@ -291,6 +295,8 @@ The standard Pi web service uses HTTP. Only the count is public on the conflict 
 
 ### Choose what to keep
 
+A single job can appear here when its archive path already contains another recording. If you need both versions, use **Preserve versions** while the source is still available. The camera can rotate a source out of TeslaCam while a review is pending. A missing source cannot be recovered from the queue.
+
 Opening or refreshing a review never queues work. Compare the job IDs, recorded sizes and times, current sources, archive and partials. Older jobs lack content hashes. Matching sizes and times cannot prove which bytes were originally queued. A recovered partial with a matching name might belong to another recording. Leave it in place.
 
 - **Recheck** asks the worker to retry its usual checks. If a view is stale, refresh and review the new evidence. Wait for active copies to finish. A previous conflict between mounted sources requires both sources for verification. Do not force a second mount.
@@ -301,7 +307,7 @@ Refresh **Recent activity** to check the outcome, including after a lost connect
 
 Age limits, space pressure and **Reclaim stationary RecentClips** leave the disputed archive file in place while a review or decision is pending. This protection applies even when you allow deletion of unsynced clips. Cleanup can still remove eligible files with the same name in other events.
 
-If cleanup cannot check the conflict records, it skips the file. A partial preservation or an interrupted request keeps the original protected. Once the worker records a resolution for both jobs, normal retention applies to the original again. Protected copies and recovered partials stay outside cleanup.
+If cleanup cannot check the conflict records, it skips the file. A partial preservation or an interrupted request keeps the original protected. Once the worker resolves every job in the review, normal retention applies to the original again. Protected copies and recovered partials stay outside cleanup.
 
 Protected files use the `.clip` extension and keep their original bytes. Copy them off the card and use the original extension to inspect a copy. These files stay outside automatic video cleanup and still consume space. Preservation needs an existing archive directory on Linux with procfs, anonymous temporary files and hard links, as on a typical ext4 installation. Unsupported storage leaves the jobs pending.
 
