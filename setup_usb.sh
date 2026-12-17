@@ -898,9 +898,6 @@ else
   echo "All required packages already installed; skipping apt install."
 fi
 
-trap - EXIT
-
-# Verify a complete download before changing the installed executable.
 install_official_rclone() (
   local arch staging version name url digest
   arch=$(dpkg --print-architecture) || return 1
@@ -941,6 +938,8 @@ if [ "$(printf '%s\n' "$RCLONE_MIN_VERSION" "$RCLONE_CURRENT" | sort -V | head -
 else
   echo "rclone v${RCLONE_CURRENT} already meets minimum v${RCLONE_MIN_VERSION}"
 fi
+
+trap - EXIT
 
 # Ensure hostapd/dnsmasq don't auto-start outside our controller
 systemctl disable hostapd 2>/dev/null || true

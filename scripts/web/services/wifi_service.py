@@ -560,25 +560,30 @@ def forget_network(connection_name: str) -> dict:
         return {"success": False, "message": "Select a unique saved network"}
 
     target = matches[0]["uuid"]
-    active = active_uuid()
-    if not active:
-        return {"success": False, "message": "Cannot verify the active Wi-Fi profile"}
+    original = active_uuid()
+    if not original or [n["uuid"] for n in saved if n["active"]] != [original]:
+        return {"success": False, "message": "Wi-Fi changed. Kept the saved profile."}
 
-    if target == active:
+    replacement = original
+    if target == original:
         for network in saved:
             uid = network["uuid"]
             if uid != target and secure_station("uuid", uid) and _activate_uuid(uid):
-                active = uid
+                replacement = uid
                 break
-        else:
-            message = "No verified replacement. Kept the saved profile."
-            if not active_uuid():
+
+    secured = replacement != target and secure_station("uuid", replacement)
+    confirmed = active_uuid()
+    if not secured or confirmed != replacement:
+        message = "No verified replacement. Kept the saved profile."
+        if not confirmed:
+            if secure_station("uuid", original) and _activate_uuid(original):
+                message += " Restored the previous network."
+            elif not active_uuid():
                 message += (" Fallback AP requested." if _start_fallback_ap()
                             else " Could not start the fallback AP.")
-            return {"success": False, "message": message}
+        return {"success": False, "message": message}
 
-    if active_uuid() != active:
-        return {"success": False, "message": "Wi-Fi changed. Kept the saved profile."}
     try:
         subprocess.run(
             ["sudo", "-n", "nmcli", "connection", "delete", "uuid", target],
