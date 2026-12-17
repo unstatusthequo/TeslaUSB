@@ -63,6 +63,26 @@ Publish a new pair of samples together as soon as they are available. Polls read
 | `queue` | Pending local archive files and bytes, including jobs in progress or under review. |
 | `storage` | Free archive bytes and estimated seconds of recording headroom. |
 
+## Check storage health
+
+Open **Settings** > **Storage Health**. The panel takes a snapshot when you open it. Select **Refresh** to check again. The heading shows your browser's local time. Ages describe the observations at refresh. Check **Recording Status** for individual camera gaps and **Storage forecast** for recording headroom and archive delays.
+
+The most urgent result appears first. Each reading includes a reason and a next step.
+
+| Result | What to do |
+| --- | --- |
+| Critical | Recording or storage may be at risk. When parked, preserve readable footage on separate storage. Verify copies before freeing space. Inspect damaged images offline. |
+| Degraded | Check recent clips and the storage connection. Look for missing angles, repeated repairs, timeouts or CRC errors. |
+| Warning | Review the indicated risk, such as an interrupted session, a backlog or a power drop. Keep both versions of an [archive conflict](#review-local-archive-conflicts) until verified. |
+| Unknown | Evidence is missing, stale or inconclusive. Refresh while the car is recording. A failed or skipped check leaves filesystem health unknown. |
+| Healthy | Available checks found no current issue. Confirm a new clip in the car before relying on recording. |
+
+**Latest verified backup** reports the latest recorded check for one event or clip at the configured destination. A size match can miss corruption. A hash match covers only the files checked. Check **Cloud** > **Sync Queue** for other items. The dashboard never starts an upload or contacts the provider.
+
+After replacing a card, wait for a new monitor sample and refresh. Previous image checks and backup records may refer to earlier media. A clean image check counts for up to 30 days. Workload and latency cannot establish card age or remaining life. Unsupported wear data stays unavailable.
+
+The panel reads existing observations and files. It never starts a filesystem check, switches USB modes or repairs an image. Keep the original intact and use exclusive offline access for recovery.
+
 ## Check storage and catch-up time
 
 Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapshot. **Download redacted JSON** saves the displayed sample in your browser. It includes aggregate sizes, rates, durations, counts and status codes. It excludes filenames, clip times, coordinates, media, credentials, logs and error messages. TeslaUSB sends nothing to a support service.

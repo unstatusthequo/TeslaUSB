@@ -22,6 +22,15 @@ def recording_status():
     return response
 
 
+@api_bp.get("/storage/health")
+def storage_health():
+    from services.storage_health import snapshot
+
+    response = jsonify(snapshot())
+    response.cache_control.no_store = True
+    return response
+
+
 @api_bp.get("/storage/forecast")
 def storage_forecast():
     from services.storage_forecast import snapshot
