@@ -10,6 +10,7 @@ import threading
 import yaml
 
 from config import CONFIG_YAML
+from helpers.config_yaml import load_config_yaml
 
 
 config_update_lock = threading.Lock()
@@ -24,7 +25,7 @@ def update_config_yaml(updates: dict) -> None:
     """
     with config_update_lock:
         with open(CONFIG_YAML, 'r') as f:
-            cfg = yaml.safe_load(f) or {}
+            cfg = load_config_yaml(f) or {}
 
         for key, value in updates.items():
             keys = key.split('.')

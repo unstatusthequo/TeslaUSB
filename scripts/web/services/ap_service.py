@@ -5,6 +5,7 @@ import subprocess
 import yaml
 
 from config import GADGET_DIR
+from helpers.config_yaml import load_config_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def update_ap_config(ssid: str, passphrase: str):
     # Read current config
     try:
         with open(CONFIG_YAML, "r") as f:
-            config = yaml.safe_load(f)
+            config = load_config_yaml(f)
     except Exception as e:
         raise RuntimeError(f"Failed to read config.yaml: {e}")
 

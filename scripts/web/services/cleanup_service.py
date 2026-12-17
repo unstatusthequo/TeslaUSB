@@ -651,9 +651,9 @@ def migrate_legacy_cleanup_config(
                 config_yaml_path = str(Path(gadget_dir) / 'config.yaml')
 
         try:
-            import yaml  # local import keeps import-time cost off the hot path
+            from helpers.config_yaml import load_config_yaml
             with open(config_yaml_path, 'r') as f:
-                cfg = yaml.safe_load(f) or {}
+                cfg = load_config_yaml(f) or {}
             if not isinstance(cfg, dict):
                 cfg = {}
         except Exception as e:  # noqa: BLE001

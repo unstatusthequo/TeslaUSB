@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from helpers.config_yaml import load_config_yaml
+
 
 @dataclass(frozen=True)
 class CloudSettings:
@@ -44,23 +46,8 @@ def cloud_settings() -> CloudSettings:
         return CloudSettings("", "", False, valid=False)
 
 
-class _CloudSettingsLoader(yaml.SafeLoader):
-    def flatten_mapping(self, node):
-        # Validate inherited keys too, before PyYAML collapses duplicates into a dict.
-        super().flatten_mapping(node)
-        seen = set()
-        for key, value in node.value:
-            if key.value in ("cloud_archive", "provider", "remote_path", "delete_unsynced"):
-                if key.value in seen:
-                    raise ValueError("Duplicate cloud setting")
-                seen.add(key.value)
-            if (key.value == "delete_unsynced" and value.tag == "tag:yaml.org,2002:bool"
-                    and value.value.lower() not in ("true", "false")):
-                raise ValueError("Use true, false or null for delete_unsynced")
-
-
 def parse_cloud_settings(text: str) -> CloudSettings:
-    config = yaml.load(text, Loader=_CloudSettingsLoader)
+    config = load_config_yaml(text)
     if not isinstance(config, dict) or not isinstance(config.get("cloud_archive"), dict):
         raise ValueError("Invalid cloud settings")
     cloud = config["cloud_archive"]
