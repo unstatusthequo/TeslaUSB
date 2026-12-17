@@ -304,3 +304,58 @@ def test_timezone_and_optional_angles(window, archive, monkeypatch):
     window.collect()
     assert window.latest()['state'] == 'protected'
     assert len(window.latest()['ids']) == 6
+
+
+def test_scan_crossing_deadline_must_rescan(window, archive, monkeypatch):
+    window.preserve()
+    scan = window._candidates
+
+    def late_close(row):
+        result = scan(row)
+        clip(archive, -60, 'front')
+        monkeypatch.setattr('time.time', lambda: NOW + 500)
+        return result
+
+    monkeypatch.setattr(window, '_candidates', late_close)
+    window.collect()
+    assert window.latest()['state'] == 'collecting'
+    monkeypatch.setattr(window, '_candidates', scan)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+
+
+def test_discovered_camera_survives_interrupted_scan(window, archive, monkeypatch):
+    window.preserve()
+    clip(archive, -60, 'front')
+    angle = clip(archive, -60, 'right_pillar')
+    with monkeypatch.context() as fault:
+        def stop(*args):
+            raise SystemExit
+
+        fault.setattr(vault, '_copy', stop)
+        with pytest.raises(SystemExit):
+            window.collect()
+    angle.unlink()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'partial'
+    assert window.latest()['missing'] == [dict(angle='right_pillar', start=NOW - 60, end=NOW)]
+
+
+def test_stale_recording_does_not_hide_other_events(window, archive, monkeypatch):
+    clip(archive, -60, 'front', 'SavedClips/valid')
+    (archive / 'SavedClips/unavailable').mkdir()
+    clip(archive, -60, 'back', 'SentryClips/second')
+    config.config['incident']['expected_cameras'] = ['front', 'back']
+    window.preserve()
+    original = window.files._directory
+
+    def disappear(stack, path, *args, **kwargs):
+        if path == 'unavailable':
+            raise FileNotFoundError
+        return original(stack, path, *args, **kwargs)
+
+    monkeypatch.setattr(window.files, '_directory', disappear)
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'

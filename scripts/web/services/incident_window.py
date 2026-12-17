@@ -95,6 +95,8 @@ def latest():
 def preserve():
     now = int(time.time())
     settings = config.config.get('incident', {})
+    if not isinstance(settings, dict):
+        raise ValueError('invalid incident settings')
     before = settings.get('before_seconds', 120)
     after = settings.get('after_seconds', 60)
     if any(type(v) is not int or not 0 <= v <= 900 for v in (before, after)) or not before + after:
@@ -135,11 +137,14 @@ def _entries(fd, depth):
                 if entry.name.lower().endswith('.mp4'):
                     yield entry.name
             elif depth and entry.is_dir(follow_symlinks=False):
-                with ExitStack() as stack:
-                    child = files._directory(stack, entry.name, fd)
-                    if files._mount_id(child) == files._mount_id(fd):
-                        for name in _entries(child, depth - 1):
-                            yield entry.name + '/' + name
+                try:
+                    with ExitStack() as stack:
+                        child = files._directory(stack, entry.name, fd)
+                        if files._mount_id(child) == files._mount_id(fd):
+                            for name in _entries(child, depth - 1):
+                                yield entry.name + '/' + name
+                except OSError:
+                    continue
 
 
 def _candidates(row):
@@ -212,12 +217,16 @@ def _collect(db, row):
     db.execute("UPDATE requests SET state='collecting' WHERE id=? AND state='received'", (request,))
     clips = {(c['stamp'], c['angle']): c for c in db.execute(
         'SELECT * FROM clips WHERE request=?', (request,))}
-    found = _candidates(row)
-    slots = clips.keys() | found.keys()
-    sealed = set()
     settle = max(config.ARCHIVE_QUEUE_STABLE_WRITE_AGE_SECONDS,
                  config.ARCHIVE_QUEUE_RECENT_CLIPS_STABLE_WRITE_AGE_SECONDS)
     final = time.time() >= row['end'] + _SEGMENT + settle + 120
+    found = _candidates(row)
+    slots = clips.keys() | found.keys()
+    expected = set(row['angles'].split(','))
+    angles = expected | {a for _, a in slots}
+    if angles != expected:
+        db.execute('UPDATE requests SET angles=? WHERE id=?', (','.join(sorted(angles)), request))
+    sealed = set()
     for slot in sorted(slots):
         prior = clips.get(slot)
         try:
@@ -230,7 +239,6 @@ def _collect(db, row):
             db.execute('UPDATE clips SET sealed=? WHERE request=? AND stamp=? AND angle=?',
                        (protected, request, *slot))
 
-    angles = set(row['angles'].split(',')) | {a for _, a in slots}
     missing = _gaps(row, angles, sealed)
     problem = ''
     state = 'collecting'
@@ -241,9 +249,9 @@ def _collect(db, row):
         else:
             state = 'protected'
     # A tap during a copy invalidates this scan's coverage decision.
-    db.execute("""UPDATE requests SET state=?, missing=?, problem=?, angles=?
+    db.execute("""UPDATE requests SET state=?, missing=?, problem=?
                   WHERE id=? AND taps=?""",
-               (state, json.dumps(missing), problem, ','.join(sorted(angles)), request, row['taps']))
+               (state, json.dumps(missing), problem, request, row['taps']))
 
 
 def collect():
