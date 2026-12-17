@@ -343,3 +343,69 @@ def test_blocked_mode_cannot_overwrite_a_busy_image(present, tmp_path):
         trace, _ = present('--boot', rc=75)
     assert 'bind' not in trace
     assert image.read_bytes() == original
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_previous_timeout_cannot_bypass_ownership_or_validation(tmp_path, monkeypatch, busy):
+    from types import SimpleNamespace
+
+    from helpers import image_check
+
+    image = tmp_path / 'cam.img'
+    image.write_bytes(bytes(512))
+    elapsed = 0.0
+    checks = []
+
+    def probe(command, *, timeout, **kwargs):
+        nonlocal elapsed
+        if command[-1] == 'previous':
+            assert 0 < timeout <= 0.3
+            elapsed += timeout
+            raise subprocess.TimeoutExpired(command, timeout, output=b'orderly\n')
+        if command[0] == 'losetup':
+            return subprocess.CompletedProcess(command, 0, b'loop' if busy else b'')
+        if command[0] == 'blkid':
+            return subprocess.CompletedProcess(command, 0, b'vfat')
+        checks.append(command[-3:-1])
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.delenv('TESLAUSB_CHECK_START', raising=False)
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda _: None, time=lambda: 0)
+    monkeypatch.setattr(image_check, 'time', clock)
+    monkeypatch.setattr(image_check.subprocess, 'run', probe)
+    result = image_check.presentation('boot', True, [image])
+    assert elapsed > 0
+    assert result['previous'] == 'unknown'
+    assert result['safe_to_bind'] is (not busy)
+    assert result['checks'][0]['outcome'] == ('busy' if busy else 'errors')
+    assert checks == ([] if busy else [['fsck.vfat', '-n']])
+
+
+@pytest.mark.parametrize('published', [False, True])
+def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, published):
+    from helpers import config_updater
+
+    config = tmp_path / 'config.yaml'
+    config.write_text('disk_images:\n  boot_fsck_enabled: true\n  cam_name: test.img\n')
+    shutil.copy(ROOT / 'scripts/config.sh', tmp_path)
+    monkeypatch.setattr(config_updater, 'CONFIG_YAML', str(config))
+    replace = os.replace
+
+    def interrupt(src, dest):
+        if published:
+            replace(src, dest)
+        raise SystemExit('power cut')
+
+    def boot_settings():
+        return subprocess.check_output(
+            ['bash', '-ec', 'source ./config.sh; echo "$BOOT_FSCK_ENABLED $IMG_CAM_NAME"'],
+            cwd=tmp_path, text=True, timeout=5,
+        ).strip()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(config_updater.os, 'replace', interrupt)
+        with pytest.raises(SystemExit, match='power cut'):
+            config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
+    assert boot_settings() == ('false test.img' if published else 'true test.img')
+    config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
+    assert boot_settings() == 'false test.img'

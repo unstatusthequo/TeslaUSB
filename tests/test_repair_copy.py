@@ -1,4 +1,5 @@
 import errno
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +39,29 @@ def test_offline_repair_preserves_original(tmp_path, fs, options, offset, dirty)
         image.seek(offset)
         image.write(bytes([dirty]))
     original = source.read_bytes()
+    before = sha256(original).digest()
+    child = """
+import os, signal, sys
+from helpers import repair_copy
+
+inspect = repair_copy.inspect_fd
+def cut_after_repair(fd, deadline, *, repair=False):
+    result = inspect(fd, deadline, repair=repair)
+    if repair and result["outcome"] == "checked":
+        print("repair complete", flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+repair_copy.inspect_fd = cut_after_repair
+repair_copy.repair_copy(*sys.argv[1:])
+"""
+    interrupted = subprocess.run([sys.executable, "-c", child, source, dest],
+                                 cwd=CLI.parents[1], capture_output=True, text=True, timeout=20)
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr
+    assert "repair complete" in interrupted.stdout
+    assert list(tmp_path.iterdir()) == [source]
+    assert sha256(source.read_bytes()).digest() == before
+
     missing = run(source, dest)
     assert missing.returncode == 2 and "--confirm" in missing.stderr
     assert not dest.exists()

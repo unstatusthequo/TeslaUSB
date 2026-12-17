@@ -1,3 +1,4 @@
+import re
 import shlex
 import sys
 import time
@@ -133,3 +134,40 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
         assert f"--on-active={delay}s" in command
         assert "--timer-property=AccuracySec=1s" in command
         assert command[-3:] == ["/usr/bin/python3", helper, "stable"]
+
+
+def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch):
+    from helpers import session
+
+    setup = (Path(__file__).parents[1] / "setup_usb.sh").read_text()
+    timeout, = re.findall(r"^watchdog-timeout\s*=\s*(\d+)$", setup, re.MULTILINE)
+    usb = unit("present_usb_on_boot")["Service"]
+    delay, = re.findall(r"--on-active=(\d+)s", usb["ExecStartPost"])
+    reset, stable = int(timeout), int(delay)
+    assert int(usb["TimeoutStartSec"]) < reset < stable
+
+    monkeypatch.setattr(session, "RECORD", tmp_path / "session.json")
+    monkeypatch.setattr(session, "SYNCED", tmp_path / "synchronized")
+    monkeypatch.setattr(session, "_boot_id", safe_mode._boot_id)
+
+    def start(boot, seconds, expected):
+        assert run(boot, seconds) == expected
+        monkeypatch.setattr(session, "time", safe_mode.time)
+        session.begin()
+        observed = session.status()
+        assert observed["result"] == ("unknown" if boot == 1 else "interrupted")
+        assert observed["time_confidence"] == "unverified"
+        assert run(boot, seconds + 86400) == expected
+        monkeypatch.setattr(session, "time", safe_mode.time)
+        session.begin()
+        assert session.status() == observed
+
+    for boot, seconds in enumerate((240, 120, 0), 1):
+        start(boot, seconds, (0, False))
+        assert run(boot, seconds + stable, "stable") == (0, False)
+
+    start(4, 0, (0, False))
+    start(5, reset, (0, False))
+    start(6, 2 * reset, (2, True))
+    assert run(6, 2 * reset + 600, "stable") == (0, True)
+    start(7, 0, (0, False))
