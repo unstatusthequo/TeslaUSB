@@ -134,6 +134,9 @@
     </div>
 
     {% include "recording_status.html" %}
+    {% if request.remote_addr in ('127.0.0.1', '::1') %}
+    <a class="btn btn-primary" href="/incident">Preserve incident</a>
+    {% endif %}
     {% include "storage_health.html" %}
     {% include "storage_forecast.html" %}
 

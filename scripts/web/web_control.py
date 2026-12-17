@@ -37,6 +37,7 @@ app.config['USE_X_SENDFILE'] = False  # Disabled - requires nginx/apache
 app.config['TEMPLATES_AUTO_RELOAD'] = False  # Disable template watching - saves memory
 
 # Register blueprints
+from blueprints.incident import incident_bp
 from blueprints import (
     mode_control_bp,
     videos_bp,
@@ -82,6 +83,7 @@ app.register_blueprint(storage_retention_bp)
 app.register_blueprint(jobs_bp)
 app.register_blueprint(system_health_bp)
 app.register_blueprint(settings_advanced_bp)
+app.register_blueprint(incident_bp)
 # Register captive portal blueprint LAST to avoid conflicting with other routes
 app.register_blueprint(captive_portal_bp)
 

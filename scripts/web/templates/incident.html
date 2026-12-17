@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preserve incident | TeslaUSB</title>
+<style nonce="{{ nonce }}">
+  :root { color-scheme: dark; font: 1rem/1.5 system-ui, sans-serif; background: #10151b; color: #f2f5fa }
+  main { max-width: 33rem; margin: 7vh auto; padding: 1rem }
+  h1 { font-size: 1.8rem; margin: .5rem 0 }
+  p, li { color: #bdcbd9 }
+  label, small { font-weight: 600 }
+  small { color: #81daca; letter-spacing: .09em }
+  input, button { box-sizing: border-box; font: inherit; width: 100%; padding: .85rem; border-radius: .6rem; margin: .5rem 0 }
+  input { background: #1b2530; border: 1px solid #8092a6 }
+  button { font-weight: 700; color: #072720; background: #81daca; border: none; cursor: pointer }
+  button:disabled { opacity: .55 }
+  section { margin-top: 1.5rem; border-top: 1px solid #334553 }
+  h2 { font-size: 1.2rem }
+  ul { padding-left: 1.25rem }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere }
+  #error { color: #ffbb91 }
+</style>
+</head>
+<body>
+<main>
+  <small>TESLAUSB / LOCAL</small>
+  <h1>Preserve incident</h1>
+  <p>Use while parked. A request saves available camera clips around the moment you press the button. Check the result before relying on it.</p>
+  <div id="login">
+    <label for="token">Incident token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false">
+    <button id="unlock">Unlock</button>
+  </div>
+  <button id="preserve" hidden>Preserve incident</button>
+  <p id="error" role="alert"></p>
+  <section hidden id="result">
+    <h2 id="state" role="status"></h2>
+    <p id="summary"></p>
+    <p id="problem"></p>
+    <ul id="gaps"></ul>
+    <details id="records"><summary>Signed vault IDs</summary><pre id="ids"></pre></details>
+  </section>
+</main>
+<script nonce="{{ nonce }}">
+const byId = id => document.getElementById(id);
+const labels = {
+  received: 'Request received', collecting: 'Collecting', protected: 'Protected',
+  partial: 'Partial', failed: 'Failed'
+};
+const stamp = seconds => new Date(seconds * 1000).toLocaleString();
+let token = '';
+let timer;
+let busy = false;
+
+function show(report) {
+  byId('login').hidden = true;
+  byId('preserve').hidden = false;
+  byId('result').hidden = !report;
+  if (!report) return;
+  byId('state').textContent = labels[report.state];
+  const count = report.ids.length;
+  byId('summary').textContent = `Request #${report.id} · ${stamp(report.start)} to ${stamp(report.end)} (your local time). ${count} ${count === 1 ? 'clip' : 'clips'} saved.`;
+  byId('records').hidden = report.ids.length === 0;
+  byId('ids').textContent = report.ids.join('\n');
+  byId('gaps').replaceChildren();
+  const pending = ['received', 'collecting'].includes(report.state);
+  byId('problem').textContent = pending
+    ? 'Waiting for clips to close. Press again to extend the window.'
+    : report.problem || 'Coverage uses one-minute filenames. Check current copies with the vault status command.';
+  for (const gap of report.missing) {
+    const item = document.createElement('li');
+    item.textContent = `${gap.angle} · ${stamp(gap.start)} to ${stamp(gap.end)}`;
+    byId('gaps').append(item);
+  }
+  if (pending) timer = setTimeout(() => send('GET'), 5000);
+}
+
+async function send(method) {
+  if (busy) return;
+  busy = true;
+  clearTimeout(timer);
+  if (method === 'POST') byId('result').hidden = true;
+  byId('preserve').disabled = byId('unlock').disabled = true;
+  byId('error').textContent = '';
+  try {
+    const response = await fetch('/api/incident', {
+      method, headers: { Authorization: 'Bearer ' + token }, redirect: 'error', credentials: 'omit'
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      if (response.status === 401) {
+        token = '';
+        byId('login').hidden = false;
+        byId('preserve').hidden = byId('result').hidden = true;
+      }
+      byId('error').textContent = data.error || 'No confirmation. Reload to check the latest request.';
+      return;
+    }
+    show(data);
+  } catch {
+    byId('error').textContent = 'No confirmation. Reload and unlock to check the latest request.';
+  } finally {
+    byId('preserve').disabled = byId('unlock').disabled = false;
+    busy = false;
+  }
+}
+
+byId('unlock').onclick = () => {
+  token = byId('token').value.trim();
+  byId('token').value = '';
+  send('GET');
+};
+byId('preserve').onclick = () => send('POST');
+</script>
+</body>
+</html>
