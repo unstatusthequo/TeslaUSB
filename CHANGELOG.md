@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Local status service
+
+- [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](readme.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.
+
 ### Storage forecast
 
 - [#9](https://github.com/unstatusthequo/TeslaUSB/issues/9) adds [recording and local archive estimates](readme.md#check-storage-and-catch-up-time) and a redacted JSON download to Settings. The event player estimates temporary ZIP space. A separate offline command checks sequential read speed on a write-locked spare SD card.

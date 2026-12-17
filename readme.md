@@ -34,6 +34,35 @@ The check reads MP4 headers for the four most recently modified files per camera
 
 The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
 
+## Read status from a local client
+
+Developers can use `services.status_service.StatusService` in one trusted Python process. It opens no port and adds no routes to the administration app. There is no remote pairing, background sampler or automatic refresh.
+
+The local owner keeps the service object and each revocation handle private. Give each client a separate bearer token through a private channel. The following example uses a simulated client and two samples that the owner has already collected from `recording_status.monitor.snapshot()` and `storage_forecast.snapshot()` in `scripts/web/services`.
+
+```python
+from werkzeug.test import Client
+from services.status_service import StatusService
+
+owner = StatusService()
+handle, token = owner.pair(scope='status', ttl_seconds=900)
+owner.publish(recording, forecast)
+client = Client(owner.app)
+response = client.get('/v1/status', headers={'Authorization': f'Bearer {token}'})
+owner.revoke(handle)
+```
+
+Only `GET /v1/status` accepts the token. Keep tokens out of URLs and logs. A grant lasts 1 to 86,400 seconds. Revocation takes effect on the next request. Restarting clears all grants and the snapshot. The separate `media` and `admin` scopes have no privileges here. Status tokens cannot access media or control the device. Give untrusted clients only request access. Keep the Python callable private too. Its bound method exposes the owner, which can manage grants.
+
+Publish a new pair of samples together as soon as they are available. Polls read only memory. Before the first publication, a paired client gets HTTP 503. After that, check both ages before relying on the last sample. Missing measurements are JSON `null`.
+
+| Version 1 field | Meaning |
+| --- | --- |
+| `snapshot_age_seconds` | Seconds since the owner published the recording and forecast samples. Polling never resets this age. |
+| `recording` | Source state, confirmed gap count for an active sample, last observation in UTC (`observed_at`) and its age in seconds. The state describes the observation and can remain `active` as the sample ages. |
+| `queue` | Pending local archive files and bytes, including jobs in progress or under review. |
+| `storage` | Free archive bytes and estimated seconds of recording headroom. |
+
 ## Check storage and catch-up time
 
 Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapshot. **Download redacted JSON** saves the displayed sample in your browser. It includes aggregate sizes, rates, durations, counts and status codes. It excludes filenames, clip times, coordinates, media, credentials, logs and error messages. TeslaUSB sends nothing to a support service.
