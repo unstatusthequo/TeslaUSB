@@ -17,7 +17,9 @@ branches are tested without mocking the DB or filesystem at all.
 
 from __future__ import annotations
 
+from hashlib import sha256
 import os
+from pathlib import Path
 import sqlite3
 import time
 
@@ -29,6 +31,7 @@ from services import archive_worker
 from services import task_coordinator
 from services.archive_queue import enqueue_for_archive
 from services.mapping_service import _init_db
+from test_archive_worker import _build_minimal_mp4
 
 
 # ---------------------------------------------------------------------------
@@ -2513,3 +2516,79 @@ class TestCapacityPrune:
             "'retention' lock for the entire scan."
         )
 
+
+@pytest.fixture
+def full_archive(tmp_path, db, archive_root, monkeypatch):
+    now = time.time()
+    protected = Path(_make_archive_mp4(archive_root, 'SavedClips/rear.mp4', mtime=now - 2))
+    synced = _make_archive_mp4(archive_root, 'SavedClips/old.mp4', mtime=now - 1)
+    cloud = _make_cloud_db(tmp_path)
+    _record_synced(cloud, synced)
+    _record_synced(cloud, str(protected), status='pending')
+    monkeypatch.setattr(archive_watchdog, '_retention_state', archive_watchdog._retention_state.copy())
+    monkeypatch.setattr(archive_watchdog, '_archive_root', archive_root)
+    monkeypatch.setattr(archive_watchdog, '_db_path', db)
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: False)
+    monkeypatch.setattr(archive_watchdog, '_is_cloud_configured', lambda: True)
+    monkeypatch.setattr(archive_watchdog, '_resolve_cloud_db_path', lambda: cloud)
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_worker, '_state', archive_worker._state.copy())
+    monkeypatch.setattr(archive_worker, '_resolve_disk_thresholds_mb', lambda: (2, 1))
+    monkeypatch.setattr(archive_worker, '_maybe_trigger_critical_cleanup',
+                        lambda root: archive_watchdog.force_prune_now())
+
+    disk = _fake_usage(free_mb=0, total_mb=16)
+    monkeypatch.setattr(archive_worker.shutil, 'disk_usage', lambda _: disk)
+    return protected, Path(synced), disk
+
+
+def test_full_archive_recovers_after_publication_before_queue_commit(
+    tmp_path, db, archive_root, monkeypatch, full_archive,
+):
+    protected, synced, disk = full_archive
+    digest = sha256(protected.read_bytes()).digest()
+    source = tmp_path / 'TeslaCam/SavedClips/front.mp4'
+    source.parent.mkdir(parents=True)
+    clip = _build_minimal_mp4(b'data')
+    source.write_bytes(clip)
+    dest = Path(archive_root) / 'SavedClips/front.mp4'
+
+    def copy():
+        claim = archive_worker._claim_via_pipeline_reader('worker', db)
+        assert claim['source_path'] == str(source)
+        return archive_worker.process_one_claim(
+            claim, db, archive_root, None, chunk_size=512, max_attempts=3, now_fn=lambda: 10**10,
+        )
+
+    assert enqueue_for_archive(str(source), db_path=db)
+    assert copy() == 'pending'
+    assert archive_worker.get_disk_pause_state()['last_free_mb'] == 0
+    assert not dest.exists()
+    assert not synced.exists()
+    assert sha256(protected.read_bytes()).digest() == digest
+    assert archive_queue.list_queue(db_path=db)[0]['attempts'] == 0
+
+    disk.free, disk.used = disk.total, 0
+
+    def cut(*args, **kwargs):
+        raise SystemExit('power cut')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(archive_queue, 'mark_copied', cut)
+        with pytest.raises(SystemExit, match='power cut'):
+            copy()
+    assert dest.read_bytes() == clip
+    assert archive_queue.recover_archive_claims(db)['requeued'] == 1
+    assert copy() == 'copied'
+    for _ in range(2):
+        assert not any(archive_queue.recover_archive_claims(db).values())
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+            assert conn.execute('SELECT status, attempts, dest_path FROM archive_queue').fetchall() == [
+                ('copied', 0, str(dest))]
+            assert conn.execute("SELECT stage, status FROM pipeline_queue WHERE source_path=?",
+                                (str(source),)).fetchall() == [('archive_done', 'done')]
+            assert conn.execute('SELECT file_path FROM indexing_queue').fetchall() == [(str(dest),)]
+        assert sha256(protected.read_bytes()).digest() == digest
+        for path in (dest, source):
+            assert sha256(path.read_bytes()).digest() == sha256(clip).digest()

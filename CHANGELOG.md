@@ -39,6 +39,8 @@ The following changes are on [main](https://github.com/unstatusthequo/TeslaUSB/t
 
 ### Verification
 
+[#43](https://github.com/unstatusthequo/TeslaUSB/issues/43) adds [power interruption tests and a spare-card procedure](docs/contributor/POWER_RECOVERY.md). The tests cover startup timing, delayed session lookup, interrupted repair, config replacement and archive recovery on full media.
+
 The [event download tests](tests/test_video_download_event.py) check filenames and bytes, missing angles, the grid video, flat sessions, and a retry after a failed write. On Linux ARM64, synthetic three-minute events returned all 18 videos in both SavedClips and SentryClips. A separate HTTP test filled a 1 MiB temporary volume, verified the original survived, and confirmed the next smaller download succeeded.
 
 On 2026-12-16, the Linux ARM64 test suite passed at all three code revisions. The baseline passed 2,088 tests, the queue fix passed 2,093, and resumable copying passed 2,102.

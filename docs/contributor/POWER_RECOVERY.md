@@ -1,0 +1,69 @@
+# Test power interruption and recovery
+
+Run the synthetic matrix in a disposable Linux checkout with the project test
+dependencies, Debian yq, util-linux, dosfstools and exfatprogs. Use an
+unprivileged account and a writable temporary filesystem that supports leases
+and unnamed temporary files. Keep network access off and leave host media and
+devices disconnected. From the repository root, run the following in Bash.
+
+```bash
+python -m pytest -q -rs --tb=short \
+  tests/test_{safe_mode,session,image_presentation,web_fsck,repair_copy}.py \
+  tests/test_{session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py
+```
+
+Ordinary pytest discovery includes these cases. Inspect any skips before
+claiming coverage. Each run creates fresh images, clips and databases.
+
+| Interruption or fault | Expected result | Pytest module |
+| --- | --- | --- |
+| Three 120-second boots, failed starts, repeated checks and clock jumps (#37, #39) | Stable starts keep USB eligible even with an interrupted session. Resets before stability trigger recovery on boot three. The live flag survives until reboot. | [Safe mode](../../tests/test_safe_mode.py), [session](../../tests/test_session.py) |
+| Previous-session lookup exceeds its budget, even with partial output (#38) | The decision is unknown. Idle images get read-only validation. Busy images block USB. Check the report and bind trace. | [Presentation](../../tests/test_image_presentation.py), [health](../../tests/test_web_fsck.py) |
+| Stop on either side of config replacement (#42) | A fresh shell reads the old or new boot policy and the same image name. A retry succeeds. | [Presentation](../../tests/test_image_presentation.py) |
+| No space during copy or process killed after FAT or exFAT repair (#38) | No incomplete destination appears. The original hash survives and a fresh repair can publish a verified copy. | [Offline repair](../../tests/test_repair_copy.py) |
+| Stop during a copy, fail a flush or run out of space while preserving partials (#39, #42) | The prior archive survives. Recovery reports blocked storage, then preserves the partial and releases the claim once. | [Worker](../../tests/test_archive_worker.py), [staging](../../tests/test_archive_worker_staging.py), [session recovery](../../tests/test_session_recovery.py) |
+| Full archive, then stop after publication but before the queue commit (#42) | Capacity cleanup keeps the pending backup. Repeated recovery leaves matching SHA-256 hashes, a consistent SQLite database, one completed job in each archive queue and one indexing job. | [Archive watchdog](../../tests/test_archive_watchdog.py) |
+
+The tests simulate resets, disk usage and command timeouts. They run the
+archive prune synchronously and reopen database connections. A process exit
+cannot establish SD card durability after power loss. The watchdog timing
+check compares the installer and service settings. It cannot measure a real reset.
+
+## Optional bench test with a spare card
+
+Run this procedure only with explicit approval for a separate bench test.
+Never interrupt a production vehicle or use an owner's only copy. Use a spare
+Pi, a disposable card and an isolated USB host. Keep uploads off. Use only
+synthetic clips with known lengths, camera names, sequence numbers and SHA-256
+hashes. Keep the manifest and a clean card image on a separate machine.
+
+1. Record the revision, Pi model, OS, card, image sizes and watchdog settings.
+   Use a stopwatch or a monotonic host clock. Start at power-on. Record USB
+   enumeration, the first successful recording write and the first complete
+   playable clip separately. Run three orderly boots for a baseline.
+2. Have the host write numbered clips to the exported TeslaCam volume. Run
+   three 120-second cycles. Confirm the 95-second stability timer fired after
+   USB presentation before each cut. Record any cycle that missed the timer
+   separately. Verify the third stable cycle still presents USB.
+3. From a clean baseline, interrupt two startups after the boot check but
+   before stability, within ten minutes. On the third start check for
+   `/run/teslausb-safe-mode`, absent USB and recovery access over Wi-Fi.
+   Leave power on for just over ten minutes. Reboot once and check USB again.
+4. Repeat from a clean baseline for each cut during a synthetic recording,
+   an archive copy and recovery of an unfinished copy. Restart twice per
+   case. Inspect **Previous Session**, the image report and archive recovery
+   status. Check the [service logs](../../readme.md#upgrade-or-recover) for
+   watchdog resets. Leave watchdog protection enabled throughout.
+5. After each run, stop writes and shut down before offline inspection.
+   Compare completed files with the manifest. Log missing sequence numbers,
+   incomplete clips and seconds of missing coverage per camera, including
+   the last clip before each cut and the first after restart. Compare boot
+   times with the baseline. Stop on a changed completed file, a reset loop
+   or unexplained loss. Preserve the card for inspection.
+
+Record one row per boot. Mark an unavailable measurement as unknown.
+A successful host write cannot establish in-vehicle recording coverage.
+
+| Case and run | USB / first write / playable (s) | Expected / playable clips by camera | Gap (s) | Hash mismatches | Session, USB, archive and watchdog results |
+| --- | --- | --- | --- | --- | --- |
+| | | | | | |

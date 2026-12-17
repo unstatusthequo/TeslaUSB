@@ -125,6 +125,8 @@ The command requires exclusive access to the source and repairs a private copy. 
 
 ## Upgrade or recover
 
+See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for synthetic checks and a separate, opt-in spare-card procedure.
+
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
 2. Avoid [upgrade.sh](upgrade.sh) on this branch. It can discard local changes with `git reset --hard origin/main`. Its download fallback points to the original repository.
 3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
