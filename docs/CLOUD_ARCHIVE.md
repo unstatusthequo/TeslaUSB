@@ -101,9 +101,25 @@ Select **Sync Now** to retry eligible work. The worker checks the destination ag
 
 TeslaUSB saves the local file list before transfer, including metadata files. It waits if the inventory changes during the check. An empty file, a missing advertised hash, or an unreadable listing prevents verification. After a copy, the worker checks the entire inventory again. A partial event cannot authorize cleanup when cloud protection is enabled.
 
-Protected cleanup checks the exact archived clip against its last verification for the current destination. The worker recognizes flat clips under `ArchivedClips`. An event record alone cannot authorize deleting a separate local copy. Older clips without this evidence may take up space longer. If you explicitly save **Keep clips until backed up to cloud**, protection continues while disconnected. Reconnect to verify clips or change that setting. With the automatic default, protection applies while a provider is configured. Allowing cleanup of unsynced clips still permits deletion without verification.
+Protected cleanup requires verification for the exact local clip, provider, destination folder and credential identity. The worker recognizes flat clips under `ArchivedClips`. An event record alone cannot authorize deleting a separate local copy. If a clip changes or its event remains incomplete, cleanup keeps it.
 
 After upgrade or a new provider connection, the worker rechecks eligible local recordings. Older backups without a local source cannot be verified. The last check describes the files present at that time. TeslaUSB does not continuously audit remote files for later changes.
+
+## Protect local clips
+
+Both age and space cleanup use `cloud_archive.delete_unsynced` in `config.yaml`. Low space never overrides cloud protection. When the card fills, new archive copies can pause.
+
+| Setting | When cleanup can remove an unverified clip |
+| --- | --- |
+| `null` or omitted | Only in local-only mode, with `provider: ""`. Selecting a provider turns protection on. |
+| `false` | Never, even after disconnecting. |
+| `true` | Whenever other cleanup rules allow it. You can lose the only copy. |
+
+On **Cloud**, the **Keep clips until backed up to cloud** checkbox shows the current protection. Saving while connected sets an explicit choice. A checked box saves `false`. An unchecked box saves `true`. Set `delete_unsynced: null` to restore automatic mode.
+
+Missing, expired or unreadable credentials and failed reconnects leave automatic protection in place. If a disconnect stops after removing credentials, reconnect to resume verification. **Finish disconnect** clears the provider and ends automatic protection. Copy important footage elsewhere first. An explicit keep setting survives either action.
+
+If TeslaUSB cannot read the settings or the provider field is missing, cleanup keeps unverified clips. Check `cloud_archive` for missing or duplicate keys. For deliberate local-only use, set `provider: ""` and `delete_unsynced: null`.
 
 ## Folders to sync
 

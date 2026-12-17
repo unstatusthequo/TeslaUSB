@@ -548,41 +548,17 @@ the DB commit completes AND fsync returns. If power dies mid-upload:
 
 ## Stage 6 — Retention prune
 
-The clip is now on the SD card, indexed, possibly cloud-uploaded.
-Sooner or later retention will reclaim its disk space.
+The archive watchdog checks file ages under `~/ArchivedClips/`. If the archive exceeds its size cap or free space falls below its target, the capacity pass considers the oldest clips first. Both passes apply the same backup and file safeguards.
 
-### `archive_watchdog` — the periodic guard
+### When cleanup requires a verified backup
 
-Runs from `gadget_web`. Walks `~/ArchivedClips/` and asks per-file:
+| `cloud_archive.delete_unsynced` | Age and capacity cleanup |
+| --- | --- |
+| `null` or omitted | Require verification while a provider is selected. An explicit empty provider allows local-only cleanup. |
+| `false` | Require verification even after disconnecting. |
+| `true` | Allow cleanup without a verified backup. Other safeguards still apply. |
 
-1. How old is this clip?
-2. Does it have GPS? Is it part of an indexed trip?
-3. Has it been cloud-synced (`cloud_synced_files.status = synced`)?
-4. Is the SD card running out of space?
-
-Then it picks a **bucket** and acts:
-
-| Bucket           | Criterion                                             | Action                                                    |
-|------------------|-------------------------------------------------------|-----------------------------------------------------------|
-| `kept_has_gps`   | Has GPS, indexed, part of a trip                      | Keep — these are the irreplaceable trip recordings        |
-| `kept_event`     | Sentry / Saved event, recently captured               | Keep                                                       |
-| `kept_synced`    | Recently synced to cloud, within retention horizon    | Keep                                                       |
-| `prune_synced_old` | Synced + older than `default_retention_days`        | Delete file                                                |
-| `prune_unsynced_old` | Unsynced + older + `delete_unsynced` allows it    | Delete file                                                |
-
-### The "delete_unsynced" three-state config
-
-`cloud_archive.delete_unsynced` is **tri-state** (`null` / `false` / `true`):
-
-| Value     | Behavior                                                                  |
-|-----------|---------------------------------------------------------------------------|
-| `null`    | Auto: delete unsynced only when free space drops below the target         |
-| `false`   | Never delete an unsynced clip — keep them forever, even at disk-full risk |
-| `true`    | Delete unsynced clips at the same age as synced ones                      |
-
-The default is `null` (the auto behavior). `false` is for users
-who want a guaranteed local-only retention; `true` is for users
-who treat the cloud as canonical.
+A selected provider keeps automatic protection active through credential failures and interrupted disconnects. Unreadable or ambiguous settings cannot opt out. A synced status alone is insufficient. Cleanup checks the exact local file and current destination, and keeps clips in incomplete events. See [Protect local clips](CLOUD_ARCHIVE.md#protect-local-clips).
 
 ### Sacred trips rule
 
@@ -627,14 +603,11 @@ spam users with banners they can't dismiss with action.
 
 | Condition                                                | Bucket / Action                                                |
 |----------------------------------------------------------|----------------------------------------------------------------|
-| Has GPS + part of a trip                                  | `kept_has_gps` — never deleted by retention                    |
-| Sentry / Saved event, within event retention             | `kept_event`                                                    |
-| Synced, within `default_retention_days`                   | `kept_synced`                                                   |
-| Synced + older than retention                             | `prune_synced_old` — delete file, NULL `video_path` references |
-| Unsynced + `delete_unsynced=null` + free space ok        | Keep                                                             |
-| Unsynced + `delete_unsynced=null` + free space low       | `prune_unsynced_old` — delete                                   |
-| Unsynced + `delete_unsynced=false`                       | Keep regardless                                                  |
-| Unsynced + `delete_unsynced=true` + age past retention   | `prune_unsynced_old` — delete                                   |
+| Verified clip past retention or needed to recover space | Eligible for cleanup subject to file safeguards |
+| Unverified, automatic, provider selected | Keep even under space pressure |
+| Unverified, automatic, provider explicitly empty | Apply age and capacity rules |
+| Unverified, `delete_unsynced=false` | Keep even while disconnected |
+| Unverified, `delete_unsynced=true` | Apply age and capacity rules |
 | Free space critical + worker idle                        | `actionable=true` → banner shown                                |
 | Free space critical + worker actively pruning            | `actionable=false` → banner suppressed                          |
 
@@ -703,9 +676,8 @@ flowchart TD
     O -- no, retry --> N
     O -- yes --> P["mark synced"]
     P --> Q{"retention check"}
-    Q -- has GPS, in trip --> R["kept_has_gps<br/>never delete"]
-    Q -- synced + old --> S["prune_synced_old<br/>file deleted, trip kept"]
-    Q -- unsynced + delete_unsynced=null + low space --> S
+    Q -- proof required and unavailable --> R["keep local clip"]
+    Q -- eligible by age or capacity and safeguards pass --> S["file deleted, trip kept"]
     Q -- user clicks delete --> S
 ```
 

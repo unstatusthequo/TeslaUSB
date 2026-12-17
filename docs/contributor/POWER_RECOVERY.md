@@ -10,7 +10,8 @@ devices disconnected. From the repository root, run the following in Bash.
 python -m pytest -q -rs --tb=short \
   tests/test_{safe_mode,session,image_presentation,web_fsck,repair_copy}.py \
   tests/test_{session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
-  tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py
+  tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py \
+  tests/test_{cloud_archive_blueprint,rclone_lsf_batched}.py
 ```
 
 Ordinary pytest discovery includes these cases. Inspect any skips before
@@ -23,6 +24,7 @@ claiming coverage. Each run creates fresh images, clips and databases.
 | Stop on either side of config replacement (#42) | A fresh shell reads the old or new boot policy and the same image name. A retry succeeds. | [Presentation](../../tests/test_image_presentation.py) |
 | No space during copy or process killed after FAT or exFAT repair (#38) | No incomplete destination appears. The original hash survives and a fresh repair can publish a verified copy. | [Offline repair](../../tests/test_repair_copy.py) |
 | Stop during a copy, fail a flush or run out of space while preserving partials (#39, #42) | The prior archive survives. Recovery reports blocked storage, then preserves the partial and releases the claim once. | [Worker](../../tests/test_archive_worker.py), [staging](../../tests/test_archive_worker_staging.py), [session recovery](../../tests/test_session_recovery.py) |
+| Lose credentials between cleanup passes or run out of space during disconnect (#72) | With a provider selected, automatic protection keeps unverified clips through two restarts. Restore matching credentials and check exact clip evidence. A completed disconnect ends automatic protection. Explicit keep survives. | [Watchdog](../../tests/test_archive_watchdog.py), [Cloud page](../../tests/test_cloud_archive_blueprint.py), [destination](../../tests/test_prune_destination.py) |
 | Full archive, then stop after publication but before the queue commit (#42) | Capacity cleanup keeps the pending backup. Repeated recovery leaves matching SHA-256 hashes, a consistent SQLite database, one completed job in each archive queue and one indexing job. | [Archive watchdog](../../tests/test_archive_watchdog.py) |
 | Run cleanup during a review, after reservation, on low space or after a failed decision commit (#70) | Both queue readers retain the disputed bytes. Two restarts reuse the same protected copies with matching SHA-256 hashes. Normal retention resumes only after both jobs finish. | [Mount reconciliation](../../tests/test_archive_mount_reconciliation.py) |
 | Reserve a decision or replace a clip during a yield. Lose access to the conflict database (#70) | Age, capacity, critical cleanup and stationary reclamation skip disputed, changed or uncertain files. An eligible clip with the same name in another event still prunes. | [Archive watchdog](../../tests/test_archive_watchdog.py), [stationary cleanup](../../tests/test_reclaim_stationary_recent_clips.py), [destination checks](../../tests/test_prune_destination.py) |
