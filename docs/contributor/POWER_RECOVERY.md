@@ -21,6 +21,7 @@ claiming coverage. Each run creates fresh images, clips and databases.
 | Interruption or fault | Expected result | Pytest module |
 | --- | --- | --- |
 | Three 120-second boots, failed starts, repeated checks and clock jumps (#37, #39) | Stable starts keep USB eligible even with an interrupted session. Resets before stability trigger recovery on boot three. The live flag survives until reboot. | [Safe mode](../../tests/test_safe_mode.py), [session](../../tests/test_session.py) |
+| Watchdog ownership changes, a write fails or setup exits during replacement (#61) | A changed owner cancels the pending write. After interruption the file contains the complete old or new settings. Retry preserves the load checks. | [Hardware watchdog](../../tests/test_hardware_watchdog.py) |
 | Previous-session lookup exceeds its budget, even with partial output (#38) | The decision is unknown. Idle images get read-only validation. Busy images block USB. Check the report and bind trace. | [Presentation](../../tests/test_image_presentation.py), [health](../../tests/test_web_fsck.py) |
 | Stop on either side of config replacement (#42) | A fresh shell reads the old or new boot policy and the same image name. A retry succeeds. | [Presentation](../../tests/test_image_presentation.py) |
 | No space during copy or process killed after FAT or exFAT repair (#38) | No incomplete destination appears. The original hash survives and a fresh repair can publish a verified copy. | [Offline repair](../../tests/test_repair_copy.py) |

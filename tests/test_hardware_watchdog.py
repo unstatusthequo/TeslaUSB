@@ -1,5 +1,8 @@
 """Exercise setup with saved watchdog observations, never live devices."""
 import errno
+import os
+import stat
+import sys
 import subprocess
 from pathlib import Path
 
@@ -39,12 +42,19 @@ priority = 1
 """
 
 
+MIGRATED = LEGACY.replace("watchdog-device", "# watchdog-device").replace(
+    "watchdog-timeout", "# watchdog-timeout"
+)
+
+
 def process(root, pid, name, target=None):
     directory = root / "proc" / str(pid)
     (directory / "fd").mkdir(parents=True)
     (directory / "comm").write_text(name + "\n")
     if target:
         (directory / "fd/9").symlink_to(target)
+        (directory / "fdinfo").mkdir()
+        (directory / "fdinfo/9").write_text("pos:\t0\nflags:\t02000001\n")
 
 
 @pytest.fixture
@@ -78,15 +88,12 @@ def test_upgrade_with_running_but_busy_daemon(pi, capsys):
     assert "busy" in capsys.readouterr().out
     assert conf.read_text() == LEGACY
     assert watchdog.check(pi, setup=True)
-    expected = LEGACY.replace("watchdog-device", "# watchdog-device").replace(
-        "watchdog-timeout", "# watchdog-timeout")
-    assert conf.read_text() == expected
+    assert conf.read_text() == MIGRATED
     assert conf.stat().st_mode & 0o777 == 0o644
     after = conf.stat()
     assert watchdog.check(pi, setup=True)
     assert watchdog.check(pi)
     assert conf.stat().st_ino == after.st_ino
-
 
 
 @pytest.mark.parametrize("name,ok,message", [
@@ -107,7 +114,7 @@ def test_existing_owner_is_never_reconfigured(pi, capsys, name, ok, message):
 
 
 @pytest.mark.parametrize("case", ["missing", "inactive", "unknown", "duplicate",
-                                  "no-fd", "zero", "custom", "linked", "no-marker"])
+                                  "no-fd", "zero", "custom", "linked", "hardlink", "writable", "no-marker"])
 def test_unverified_or_custom_config_is_untouched(pi, case, capsys):
     device = pi / "sys/class/watchdog/watchdog0"
     process(pi, 1, "systemd", None if case == "no-fd" else "/dev/watchdog0")
@@ -128,6 +135,10 @@ def test_unverified_or_custom_config_is_untouched(pi, case, capsys):
     elif case == "linked":
         target = conf.rename(pi / "original")
         conf.symlink_to(target)
+    elif case == "hardlink":
+        os.link(conf, pi / "other")
+    elif case == "writable":
+        conf.chmod(0o666)
     elif case == "no-marker":
         conf.write_text(LEGACY.split("\n", 1)[1])
     before = conf.read_bytes()
@@ -194,8 +205,6 @@ def test_changes_during_migration_cancel_the_write(pi, monkeypatch, change):
 
 
 def test_directory_flush_failure_reports_uncertain_durability(pi, monkeypatch):
-    import stat
-
     process(pi, 1, "systemd", "/dev/watchdog0")
     conf = pi / "etc/watchdog.conf"
     conf.write_text(LEGACY)
@@ -211,6 +220,61 @@ def test_directory_flush_failure_reports_uncertain_durability(pi, monkeypatch):
         patch.setattr(watchdog.os, "fsync", fail_directory_flush)
         with pytest.raises(OSError, match="directory flush failed"):
             watchdog.check(pi, setup=True)
-    assert "# watchdog-device = /dev/watchdog" in conf.read_text()
+    assert conf.read_text() == MIGRATED
     assert watchdog.check(pi, setup=True)
     assert watchdog.check(pi)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux O_PATH")
+def test_path_reference_does_not_own_watchdog(pi):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "proc/1/fdinfo/9").write_text(f"flags:\t{os.O_PATH:o}\n")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    assert not watchdog.check(pi, setup=True)
+    assert conf.read_text() == LEGACY
+
+
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_abrupt_exit_preserves_whole_config_and_retry(pi, after_replace):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    child = """
+import os, sys
+from pathlib import Path
+from scripts import hardware_watchdog
+replace = os.replace
+def interrupt(source, target):
+    if sys.argv[2] == "True":
+        replace(source, target)
+    os._exit(72)
+os.replace = interrupt
+hardware_watchdog.check(Path(sys.argv[1]), setup=True)
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", child, str(pi), str(after_replace)],
+                            cwd=REPO, timeout=10)
+    assert result.returncode == 72
+    assert conf.read_text() == (MIGRATED if after_replace else LEGACY)
+    assert watchdog.check(pi, setup=True)
+    assert conf.read_text() == MIGRATED
+
+
+def test_daemon_failure_then_recovery(pi, capsys):
+    process(pi, 1, "systemd")
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    assert watchdog.check(pi, setup=True)
+    (pi / "proc/10/fd/9").unlink()
+    assert not watchdog.check(pi, setup=True)
+    assert "unverified" in capsys.readouterr().out
+    process(pi, 11, "wd_keepalive", "/dev/watchdog0")
+    assert not watchdog.check(pi, setup=True)
+    assert "fallback" in capsys.readouterr().out
+    (pi / "proc/11/fd/9").unlink()
+    process(pi, 12, "watchdog", "/dev/watchdog")
+    assert watchdog.check(pi, setup=True)
+    assert conf.read_text() == LEGACY

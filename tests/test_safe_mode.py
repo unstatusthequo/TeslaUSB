@@ -42,8 +42,14 @@ def run(tmp_path, monkeypatch):
     return invoke
 
 
-@pytest.mark.parametrize("interval, third_boot", [(120, (0, False)), (60, (2, True))])
-def test_recovery_depends_on_whether_usb_stabilized(run, interval, third_boot):
+@pytest.mark.parametrize("interval, presentation, third_boot", [
+    (120, 10, (0, False)),
+    (60, 10, (2, True)),
+    (120, 21.451, (0, False)),
+    (120, 26, (2, True)),
+    (130, 26, (0, False)),
+])
+def test_recovery_depends_on_whether_usb_stabilized(run, interval, presentation, third_boot):
     post = unit("present_usb_on_boot")["Service"].get("ExecStartPost", "")
     results = []
     for boot, start in enumerate((0, interval, 2 * interval), 1):
@@ -52,7 +58,7 @@ def test_recovery_depends_on_whether_usb_stabilized(run, interval, third_boot):
         if result == (0, False) and post:
             cmd = shlex.split(post)
             delay = next(arg.split("=")[1] for arg in cmd if arg.startswith("--on-active="))
-            usb_ready = start + 10
+            usb_ready = start + presentation
             deadline = usb_ready + int(delay.removesuffix("s"))
             if deadline < start + interval:
                 assert run(boot, deadline, cmd[-1]) == (0, False)
