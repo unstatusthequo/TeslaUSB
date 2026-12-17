@@ -36,6 +36,7 @@ class Simulator:
         self.hashes = ["md5"]
         self.omit_hash = False
         self.fallback = False
+        self.case_insensitive = False
         self.free = 10000
         self.failure = None
         self.after_copy = lambda: None
@@ -89,7 +90,9 @@ class Simulator:
         return subprocess.CompletedProcess(cmd, 0, json.dumps(rows))
 
     def popen(self, cmd, **kwargs):
-        assert "copy" in cmd and "--ignore-times" in cmd and "--size-only" not in cmd
+        assert "copy" in cmd and "--size-only" not in cmd
+        assert ("--ignore-times" in cmd) != ("--ignore-existing" in cmd)
+        assert ("--no-traverse" in cmd) == ("--ignore-existing" in cmd)
         assert cmd[cmd.index("--files-from-raw") + 1] == "-"
         root, dest = cmd[-2:]
         assert dest.startswith("teslausb:test/")
@@ -104,7 +107,13 @@ class Simulator:
                 if sim.failure == "silent":
                     return None, ""
                 for name in names:
-                    sim.files[dest.split("/", 1)[1] + "/" + name] = (Path(root) / name).read_bytes()
+                    target = dest.split("/", 1)[1] + "/" + name
+                    if sim.case_insensitive:
+                        target = next((path for path in sim.files
+                                       if path.casefold() == target.casefold()), target)
+                    if target in sim.files and "--ignore-existing" in cmd and "--no-traverse" in cmd:
+                        continue
+                    sim.files[target] = (Path(root) / name).read_bytes()
                     if sim.failure == "interrupt":
                         self.returncode = 5
                         break
@@ -171,14 +180,14 @@ def test_only_repair_differences_and_verify_again(sim, monkeypatch, fallback, re
     sim.files[KEY + "/right.mp4"] = b"v"
     sim.free = 14
     assert sim.drain()
-    assert sim.copies == [["left.mp4", "back.mp4", "event.json", "right.mp4"]]
+    assert sim.copies == [["left.mp4"], ["back.mp4", "event.json", "right.mp4"]]
     assert sim.files[KEY + "/other"] == b"preserved"
     assert sim.rows() == [(KEY, "synced")]
     assert sim.mirrors() == [("cloud_done", "done", None)]
     assert sim.check() == dict(file_path=KEY, state="verified", level="hash",
                                missing=[], mismatched=[])
     assert not sim.drain()
-    assert len(sim.copies) == 1
+    assert len(sim.copies) == 2
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -680,3 +689,15 @@ def test_recover_all_interrupted_claims(sim):
         assert conn.execute(
             "SELECT status,claimed_by,count(*) FROM pipeline_queue GROUP BY status,claimed_by ORDER BY 1"
         ).fetchall() == [("dead_letter", None, 20), ("pending", None, 20)]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_missing_path_cannot_overwrite_case_insensitive_alias(sim, fallback):
+    sim.fallback = fallback
+    sim.case_insensitive = True
+    alias = KEY + "/Front.mp4"
+    sim.files = {alias: b"longer recording", BACK: b"back"}
+    assert not sim.drain()
+    assert sim.files == {alias: b"longer recording", BACK: b"back"}
+    assert sim.check()["level"] == "none"
+    assert sim.check()["missing"] == ["front.mp4"]

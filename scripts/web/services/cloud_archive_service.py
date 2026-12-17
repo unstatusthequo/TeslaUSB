@@ -3066,17 +3066,19 @@ RCLONE_MEM_FLAGS: List[str] = [
 ]
 
 
-def _copy_files(source, names, remote, max_mbps):
+def _copy_files(source, names, remote, *, replace):
     global _sync_rclone_proc
-    timeout_seconds = 3600
+    # A filtered listing can miss an existing case alias. Look up the
+    # destination directly for creates and never replace it on that path.
+    mode = ["--ignore-times"] if replace else ["--no-traverse", "--ignore-existing"]
     try:
         proc = subprocess.Popen(
             [
                 "nice", "-n", "19",
                 "ionice", "-c", "3",
                 "rclone", "copy", *remote.flags,
-                "--bwlimit", f"{max_mbps}M",
-                "--files-from-raw", "-", "--ignore-times",
+                "--bwlimit", f"{CLOUD_ARCHIVE_MAX_UPLOAD_MBPS}M",
+                "--files-from-raw", "-", *mode,
                 "--stats", "0",
                 "--log-level", "ERROR",
                 str(source.root),
@@ -3089,7 +3091,7 @@ def _copy_files(source, names, remote, max_mbps):
         )
         _sync_rclone_proc = proc
         try:
-            proc.communicate(selection(names), timeout=timeout_seconds)
+            proc.communicate(selection(names), timeout=3600)
             return proc.returncode
         except subprocess.TimeoutExpired:
             proc.kill()
@@ -3124,9 +3126,12 @@ def _sync_one(conn, source, remote, batch, remaining, cancel):
                         "UPDATE cloud_synced_files SET status='uploading' WHERE file_path=?",
                         (key,),
                     )
-                source.check()
-                reserved = required
-                code = _copy_files(source, result.repair, remote, CLOUD_ARCHIVE_MAX_UPLOAD_MBPS)
+                code = 0
+                for names, replace in ((result.missing, False), (result.mismatched, True)):
+                    if names and not code and not cancel.is_set():
+                        source.check()
+                        reserved += sum(source.files[n][0] for n in names)
+                        code = _copy_files(source, names, remote, replace=replace)
                 if not cancel.is_set():
                     result = remote.compare(source)
                     if code or not result.verified:
