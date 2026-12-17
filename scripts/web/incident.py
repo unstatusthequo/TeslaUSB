@@ -7,6 +7,8 @@ import sqlite3
 import sys
 
 with redirect_stdout(sys.stderr):
+    import verify_incident
+    from services import incident_export
     from services import incident_vault as vault
     from services import incident_window as window
 
@@ -24,6 +26,16 @@ def main(argv=None):
     verify.add_argument('id')
     verify.add_argument('--public-key', required=True)
     verify.add_argument('--head', required=True)
+    export = commands.add_parser('export', allow_abbrev=False, help='package protected videos',
+                                 description=verify_incident.WARNING)
+    export.add_argument('id')
+    export.add_argument('--public-key', required=True)
+    export.add_argument('--head', required=True)
+    for group, fields in incident_export.FIELDS.items():
+        help_text = 'include event fields ' + ', '.join(fields)
+        if group in incident_export.SAMPLES:
+            help_text += ' and the first video sample of ' + ', '.join(incident_export.SAMPLES[group])
+        export.add_argument('--' + group, action='store_true', help=help_text)
     commands.add_parser('list', help='show space and recorded incident IDs')
     commands.add_parser('plan', help='preview exact files and space').add_argument('paths', nargs='+')
     lock = commands.add_parser('lock', help='copy the previewed selection')
@@ -50,6 +62,10 @@ def main(argv=None):
             report = vault.public_key()
         elif args.command == 'verify':
             report = vault.verify(args.id, args.public_key, args.head)
+        elif args.command == 'export':
+            print(verify_incident.WARNING, file=sys.stderr)
+            groups = [group for group in incident_export.FIELDS if getattr(args, group)]
+            report = incident_export.export(args.id, args.public_key, args.head, groups)
         elif args.command == 'plan':
             report = vault.plan(args.paths)
         elif args.command == 'lock':

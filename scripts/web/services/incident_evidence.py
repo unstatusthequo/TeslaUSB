@@ -8,8 +8,6 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from utils import parse_session_from_filename
-
 _DOMAIN = b'TeslaUSB incident v2\x00'
 CLOCK = dict(source='CLOCK_REALTIME', zone='UTC', synchronized='unknown', uncertainty_ns=None)
 
@@ -57,6 +55,8 @@ def digest(envelope: dict) -> str:
 
 
 def source(name: str, angles) -> dict:
+    from utils import parse_session_from_filename
+
     path = PurePosixPath(name)
     info = parse_session_from_filename(path.name)
     angle = info['camera'] if info else path.stem

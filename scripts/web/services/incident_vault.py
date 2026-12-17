@@ -593,11 +593,15 @@ def record_export(key, artifact_sha256):
         data = _read(key)
         if not data['evidence'] or _report(data)['state'] != 'protected':
             raise ValueError('requires signed protected originals')
-        space = _space()
-        if space['available_bytes'] < space['block_bytes']:
-            raise OSError('vault full')
-        index = len(data['evidence']['events']) - 1
-        return _append(directory, data, f'export-{index}', artifact_sha256=artifact_sha256)['evidence']
+        return _record_export(directory, data, artifact_sha256)
+
+
+def _record_export(directory, data, artifact_sha256):
+    space = _space()
+    if space['available_bytes'] < space['block_bytes']:
+        raise OSError('vault full')
+    index = len(data['evidence']['events']) - 1
+    return _append(directory, data, f'export-{index}', artifact_sha256=artifact_sha256)['evidence']
 
 
 def release(key, *, confirm):
