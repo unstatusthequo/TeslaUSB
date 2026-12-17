@@ -13,6 +13,7 @@ import time
 
 import config
 from services import archive_versions as files, archive_worker, clip_status, file_safety
+from services import incident_evidence as evidence
 from services.archive_queue import recording_mounts
 
 _OWNER = 0
@@ -53,6 +54,8 @@ def _space():
             used += max(_allocation(info.st_size, block), info.st_blocks * 512)
             if path.suffix == '.json' and not _present(path.with_suffix('.released')):
                 reserved += block
+                if not _present(path.with_suffix('.protected')):
+                    reserved += block
                 if not _present(path.with_suffix('.failed')):
                     reserved += block
     available = min(_free(), _LIMIT - used - _MARGIN) - reserved
@@ -199,35 +202,72 @@ def _inspect(name, pins, lifetime):
         pins[name] = os.dup(fd)
         lifetime.callback(os.close, pins[name])
         return dict(name=name, size=stamp.size, mtime_ns=stamp.mtime_ns,
-                    sha256=digest, playback=hint)
+                    sha256=digest, playback=hint, **evidence.source(name, config.CAMERA_ANGLES))
 
 
-def _encode(data):
-    return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+def _seed():
+    path = file_safety.incident_key()
+    if not _present(path):
+        raise FileNotFoundError('missing incident signing key')
+    with ExitStack() as stack:
+        fd = files._open(stack, None, path, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
+        seed = os.read(fd, 33)
+        if len(seed) != 32:
+            raise ValueError('invalid signing key')
+        return seed
 
 
-def _identity(prefix, items):
-    return prefix + hashlib.sha256(prefix.encode() + _encode(items)).hexdigest()
+def init_key():
+    _check_root()
+    path = file_safety.incident_key()
+    with ExitStack() as stack:
+        parent = files._directory(stack, path.parent)
+        info = os.fstat(parent)
+        if info.st_uid != _OWNER or info.st_mode & 0o022:
+            raise PermissionError('unsafe key directory')
+        if _free() < 65536:
+            raise OSError('recording reserve reached')
+        with _publish(parent, path.name) as fd:
+            seed = evidence.generate()
+            if os.write(fd, seed) != len(seed):
+                raise OSError('short key write')
+    return public_key()
+
+
+def public_key():
+    _check_root()
+    return dict(public_key=evidence.public(_seed()))
+
+
+def _identity(prefix, data):
+    material = evidence.encode(data['items'])
+    if data['version'] == 2:
+        material = b'v2:' + evidence.encode([data['public_key'], data['selection']]) + material
+    return prefix + hashlib.sha256(prefix.encode() + material).hexdigest()
 
 
 def plan(paths):
     _check_root()
     with ExitStack() as lifetime:
         data, space = _preview(paths, secrets.token_hex(8), {}, lifetime)
-        return dict(id=data['id'], items=data['items'], **space)
+        return dict(id=data['id'], items=data['items'], public_key=data['public_key'], **space)
 
 
 def _preview(paths, prefix, pins, lifetime):
+    requested = time.time_ns()
+    public = evidence.public(_seed())
     _guard_mounts(lifetime, paths)
     names = _expand(paths)
     items = [_inspect(name, pins, lifetime) for name in names]
     if names != _expand(paths):
         raise OSError('event changed')
     space = _space()
-    data = dict(version=1, id=_identity(prefix, items), selection=list(paths), items=items,
-                requested_ns=time.time_ns())
+    data = dict(version=2, event='admission', public_key=public, selection=list(paths),
+                items=items, requested_ns=requested, observed_ns=time.time_ns(), clock=evidence.CLOCK)
+    data['id'] = _identity(prefix, data)
     block = space['block_bytes']
-    allocation = _allocation(len(_encode(data)), block) + 2 * block
+    envelope = dict(body=data, signature='0' * 128)
+    allocation = _allocation(len(evidence.encode(envelope)), block) + 3 * block
     allocation += sum(_allocation(item['size'], block) for item in items)
     return data, dict(required_bytes=sum(item['size'] for item in items),
                       allocation_bytes=allocation, fits=allocation <= space['available_bytes'], **space)
@@ -244,16 +284,72 @@ def _present(path):
     return True
 
 
+def _history(data, raw):
+    root = file_safety.VAULT
+    key = data['id']
+    head = hashlib.sha256(raw).hexdigest()
+    events = []
+    exports = sum(p.name.startswith(key + '.export-') for p in root.iterdir())
+    if _present(root / (key + '.protected')):
+        events.append('protected')
+    elif exports:
+        raise ValueError('export without protection')
+    events.extend(f'export-{i}' for i in range(exports))
+    if _present(root / (key + '.released')):
+        events.append('released')
+    records = []
+    for suffix in events:
+        path = root / (key + '.' + suffix)
+        if not _present(path):
+            raise ValueError('missing incident event')
+        raw = path.read_bytes()
+        body = evidence.authenticate(raw, data['public_key'])
+        if (body['version'] != 2 or body['id'] != key or body['event'] != suffix
+                or body['previous'] != head):
+            raise ValueError('invalid incident history')
+        head = hashlib.sha256(raw).hexdigest()
+        records.append(body)
+    preserved = records[0]['utc_ns'] if events and events[0] == 'protected' else None
+    return dict(head=head, preserved_ns=preserved, events=records)
+
+
 def _read(key):
     if not _ID.fullmatch(key):
         raise ValueError('invalid incident ID')
     path = file_safety.VAULT / (key + '.json')
     if not _present(path):
         raise FileNotFoundError('missing incident record')
-    data = json.loads(path.read_bytes())
-    if data['version'] != 1 or _identity(key[:16], data['items']) != key or data['id'] != key:
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    if 'body' in data:
+        data = evidence.authenticate(raw, data['body']['public_key'])
+        if data['version'] != 2 or data['event'] != 'admission':
+            raise ValueError('invalid admission')
+    elif data['version'] != 1:
+        raise ValueError('invalid selection version')
+    if _identity(key[:16], data) != key or data['id'] != key:
         raise ValueError('invalid selection record')
+    data['evidence'] = _history(data, raw) if data['version'] == 2 else None
     return data
+
+
+def _signed_record(directory, suffix, body, public):
+    seed = _seed()
+    if evidence.public(seed) != public:
+        raise ValueError('wrong incident signing key')
+    envelope = evidence.sign(body, seed)
+    name = body['id'] + '.' + suffix
+    _record(directory, name, envelope)
+    saved = _read(body['id'])
+    if saved['evidence']['head'] != evidence.digest(envelope):
+        raise ValueError('incident record readback failed')
+    return saved
+
+
+def _append(directory, data, event, **fields):
+    body = dict(version=2, id=data['id'], event=event, previous=data['evidence']['head'],
+                utc_ns=time.time_ns(), clock=evidence.CLOCK, **fields)
+    return _signed_record(directory, event, body, data['public_key'])
 
 
 @contextmanager
@@ -268,7 +364,7 @@ def _publish(directory, name):
 
 
 def _record(directory, name, data):
-    encoded = _encode(data)
+    encoded = evidence.encode(data)
     block = os.fstatvfs(directory).f_frsize
     if not name.endswith('.json') and len(encoded) > block:
         raise ValueError('oversized metadata record')
@@ -321,7 +417,13 @@ def _report(data):
     key = data['id']
     release = root / (key + '.released')
     receipt = None
-    if _present(release):
+    history = data['evidence']
+    sealed = history and history['preserved_ns'] is not None
+    if history:
+        events = history['events']
+        if events and events[-1]['event'] == 'released':
+            receipt = events[-1]
+    elif _present(release):
         receipt = json.loads(release.read_bytes())
         if receipt['id'] != key or not isinstance(receipt['released_ns'], int):
             raise ValueError('invalid release record')
@@ -332,7 +434,7 @@ def _report(data):
             _verify(path, item)
             state = 'protected'
         except FileNotFoundError:
-            state = 'released' if receipt else ('failed' if failed else 'pending')
+            state = 'released' if receipt else ('failed' if failed or sealed else 'pending')
         except OSError:
             state = 'failed'
         items.append(dict(item, state=state, payload=path.name))
@@ -340,6 +442,8 @@ def _report(data):
     state = states.pop() if len(states) == 1 else 'partial'
     if receipt and state == 'protected':
         state = 'release_pending'
+    elif state == 'protected' and history and not sealed:
+        state = 'seal_pending'
     return dict(data, items=items, state=state, release=receipt, independently_verified=False)
 
 
@@ -351,7 +455,11 @@ def _retry(directory, data):
 
 def _run(directory, data, pins):
     key = data['id']
-    if _present(file_safety.VAULT / (key + '.released')):
+    if data['evidence']:
+        finished = data['evidence']['events']
+    else:
+        finished = _present(file_safety.VAULT / (key + '.released'))
+    if finished:
         return _report(data)
     for path, item in _payloads(data):
         if _present(path):
@@ -367,7 +475,11 @@ def _run(directory, data, pins):
             marker = key + '.failed'
             if not _present(file_safety.VAULT / marker):
                 _record(directory, marker, dict(failed_ns=time.time_ns()))
-    return _report(data)
+    report = _report(data)
+    if report['state'] == 'seal_pending':
+        sealed = _append(directory, data, 'protected')
+        report.update(state='protected', evidence=sealed['evidence'])
+    return report
 
 
 def lock(key, paths):
@@ -383,8 +495,8 @@ def lock(key, paths):
         data, preview = _preview(paths, key[:16], pins, lifetime)
         if data['id'] != key or not preview['fits']:
             raise ValueError('selection changed or insufficient space')
-        _record(directory, key + '.json', data)
-        return _run(directory, data, pins)
+        saved = _signed_record(directory, 'json', data, data['public_key'])
+        return _run(directory, saved, pins)
 
 
 def resume(key):
@@ -397,19 +509,48 @@ def status(key):
         return _report(_read(key))
 
 
+def verify(key, public_key, head):
+    report = status(key)
+    if not report['evidence'] or public_key != report['public_key']:
+        raise ValueError('unsigned or untrusted incident')
+    if head != report['evidence']['head']:
+        raise ValueError('incident history differs from checkpoint')
+    if report['state'] not in ('protected', 'released'):
+        raise ValueError('incomplete or damaged incident')
+    return report
+
+
+def record_export(key, artifact_sha256):
+    if not re.fullmatch('[0-9a-f]{64}', artifact_sha256):
+        raise ValueError('invalid export digest')
+    with _session() as directory:
+        data = _read(key)
+        if not data['evidence'] or _report(data)['state'] != 'protected':
+            raise ValueError('requires signed protected originals')
+        space = _space()
+        if space['available_bytes'] < space['block_bytes']:
+            raise OSError('vault full')
+        index = len(data['evidence']['events']) - 1
+        return _append(directory, data, f'export-{index}', artifact_sha256=artifact_sha256)['evidence']
+
+
 def release(key, *, confirm):
     if confirm != key:
         raise ValueError('confirm the exact incident ID')
     with _session() as directory:
         data = _read(key)
         report = _report(data)
-        if any(item['state'] == 'failed' and _present(file_safety.VAULT / item['payload'])
-               for item in report['items']):
-            raise OSError('cannot release an unverified copy')
+        sealed = data['evidence'] and data['evidence']['preserved_ns'] is not None
+        for item in report['items']:
+            if item['state'] == 'failed' and (sealed or _present(file_safety.VAULT / item['payload'])):
+                raise OSError('cannot release an unverified copy')
         if not report['release']:
-            receipt = dict(id=key, released_ns=time.time_ns(), uid=os.getuid(),
-                           sudo_uid=os.getenv('SUDO_UID'))
-            _record(directory, key + '.released', receipt)
+            actor = dict(uid=os.getuid(), sudo_uid=os.getenv('SUDO_UID'))
+            if data['evidence']:
+                data = _append(directory, data, 'released', **actor)
+            else:
+                receipt = dict(id=key, released_ns=time.time_ns(), **actor)
+                _record(directory, key + '.released', receipt)
         for path, item in _payloads(data):
             try:
                 _verify(path, item)

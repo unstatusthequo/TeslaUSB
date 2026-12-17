@@ -31,6 +31,7 @@
 
 ### Local archive
 
+- [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13) signs new incident selections and links protection, export and release receipts. [Initialize a key](readme.md#lock-originals-in-the-incident-vault) before the first preview. Save the public key and incident checkpoints separately for [offline verification](readme.md#verify-a-signed-incident-offline). Existing selections remain unsigned.
 - [#12](https://github.com/unstatusthequo/TeslaUSB/issues/12) adds an [offline incident vault](readme.md#lock-originals-in-the-incident-vault). Administrators can preview, protect and recheck original clips, retry interrupted copies and explicitly release a selection. Cleanup skips the vault and saved conflict copies.
 - [#10](https://github.com/unstatusthequo/TeslaUSB/issues/10) adds [automatic SD preservation for opaque clips](readme.md#recover-an-opaque-sd-snapshot). TeslaUSB verifies the copy byte for byte and stores it under `.opaque/` in the archive. Incomplete MP4s still have to pass the existing recording checks. Private snapshots require manual cleanup.
 - [#59](https://github.com/unstatusthequo/TeslaUSB/issues/59) adds a local archive conflict count to System Health. Owners can [review the evidence](readme.md#review-local-archive-conflicts), recheck jobs or preserve each available version without replacing footage. Set up the owner key and a protected connection before review.

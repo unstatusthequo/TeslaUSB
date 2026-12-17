@@ -184,6 +184,15 @@ For details, open `http://<pi-ip>/api/system/health`. The `session` object gives
 Use an authenticated administrator shell on the Pi, locally or over SSH. No internet connection, cloud account or mode switch is needed. Run these commands from the installation directory. Replace the sample path with an actual event directory.
 
 ```sh
+sudo python3 scripts/web/incident.py init-key
+sudo python3 scripts/web/incident.py public-key
+```
+
+Run `init-key` **once**, before the first preview. It creates a dedicated Ed25519 signing key with the installed `python3-cryptography` library and refuses to overwrite an existing file. On a trusted console, save the displayed public key separately off the Pi. Use `public-key` to display it again.
+
+Keep the raw secret at `/var/lib/teslausb-incidents.ed25519` root-owned with mode 0600, separate from the vault. It is unencrypted. Never include it in an incident, sync folder or support request. Keep an encrypted offline backup under your control. If lost, restore the original key and compare its public key with your saved value before resuming. A replacement cannot sign new receipts for existing selections. A release that already has a signed authorization can finish without the key. After suspected compromise, retain prior public keys and checkpoints, retire the key and establish fresh trust for new selections on a clean system.
+
+```sh
 event=archive/SavedClips/2026-01-02_03-04-05
 sudo python3 scripts/web/incident.py plan "$event"
 ```
@@ -200,7 +209,7 @@ sudo python3 scripts/web/incident.py status "$id"
 
 **Wait for protected.** The command runs in the foreground. Hashing large files can take minutes. A pending request can still lose access to a rotating source after an interruption. Partial means the files have different states. Check each file. A failed copy can indicate a changed source, a verification error or insufficient space. Empty, fresh or detectably truncated clips need another preview after writing stops. Stable opaque files keep their original bytes even if playback fails.
 
-After an interruption, use `list` to find recorded IDs. Run `status` to recheck the saved hashes. Use `resume` to retry missing copies against the original selection. A changed selection requires a new preview. Existing copies stay in place.
+After an interruption, use `list` to find recorded IDs. Run `status` to recheck the saved hashes. Use `resume` to retry missing copies before sealing. If the state is `seal_pending`, the copies passed local checks but the protection receipt is missing. Check free space and key access, then resume. A missing or changed copy after sealing is an integrity failure. Resume leaves it untouched. A changed selection requires a new preview. Existing copies stay in place.
 
 ```sh
 sudo python3 scripts/web/incident.py list
@@ -217,7 +226,29 @@ The private directory `/var/lib/teslausb-incidents` has a 4 GiB budget, with up 
 sudo python3 scripts/web/incident.py release "$id" --confirm "$id"
 ```
 
-For the [manifest](https://github.com/unstatusthequo/TeslaUSB/issues/13) and [incident window](https://github.com/unstatusthequo/TeslaUSB/issues/14) integrations, use `services.incident_vault.plan(paths)`, then `lock(preview['id'], paths)`. Persist that ID for `resume(id)` and `status(id)`. The version 1 report includes the request time in Unix nanoseconds, exact relative names, source modification times, byte counts, SHA-256 hashes, local payload names and individual states. Only a fully protected selection is complete. Independent verification remains false.
+### Verify a signed incident offline
+
+After `lock` reports `protected`, check that `public_key` matches your separate copy. Save the full incident ID and `evidence.head` outside the Pi in a record you control. Keep prior values and add the new head after each authorized operation that appends a receipt. Do not take either trust value from the evidence you are checking.
+
+```sh
+pin=PUBLIC_KEY_SAVED_AT_SETUP
+head=LATEST_SAVED_HEAD_FOR_THIS_ID
+sudo python3 scripts/web/incident.py verify "$id" --public-key "$pin" --head "$head"
+```
+
+Run the check on a trusted system with the local vault and installed software. It works without the signing key or network access. A zero exit with `protected` means every listed payload matched its signed size and SHA-256, all signatures checked against the pinned key and the history ended at the supplied head. After release, `released` verifies only the recorded history and absence of those local copies. It cannot verify deleted bytes or another backup. A mismatch or incomplete state exits nonzero. Keep the records intact and investigate before release. A legitimate new receipt also changes the head.
+
+`status` checks local signatures and hashes without an external checkpoint. A local chain alone cannot detect removal of its tail, replacement of all records or loss of an entire incident. A compromised host can lie about results. Anyone with the secret key can sign new claims. No check proves capture time, vehicle identity, authorship, fault, legal admissibility or that every camera recorded.
+
+### Incident record format
+
+Version 2 signs the selection before copying. The ID binds the preview's random prefix, public key, paths and original inventory. Each item retains its source path, size, SHA-256 and filesystem modification time (`mtime_ns`). Camera angle and filename time are unverified hints. Unknown values and the filename time zone are null. The device records request start, completion of source observation and successful preservation separately as `requested_ns`, `observed_ns` and `evidence.preserved_ns`. These are Unix nanoseconds in UTC from the system wall clock. Synchronization and uncertainty are unknown. Clock changes can reverse their order.
+
+Each record is compact ASCII JSON with sorted keys, Python JSON escaping, integer numbers and no final newline. Ed25519 signs the bytes `TeslaUSB incident v2` followed by one zero byte and the canonical JSON of `body`. The envelope holds `body` and the lowercase hex `signature`. Each receipt includes the SHA-256 of the complete preceding envelope in `previous`. The head is the SHA-256 of the last envelope.
+
+The chain starts at `ID.json`. After all saved copies pass a fresh hash check, `ID.protected` seals the inventory. A future exporter can call `services.incident_vault.record_export(id, artifact_sha256)` after it verifies an artifact. This appends a numbered `ID.export-N` receipt with the supplied digest. It records a claim and does not export files. The final `ID.released` authorizes removal before the first unlink. An abandoned incomplete selection can go directly to release. The local failure marker is operational state outside the chain.
+
+Clients can call `plan(paths)`, then `lock(preview['id'], paths)`. Retain the ID for `status(id)` and `resume(id)`. Only the overall `protected` state indicates completion. `independently_verified` stays false because this is a local check. Existing version 1 selections remain unsigned (`evidence` is null). They still support status, resume and release. To sign available originals, preview and lock a new selection.
 
 ## Review local archive conflicts
 
