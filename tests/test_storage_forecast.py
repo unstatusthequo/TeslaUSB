@@ -219,3 +219,26 @@ def test_unmount_during_space_check_discards_parent_capacity(forecast, monkeypat
     assert data['camera_free_bytes'] is data['recording_seconds'] is None
     assert data['catch_up_seconds'] is None
     assert data['drain_seconds'] == 20
+
+
+def test_publish_local_status_from_both_monitors(forecast, monkeypatch, tmp_path):
+    from werkzeug.test import Client
+
+    from services import storage_forecast
+    from services.status_service import StatusService
+
+    mode = tmp_path / 'mode'
+    mode.write_text('present')
+    (forecast.mount / 'TeslaCam' / 'RecentClips').mkdir(parents=True)
+    monkeypatch.setattr(config, 'STATE_FILE', str(mode))
+    monkeypatch.setattr(recording_status, 'UDC', tmp_path / 'udc')
+    monkeypatch.setattr(recording_status, 'monitor', recording_status.RecordingMonitor())
+    owner = StatusService()
+    _, token = owner.pair(scope='status', ttl_seconds=60)
+    owner.publish(recording_status.monitor.snapshot(), storage_forecast.snapshot())
+    response = Client(owner.app).get('/v1/status', headers={'Authorization': f'Bearer {token}'})
+    assert response.json['recording']['state'] == 'waiting'
+    assert response.json['recording']['observed_at']
+    assert response.json['queue'] == {'pending_files': 2, 'pending_bytes': 8 * MIB}
+    assert response.json['storage']['archive_free_bytes'] == 4000 * MIB
+    assert SECRET not in response.text
