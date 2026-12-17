@@ -461,7 +461,7 @@ class TestReclaimSafetyGuards:
         from services import file_safety
         real_delete = file_safety.safe_delete_archive_video
 
-        def _patched_delete(path):
+        def _patched_delete(path, **kwargs):
             # Refuse the protected candidate at the doorway.
             normalized = os.path.normpath(path)
             if normalized.endswith('protected.mp4'):
@@ -469,7 +469,7 @@ class TestReclaimSafetyGuards:
                     outcome=file_safety.DeleteOutcome.PROTECTED,
                     bytes_freed=0,
                 )
-            return real_delete(path)
+            return real_delete(path, **kwargs)
 
         # Patch the symbol that ``_delete_one_mp4`` looks up at call time.
         monkeypatch.setattr(
@@ -607,3 +607,93 @@ class TestReclaimSafetyGuards:
         assert result['deleted_count'] == 1, \
             "Symlinked archive_root must not silently no-op"
         assert not os.path.exists(real_path)
+
+
+def test_stationary_cleanup_keeps_open_review_and_skips_unknown_state(db, archive_root, monkeypatch):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    relative = 'RecentClips/event/front.mp4'
+    disputed = _make_archive_mp4(archive_root, relative, mtime=OLD_MTIME)
+    other = _make_archive_mp4(archive_root, 'RecentClips/other/front.mp4', mtime=OLD_MTIME)
+    _index(db, disputed)
+    _index(db, other)
+    with sqlite3.connect(db) as conn:
+        jobs = []
+        for mount in archive_queue.recording_mounts():
+            source = os.path.join(mount, 'TeslaCam', relative)
+            row = conn.execute("""
+                INSERT INTO archive_queue(source_path, priority, enqueued_at)
+                VALUES (?, 1, CURRENT_TIMESTAMP)
+            """, (source,))
+            jobs.append(dict(id=row.lastrowid, source_path=source))
+        archive_queue._record_review(conn, jobs, 'distinct bytes')
+
+    def reclaim():
+        return archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+
+    assert reclaim()['deleted_count'] == 1
+    assert os.path.exists(disputed)
+    assert not os.path.exists(other)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT file_path FROM indexed_files').fetchall() == [(disputed,)]
+        conn.execute('DROP TABLE archive_reviews')
+    assert reclaim()['deleted_count'] == 0
+    assert os.path.exists(disputed)
+
+
+@pytest.mark.parametrize('when', ['before_scan', 'waiting_for_slot', 'reading_index'])
+def test_stationary_cleanup_cannot_follow_recent_into_recovered(db, archive_root, monkeypatch, when):
+    recovered = _make_archive_mp4(archive_root, '.staging/recovered/front.mp4', mtime=OLD_MTIME)
+    recent = os.path.join(archive_root, 'RecentClips')
+    if when == 'before_scan':
+        os.symlink(os.path.dirname(recovered), recent)
+    else:
+        os.mkdir(recent)
+        if when == 'waiting_for_slot':
+            module, name = task_coordinator, 'acquire_task'
+        else:
+            module, name = archive_watchdog, '_collect_indexed_recent_paths'
+        original = getattr(module, name)
+
+        def redirect(*args, **kwargs):
+            monkeypatch.setattr(module, name, original)
+            os.rename(recent, recent + '.prior')
+            os.symlink(os.path.dirname(recovered), recent)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, redirect)
+    _index(db, os.path.join(recent, 'front.mp4'))
+    summary = archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+    assert summary['deleted_count'] == 0
+    assert summary['freed_bytes'] == 0
+    with open(recovered, 'rb') as clip:
+        assert clip.read() == b'X' * 100
+
+
+@pytest.mark.parametrize('cleanup', ['stationary', 'age'])
+def test_replacement_during_yield_survives_cleanup(db, archive_root, monkeypatch, cleanup):
+    from pathlib import Path
+
+    clips = [Path(_make_archive_mp4(archive_root, f'RecentClips/{name}.mp4', mtime=1000))
+             for name in ('first', 'second')]
+    for clip in clips:
+        _index(db, str(clip))
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def replace_remaining():
+        monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', real_yield)
+        remaining, = [p for p in clips if p.exists()]
+        replacement = remaining.with_suffix('.new')
+        replacement.write_bytes(b'Y' * 100)
+        os.utime(replacement, (1000, 1000))
+        replacement.replace(remaining)
+        return real_yield()
+
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', replace_remaining)
+    if cleanup == 'stationary':
+        result = archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+    else:
+        monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+        result = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert result['deleted_count'] == 1
+    assert [p.read_bytes() for p in clips if p.exists()] == [b'Y' * 100]

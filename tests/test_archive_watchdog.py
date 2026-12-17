@@ -941,7 +941,7 @@ class TestArchiveRetention:
         _make_archive_mp4(
             archive_root, ".dead_letter/skip.mp4", mtime=old,
         )
-        seen = [p for p, _m, _s in
+        seen = [p for p, *_ in
                 archive_watchdog._iter_archive_mp4_files(archive_root)]
         assert any(p.endswith('keep.mp4') for p in seen)
         assert not any('.dead_letter' in p for p in seen), \
@@ -1832,6 +1832,12 @@ def _patch_capacity_config(monkeypatch, *, free_pct: int, max_gb: int):
     )
 
 
+def _sized_candidates(files):
+    from services.file_safety import archive_file_identity
+
+    return ((path, mtime, size, archive_file_identity(os.lstat(path))) for path, mtime, size in files)
+
+
 class TestCapacityPrune:
     """``_run_capacity_prune`` enforces the two Settings → Storage knobs.
 
@@ -1926,7 +1932,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         # No disk_usage interference (None → free-space sub-pass off).
         monkeypatch.setattr(
@@ -1970,7 +1976,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, half_gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         summary = archive_watchdog._run_capacity_prune(
             archive_root, db,
@@ -2008,7 +2014,7 @@ class TestCapacityPrune:
         ]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2080,7 +2086,7 @@ class TestCapacityPrune:
         files = [(path, old_mtime, 2 * gb)]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2140,7 +2146,7 @@ class TestCapacityPrune:
         files = [(path, time.time() - 86400, 2 * gb)]
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2265,7 +2271,7 @@ class TestCapacityPrune:
         )
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter([(path, time.time() - 86400, 2 * gb)]),
+            lambda _root: _sized_candidates([(path, time.time() - 86400, 2 * gb)]),
         )
         monkeypatch.setattr(
             archive_watchdog, '_safe_disk_usage', lambda _p: None,
@@ -2447,7 +2453,7 @@ class TestCapacityPrune:
             files.append((p, base_mtime + i, 2 * gb))
         monkeypatch.setattr(
             archive_watchdog, '_iter_archive_mp4_files',
-            lambda _root: iter(files),
+            lambda _root: _sized_candidates(files),
         )
         yield_calls = []
         monkeypatch.setattr(
@@ -2549,3 +2555,121 @@ def test_full_archive_recovers_after_publication_before_queue_commit(
         assert sha256(protected.read_bytes()).digest() == digest
         for path in (dest, source):
             assert sha256(path.read_bytes()).digest() == sha256(clip).digest()
+
+
+@pytest.mark.parametrize('when', ['acquire', 'yield', 'remove'])
+def test_prune_keeps_equal_metadata_replacement(db, archive_root, monkeypatch, when):
+    from services import file_safety
+
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda _: _fake_usage(0))
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    first = _make_archive_mp4(archive_root, 'RecentClips/first.mp4', mtime=900)
+    path = Path(_make_archive_mp4(archive_root, 'RecentClips/next.mp4', mtime=1000))
+    replacement = path.with_suffix('.new')
+    replacement.write_bytes(b'Y' * path.stat().st_size)
+    os.utime(replacement, (1000, 1000))
+    acquire = task_coordinator.acquire_task
+    protected = file_safety.is_protected_file
+
+    def swap_before_slot(*args, **kwargs):
+        if replacement.exists() and (when == 'acquire' or (when == 'yield' and not os.path.exists(first))):
+            replacement.replace(path)
+        return acquire(*args, **kwargs)
+
+    def swap_at_guard(candidate):
+        if when == 'remove' and Path(candidate) == path:
+            replacement.replace(path)
+        return protected(candidate)
+
+    monkeypatch.setattr(task_coordinator, 'acquire_task', swap_before_slot)
+    monkeypatch.setattr(file_safety, 'is_protected_file', swap_at_guard)
+    summary = archive_watchdog._run_capacity_prune(archive_root, db)
+    assert not replacement.exists()
+    assert summary['capacity_deleted_count'] == 1
+    assert not os.path.exists(first)
+    assert path.read_bytes() == b'Y' * 100
+
+
+@pytest.mark.parametrize('failure', ['missing', 'schema', 'busy'])
+def test_prune_needs_conflict_state(db, archive_root, monkeypatch, failure):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    clip = Path(_make_archive_mp4(archive_root, 'RecentClips/old.mp4', mtime=1000))
+    with sqlite3.connect(db) as conn:
+        if failure == 'missing':
+            db += '.missing'
+        elif failure == 'schema':
+            conn.execute('DROP TABLE archive_decisions')
+        else:
+            conn.execute('BEGIN IMMEDIATE')
+        summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert (summary['deleted_count'], summary['freed_bytes']) == (0, 0)
+    assert clip.read_bytes() == b'X' * 100
+    if failure == 'missing':
+        assert not os.path.exists(db)
+
+
+def test_cleanup_serializes_unlink_with_reservation(db, archive_root, monkeypatch):
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    clip = _make_archive_mp4(archive_root, 'SavedClips/front.mp4', mtime=1000)
+    remove = os.remove
+    blocked = []
+
+    def check_writer(path):
+        if path == clip:
+            with sqlite3.connect(db, timeout=0) as other:
+                try:
+                    other.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as error:
+                    blocked.append(error.sqlite_errorcode)
+        remove(path)
+
+    monkeypatch.setattr(os, 'remove', check_writer)
+    assert archive_watchdog._run_retention_prune(archive_root, db, 30)['deleted_count'] == 1
+    assert blocked == [sqlite3.SQLITE_BUSY]
+    with sqlite3.connect(db, timeout=0) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+
+
+def test_capacity_keeps_candidates_when_database_disappears_at_yield(db, archive_root, monkeypatch):
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda _: _fake_usage(0))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    first = _make_archive_mp4(archive_root, 'RecentClips/first.mp4', mtime=900)
+    later = _make_archive_mp4(archive_root, 'RecentClips/later.mp4', mtime=1000)
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def lose_db():
+        monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', real_yield)
+        os.rename(db, db + '.offline')
+        return real_yield()
+
+    monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', lose_db)
+    summary = archive_watchdog._run_capacity_prune(archive_root, db)
+    assert summary['capacity_deleted_count'] == 1
+    assert not os.path.exists(first)
+    assert Path(later).read_bytes() == b'X' * 100
+    assert not os.path.exists(db)
+
+
+def test_cloud_verification_cannot_override_waiting_decision(db, archive_root, monkeypatch, tmp_path):
+    credentials = tmp_path / 'credentials'
+    credentials.touch()
+    monkeypatch.setattr('config.CLOUD_PROVIDER_CREDS_PATH', str(credentials))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: False)
+    monkeypatch.setattr(archive_watchdog, '_is_synced_to_cloud', lambda *args: True)
+    relative = 'SavedClips/event/front.mp4'
+    path = _make_archive_mp4(archive_root, relative, mtime=1000)
+    other = _make_archive_mp4(archive_root, 'SavedClips/other/front.mp4', mtime=1000)
+    with sqlite3.connect(db) as conn:
+        conn.execute("""
+            INSERT INTO archive_decisions(revision, relative, action, manifest)
+            VALUES ('decision', ?, 'preserve', '{}')
+        """, (relative,))
+    summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert summary['kept_unsynced_count'] == 0
+    assert summary['deleted_count'] == 1
+    assert not os.path.exists(other)
+    assert Path(path).read_bytes() == b'X' * 100

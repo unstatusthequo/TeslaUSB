@@ -53,8 +53,10 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -756,12 +758,9 @@ def get_status() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _iter_archive_mp4_files(archive_root: str):
-    """Yield (abs_path, mtime, size_bytes) for every .mp4 under archive_root.
+    """Yield each regular clip's path, age and capacity metadata, and file identity."""
+    from services.file_safety import archive_file_identity
 
-    Walks the tree without following symlinks; skips the
-    ``.dead_letter`` diagnostic subdirectory entirely so user-visible
-    forensic info isn't auto-deleted.
-    """
     if not archive_root or not os.path.isdir(archive_root):
         return
     for dirpath, dirnames, filenames in os.walk(archive_root, followlinks=False):
@@ -776,10 +775,11 @@ def _iter_archive_mp4_files(archive_root: str):
                 continue
             full = os.path.join(dirpath, fn)
             try:
-                st = os.stat(full)
+                st = os.lstat(full)
             except OSError:
                 continue
-            yield full, st.st_mtime, st.st_size
+            if stat.S_ISREG(st.st_mode):
+                yield full, st.st_mtime, st.st_size, archive_file_identity(st)
 
 
 class _CloudProtection:
@@ -790,33 +790,44 @@ class _CloudProtection:
         self.db = cloud_db_path
         self.destination = PruneDestination()
 
-    def delete_if_verified(self, path):
+    @contextmanager
+    def verified(self, path):
         from helpers.config_updater import config_update_lock
         from services.cloud_rclone_service import _credential_lock
-        from services.file_safety import safe_delete_archive_video
 
         with _credential_lock, config_update_lock:
-            if not _is_synced_to_cloud(path, self.root, self.db, self.destination):
-                return None
-            return safe_delete_archive_video(path)
+            yield _is_synced_to_cloud(path, self.root, self.db, self.destination)
 
 
-def _delete_one_mp4(path: str, db_path: str,
+def _delete_one_mp4(path: str, guard: archive_queue.CleanupGuard, archive_root: str,
+                    expected: tuple[int, ...],
                     protection: Optional[_CloudProtection] = None) -> Optional[int]:
     """Return bytes freed, zero on refusal or failure, or None for missing cloud proof."""
     from services.file_safety import safe_delete_archive_video, DeleteOutcome
-    if protection is None:
-        result = safe_delete_archive_video(path)
-    else:
-        result = protection.delete_if_verified(path)
-        if result is None:
+
+    relative = os.path.relpath(path, archive_root)
+    with protection.verified(path) if protection else nullcontext(True) as verified:
+        if not verified:
             return None
+        try:
+            with guard.allowed(relative) as allowed:
+                if not allowed:
+                    return 0
+                # The archive root may be a link, but a redirect below it
+                # would apply the conflict check to the wrong recording.
+                root = os.path.realpath(archive_root, strict=True)
+                if os.path.realpath(path, strict=True) != os.path.join(root, relative):
+                    return 0
+                result = safe_delete_archive_video(path, expected=expected)
+        except (sqlite3.Error, OSError) as error:
+            logger.warning("Archive cleanup kept %s, conflict check failed: %s", path, error)
+            return 0
     if result.outcome is not DeleteOutcome.DELETED:
         return 0
     # Reconcile geodata (best-effort — failure here doesn't undo the delete).
     try:
         from services.mapping_service import purge_deleted_videos
-        purge_deleted_videos(db_path, deleted_paths=[path])
+        purge_deleted_videos(guard.db_path, deleted_paths=[path])
     except Exception as e:  # noqa: BLE001
         logger.debug(
             "archive_retention: purge_deleted_videos failed for %s: %s",
@@ -932,16 +943,21 @@ def _run_retention_prune(archive_root: str, db_path: str,
         # task slot at any given point in the loop body. It is set
         # to False by the yield-bailout branch so the ``finally`` below
         # knows not to double-release a lock we already gave up.
+        guard = archive_queue.CleanupGuard(db_path)
         lock_held = True
         try:
-            files_since_yield = 0
-            for path, mtime, _size in _iter_archive_mp4_files(archive_root):
+            # Capture identities before the first yield, including later batches.
+            candidates = []
+            for path, mtime, _size, expected in _iter_archive_mp4_files(archive_root):
                 summary['scanned'] += 1
-                if mtime > cutoff:
-                    continue
+                if mtime <= cutoff:
+                    candidates.append((path, mtime, expected))
+
+            files_since_yield = 0
+            for path, mtime, expected in candidates:
                 age_days = (time.time() - mtime) / 86400.0
                 files_since_yield += 1
-                freed = _delete_one_mp4(path, db_path, protection)
+                freed = _delete_one_mp4(path, guard, archive_root, expected, protection)
                 if freed is None:
                     summary['kept_unsynced_count'] += 1
                     logger.warning(
@@ -984,6 +1000,7 @@ def _run_retention_prune(archive_root: str, db_path: str,
             # NOT hold the lock; only release if we still do.
             if lock_held:
                 task_coordinator.release_task(_RETENTION_COORDINATOR_TASK)
+            guard.close()
             summary['duration_seconds'] = round(time.time() - started, 3)
     finally:
         # Always clear the duplicate-trigger guard, even on exception
@@ -1169,8 +1186,8 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
 
         files: list = []
         total_bytes = 0
-        for path, mtime, size in _iter_archive_mp4_files(archive_root):
-            files.append((path, mtime, size))
+        for path, mtime, size, expected in _iter_archive_mp4_files(archive_root):
+            files.append((path, mtime, size, expected))
             total_bytes += size
             summary['capacity_scanned'] += 1
         summary['archive_size_bytes_before'] = total_bytes
@@ -1229,10 +1246,11 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
             else 0
         )
 
+        guard = archive_queue.CleanupGuard(db_path)
         lock_held = True
         files_since_yield = 0
         try:
-            for path, _mtime, size in files:
+            for path, _mtime, size, expected in files:
                 cap_done = cap_bytes == 0 or current_total <= cap_bytes
                 free_done = (
                     target_free_bytes == 0
@@ -1242,7 +1260,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
                     break
 
                 files_since_yield += 1
-                freed = _delete_one_mp4(path, db_path, protection)
+                freed = _delete_one_mp4(path, guard, archive_root, expected, protection)
                 if freed is None:
                     summary['capacity_kept_unsynced_count'] += 1
                     logger.warning(
@@ -1290,6 +1308,7 @@ def _run_capacity_prune(archive_root: str, db_path: str) -> Dict[str, Any]:
                 task_coordinator.release_task(
                     _RETENTION_COORDINATOR_TASK,
                 )
+            guard.close()
 
         if summary['capacity_deleted_count'] > 0:
             du_after = _safe_disk_usage(archive_root)
@@ -1510,7 +1529,11 @@ def reclaim_stationary_recent_clips(*,
             summary['duration_seconds'] = round(time.time() - started, 3)
             return summary
 
+        guard = archive_queue.CleanupGuard(db_path)
+        lock_held = True
         try:
+            if os.path.islink(recent_root):
+                return summary
             stationary_set = _collect_indexed_recent_paths(
                 db_path, archive_root, stationary_only=True,
             )
@@ -1523,11 +1546,9 @@ def reclaim_stationary_recent_clips(*,
             )
             event_basenames = _collect_event_basenames(archive_root)
 
-            lock_held = True
+            candidates = list(_iter_archive_mp4_files(recent_root))
             files_since_yield = 0
-            for raw_path, mtime, _size in _iter_archive_mp4_files(
-                recent_root,
-            ):
+            for raw_path, mtime, _size, expected in candidates:
                 summary['scanned'] += 1
                 if mtime > cutoff_mtime:
                     summary['kept_too_new'] += 1
@@ -1557,7 +1578,7 @@ def reclaim_stationary_recent_clips(*,
                 if basename in event_basenames:
                     summary['kept_has_event_counterpart'] += 1
                     continue
-                freed = _delete_one_mp4(path, db_path)
+                freed = _delete_one_mp4(raw_path, guard, archive_root, expected)
                 if freed > 0 or not os.path.exists(path):
                     summary['deleted_count'] += 1
                     summary['freed_bytes'] += freed
@@ -1586,6 +1607,7 @@ def reclaim_stationary_recent_clips(*,
         finally:
             if lock_held:
                 task_coordinator.release_task(_RETENTION_COORDINATOR_TASK)
+            guard.close()
             summary['duration_seconds'] = round(time.time() - started, 3)
     finally:
         with _state_lock:
