@@ -78,7 +78,7 @@ def revisit(paths, db_path):
             conn.execute("""
                 UPDATE archive_queue SET status='pending', claimed_at=NULL, claimed_by=NULL,
                        attempts=0, previous_last_error=last_error, last_error=NULL,
-                       copied_at=NULL, expected_size=?, expected_mtime=?
+                       copied_at=NULL, opaque_seen=1, expected_size=?, expected_mtime=?
                  WHERE id=?
             """, (info.st_size, info.st_mtime, job['id']))
             conn.execute("""
@@ -107,10 +107,8 @@ def preserve(row, source, dest, root, db_path, stamp, state, max_attempts, **lim
     path = row['source_path']
     key = (row['id'], source, dest, stamp)
     prior = None
-    if state and state.opaque and state.opaque[0][0] == row['id']:
-        saved_key, suspended = state.opaque
-        if saved_key == key:
-            prior = suspended
+    if state and state.opaque and state.opaque[0] == key:
+        prior = state.opaque[1]
         state.opaque = None
     policy = archive_versions.CopySlice(root, prior=prior, **limits)
     try:

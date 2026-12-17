@@ -133,7 +133,7 @@ The worker reads the SD copy back and compares every byte with the source before
 
 To recover the bytes, open the hidden `.opaque/` directory inside `ArchivedClips` on the SD card. Each version has a separate directory containing `<original filename>.clip`. Copy the file to another drive and remove the final `.clip` from that copy. Keep the SD original until you verify the copy. The map, cloud sync and automatic retention skip these private snapshots. Monitor free space because snapshots count against the SD reserve and need manual cleanup.
 
-Check **Failed Jobs** for repeated read or verification errors. If two historical mount jobs refer to the same opaque clip, use [Archive conflicts](#review-local-archive-conflicts) to review the available versions.
+If an opaque source later becomes a complete MP4, the worker can archive the playable file too. It reuses an existing playable copy only after checking the recording structure and comparing every byte. A different file at that location stays untouched. Check **Failed Jobs** for repeated read or verification errors. If two historical mount jobs refer to the same opaque clip, use [Archive conflicts](#review-local-archive-conflicts) to review the available versions.
 
 ## Download an event
 

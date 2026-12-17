@@ -994,8 +994,13 @@ class _CopyState:
     def oldest(self) -> Optional[str]:
         return next(iter(self.deferred), None)
 
-    def discard(self) -> None:
+    def discard_opaque(self) -> None:
+        if self.opaque and self.opaque[1].partial:
+            self.opaque[1].partial.close()
         self.opaque = None
+
+    def discard(self) -> None:
+        self.discard_opaque()
         if self.checkpoint:
             _remove_partial(self.checkpoint.partial)
             self.checkpoint = None
@@ -1109,7 +1114,7 @@ def _atomic_copy(source_path: str, dest_path: str,
             owned = True
             source = _stamp(os.fstat(src.fileno()))
             if verified_source is not None and source != verified_source:
-                raise _CopyDeferred("historical source changed before copy")
+                raise _CopyDeferred("recording changed before copy")
             expected = source.size
             if resume:
                 if (source != resume.source
@@ -1204,8 +1209,6 @@ def _atomic_copy(source_path: str, dest_path: str,
                 or final.size != staged.size or _stamp(os.lstat(source_path)) != source):
             raise _CopyDeferred("file replaced before promotion")
         if verified_source is not None:
-            # Publish a historical pair without replacing a different archive
-            # that appeared after the worker checked the destination.
             try:
                 os.link(partial, dest_path)
             except FileExistsError as e:
@@ -2123,6 +2126,44 @@ class _SourceConflict(OSError):
     pass
 
 
+def _check_destination_path(dest, root):
+    relative = os.path.relpath(dest, root)
+    if (relative.startswith('../') or
+            os.path.realpath(dest) != os.path.join(os.path.realpath(root), relative)):
+        raise _SourceConflict('unexpected archive symlink or path')
+
+
+def _sync_archive_directories(dest, root):
+    directory = os.path.dirname(os.path.abspath(dest))
+    root = os.path.abspath(root)
+    while True:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if directory == root:
+            return
+        if directory == os.path.dirname(directory):
+            raise _SourceConflict('destination outside archive')
+        directory = os.path.dirname(directory)
+
+
+def _verify_existing_archive(source, dest, root):
+    stamp = _stamp(os.lstat(dest))
+    if not _same_clip_bytes(source, dest):
+        return None
+    if dest.lower().endswith('.mp4') and not _verify_destination_complete(dest):
+        return None
+    with open(dest, 'rb', opener=_open_nofollow) as existing:
+        if _stamp(os.fstat(existing.fileno())) != stamp:
+            return None
+        os.fsync(existing.fileno())
+    _sync_archive_directories(dest, root)
+    _check_destination_path(dest, root)
+    return stamp
+
+
 class _MountPairCopy:
     def __init__(self, jobs: tuple[dict, dict], db_path: str, archive_root: str,
                  source_path: str, dest_path: str):
@@ -2173,14 +2214,8 @@ class _MountPairCopy:
                 stamps[path] = _stamp(os.lstat(path))
         return stamps
 
-    def check_destination_path(self):
-        if os.path.realpath(self.dest_path) != os.path.join(
-            os.path.realpath(self.archive_root), os.path.relpath(self.dest_path, self.archive_root),
-        ):
-            raise _SourceConflict('unexpected archive symlink')
-
     def prepare(self, st: os.stat_result):
-        self.check_destination_path()
+        _check_destination_path(self.dest_path, self.archive_root)
         self.source = _stamp(st)
         self.sources = self.source_stamps()
         if self.sources.get(self.source_path) != self.source:
@@ -2201,39 +2236,18 @@ class _MountPairCopy:
 
     def complete(self):
         dest = self.dest_path
-        self.check_destination_path()
-        stamp = _stamp(os.lstat(dest))
-        if not _same_clip_bytes(self.source_path, dest):
+        _check_destination_path(self.dest_path, self.archive_root)
+        stamp = _verify_existing_archive(self.source_path, dest, self.archive_root)
+        if stamp is None:
             return False
-        if dest.lower().endswith('.mp4') and not _verify_destination_complete(dest):
-            return False
-
-        with open(dest, 'rb', opener=_open_nofollow) as existing:
-            if _stamp(os.fstat(existing.fileno())) != stamp:
-                return False
-            os.fsync(existing.fileno())
-        self.sync_archive_directories()
 
         def still_verified():
-            self.check_destination_path()
+            _check_destination_path(self.dest_path, self.archive_root)
             return self.source_stamps() == self.sources and _stamp(os.lstat(dest)) == stamp
 
         return archive_queue.complete_mount_pair(
             self.jobs, dest, still_verified, finish_peer=self.finish_peer, db_path=self.db_path,
         )
-
-    def sync_archive_directories(self):
-        # The directory entries must survive a restart before jobs rely on them.
-        directory = os.path.dirname(self.dest_path)
-        while True:
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            if directory == os.path.abspath(self.archive_root):
-                break
-            directory = os.path.dirname(directory)
 
 
 def _preserve_checkpoint(state: _CopyState, archive_root: str) -> None:
@@ -2439,6 +2453,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     from services import archive_opaque
     try:
         opaque = archive_opaque.candidate(source_path, st)
+        if state and state.opaque and state.opaque[0][0] == row_id:
+            if not opaque or state.opaque[0] != (row_id, source_path, dest_path, _stamp(st)):
+                state.discard_opaque()
         if opaque and checkpoint and checkpoint.row_id == row_id:
             _preserve_checkpoint(state, archive_root)
     except OSError as error:
@@ -2448,6 +2465,8 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if opaque:
         if pair:
             return pair.defer(state, _SourceConflict('opaque mount versions need separate review'))
+        if not row.get('opaque_seen') and not archive_queue.note_opaque(row, db_path):
+            return 'pending'
         # Without a closing box, even an unchanged queue snapshot must settle.
         if needs_settling_check or age < max(_stable_write_age_seconds_for(row),
                                              _recent_clips_stable_write_age_seconds()):
@@ -2474,7 +2493,9 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
         # (data-preservation default).
 
     resume = state.resume(row_id, source_path, dest_path, st) if state else None
-    remaining = 0 if opaque else st.st_size - (resume.staged.size if resume else 0)
+    protect_mp4 = not pair and not opaque and row.get('opaque_seen')
+    existing = protect_mp4 and os.path.lexists(dest_path)
+    remaining = 0 if opaque or existing else st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
     disk_verdict = _check_disk_space_guard(archive_root, remaining)
     if pair and resume and disk_verdict != 'ok':
@@ -2551,21 +2572,33 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
                     f"{pauses_before_last_chunk} mandatory pauses of {_adaptive_pause}s "
                     f"exhaust the {time_budget_seconds}s copy budget"
                 )
-        verified_source = pair.source if pair else None
-        if '/.opaque/' in (row.get('dest_path') or ''):
-            if os.path.lexists(dest_path):
-                raise FileExistsError('An earlier recording occupies the playable destination')
-            verified_source = _stamp(st)
-        _atomic_copy(
-            source_path, dest_path, chunk_size,
-            load_pause_threshold=_adaptive_load,
-            chunk_pause_seconds=_adaptive_pause,
-            chunk_pause_always=_pause_always,
-            time_budget_seconds=time_budget_seconds,
-            staging_root=_staging_root(archive_root),
-            state=state, row_id=row_id, job_path=job_path, resume=resume,
-            verified_source=verified_source,
-        )
+        if protect_mp4:
+            _check_destination_path(dest_path, archive_root)
+        if not existing:
+            verified_source = _stamp(st) if protect_mp4 else (pair.source if pair else None)
+            _atomic_copy(
+                source_path, dest_path, chunk_size,
+                load_pause_threshold=_adaptive_load,
+                chunk_pause_seconds=_adaptive_pause,
+                chunk_pause_always=_pause_always,
+                time_budget_seconds=time_budget_seconds,
+                staging_root=_staging_root(archive_root),
+                state=state, row_id=row_id, job_path=job_path, resume=resume,
+                verified_source=verified_source,
+            )
+        if protect_mp4:
+            stamp = _verify_existing_archive(source_path, dest_path, archive_root)
+            if stamp is None:
+                raise FileExistsError('Playable destination differs or is incomplete')
+
+            def unchanged():
+                _check_destination_path(dest_path, archive_root)
+                return (_stamp(os.lstat(source_path)) == _stamp(st)
+                        and _stamp(os.lstat(dest_path)) == stamp)
+
+            if not archive_queue.complete_opaque(row, dest_path, unchanged, source_stamp=_stamp(st),
+                                                 db_path=db_path, playable=True):
+                return archive_opaque.defer(row, db_path, state, max_attempts)
     except FileNotFoundError as e:
         if pair:
             return pair.defer(state, e)
@@ -2687,14 +2720,14 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     if pair:
         try:
             if not pair.current_matches:
-                pair.sync_archive_directories()
+                _sync_archive_directories(dest_path, archive_root)
                 _enqueue_indexed(dest_path, db_path)
                 return pair.defer(state, _SourceConflict('archived the mounted clip, but the queued version differs'))
             if not pair.complete():
                 return pair.defer(state, _SourceConflict('source, archive or queue changed during copy'))
         except (OSError, sqlite3.Error) as error:
             return pair.defer(state, error)
-    else:
+    elif not protect_mp4:
         archive_queue.mark_copied(row_id, dest_path, db_path=db_path)
     # Issue #197: while the just-copied file's pages are still hot
     # in the kernel page cache, parse SEI + mvhd inline and write
@@ -3087,7 +3120,7 @@ def _claim_via_pipeline_reader(
         # Authoritative legacy_row fields override the adapted
         # snapshot for diagnostic correctness (claimed_at/by are
         # what the DB actually persisted).
-        adapted['dest_path'] = legacy_row.get('dest_path')
+        adapted['opaque_seen'] = legacy_row.get('opaque_seen')
         adapted['claimed_at'] = legacy_row.get('claimed_at')
         adapted['claimed_by'] = legacy_row.get('claimed_by')
     return adapted

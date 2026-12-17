@@ -537,9 +537,19 @@ def mount_conflict(pair: tuple[dict, dict], *, db_path: str, record: bool = Fals
         conn.close()
 
 
+def note_opaque(row: dict, db_path: str) -> bool:
+    """Protect a later playable destination even if snapshot publication is interrupted."""
+    with _atomic_archive_op(db_path, durable=True) as conn:
+        return bool(conn.execute("""
+            UPDATE archive_queue SET opaque_seen=1
+             WHERE id=? AND source_path=? AND status='claimed'
+               AND claimed_by IS ? AND claimed_at IS ?
+        """, (row['id'], row['source_path'], row['claimed_by'], row['claimed_at'])).rowcount)
+
+
 def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool], *,
-                    source_stamp: tuple, db_path: str) -> bool:
-    """Finish this claim and its mirror only while the private snapshot still matches."""
+                    source_stamp: tuple, db_path: str, playable: bool = False) -> bool:
+    """Finish a snapshot or its later playable copy while both paths still match."""
     path = row['source_path']
     peer_path = other_mount_path(path, recording_mounts())
     with _atomic_archive_op(db_path, durable=True) as conn:
@@ -553,10 +563,10 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
             return False
         conn.execute("""
             UPDATE archive_queue
-               SET status='preserved', dest_path=?, copied_at=?, last_error=NULL,
+               SET status=?, dest_path=?, copied_at=?, last_error=NULL,
                    claimed_by=NULL, claimed_at=NULL
              WHERE id=?
-        """, (dest_path, _iso_now(), row['id']))
+        """, ('copied' if playable else 'preserved', dest_path, _iso_now(), row['id']))
         conn.execute("""
             DELETE FROM pipeline_queue WHERE source_path=? AND stage='archive_pending'
                AND legacy_table='archive_queue'
@@ -565,14 +575,14 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
             INSERT OR REPLACE INTO pipeline_queue
                 (source_path, dest_path, stage, status, priority, attempts, enqueued_at,
                  completed_at, payload_json, legacy_id, legacy_table)
-            SELECT source_path, dest_path, 'archive_done', 'preserved', priority, attempts,
+            SELECT source_path, dest_path, 'archive_done', ?, priority, attempts,
                    strftime('%s', enqueued_at) + 0, strftime('%s', copied_at) + 0,
                    json_object('expected_size', expected_size, 'expected_mtime', expected_mtime,
                                'source_stamp', json_array(?,?,?,?,?),
                                'output_stamp', json_array(?,?,?,?,?)),
                    id, 'archive_queue'
               FROM archive_queue WHERE id=?
-        """, (*source_stamp, *output_stamp, row['id']))
+        """, ('done' if playable else 'preserved', *source_stamp, *output_stamp, row['id']))
     return True
 
 

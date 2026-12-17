@@ -435,3 +435,106 @@ def test_different_inode_with_identical_timestamps_requires_recheck(archive, sid
     proof[side + '_stamp'][1] += 1
     job['payload_json'] = json.dumps(proof)
     assert not archive_opaque._unchanged(job, info)
+
+
+def test_remounted_source_reuses_verified_snapshot(archive, monkeypatch):
+    source = archive.write()
+    archive.scan()
+    assert archive.process() == 'preserved'
+    output = Path(archive.status()['dest_path'])
+    inode = output.stat().st_ino
+    original = source.stat()
+    stamp = archive_worker._stamp
+
+    def remounted(info):
+        current = stamp(info)
+        if os.path.samestat(info, original):
+            return current._replace(inode=current.inode + generation)
+        return current
+
+    monkeypatch.setattr(archive_worker, '_stamp', remounted)
+    for generation in range(1, 11):
+        assert archive.scan()['enqueued'] == 1
+        assert archive.process() == 'preserved'
+        assert Path(archive.status()['dest_path']) == output
+        assert archive.scan()['enqueued'] == 0
+    assert list(output.parent.parent.rglob('*.clip')) == [output]
+    assert output.stat().st_ino == inode
+    assert output.read_bytes() == OPAQUE
+
+
+@pytest.mark.parametrize('pipeline', [False, True])
+def test_restart_after_playable_promotion(archive, monkeypatch, pipeline):
+    source = archive.write()
+    archive.scan()
+    assert archive.process(pipeline) == 'preserved'
+    snapshot = Path(archive.status()['dest_path'])
+    source.write_bytes(FTYP + MDAT + MOOV)
+    os.utime(source, (1000, 1000))
+    assert archive.scan()['enqueued'] == 1
+    copy = archive_worker._atomic_copy
+
+    def power_cut(*args, **kwargs):
+        copy(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive_worker, '_atomic_copy', power_cut)
+        with pytest.raises(KeyboardInterrupt):
+            archive.process(pipeline)
+    normal = archive.root / source.relative_to(archive.cam)
+    inode = normal.stat().st_ino
+    assert archive_queue.recover_archive_claims(archive.db)['requeued'] == 1
+    assert archive.process(pipeline) == 'copied'
+    assert archive.status()['dest_path'] == str(normal)
+    assert normal.stat().st_ino == inode
+    assert normal.read_bytes() == source.read_bytes()
+    assert snapshot.read_bytes() == OPAQUE
+
+
+def test_rearmed_clip_cannot_replace_unrelated_playable_destination(archive):
+    source = archive.write()
+    archive.scan()
+    row = archive_queue.claim_next_for_worker('old', db_path=archive.db)
+    archive_queue.mark_failed(row['id'], 'copy: moov-incomplete after 11 defers',
+                              max_attempts=1, db_path=archive.db)
+    assert archive.scan()['enqueued'] == 1
+    normal = archive.root / source.relative_to(archive.cam)
+    normal.parent.mkdir(parents=True)
+    normal.write_bytes(FTYP + MDAT + MOOV)
+    source.write_bytes(FTYP + MOOV + MDAT)
+    os.utime(source, (1000, 1000))
+    assert archive.process(True) == 'pending'
+    assert normal.read_bytes() == FTYP + MDAT + MOOV
+
+
+def test_playable_retry_releases_anonymous_space_first(archive, monkeypatch):
+    from services import archive_versions
+    source = archive.write()
+    archive.scan()
+    ticks = iter(range(1000))
+    monkeypatch.setattr(archive_versions, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
+    state = archive_worker._CopyState()
+    assert archive.process(state=state, budget=1) == 'pending'
+    partial = state.opaque[1].partial
+    assert not partial.closed
+    source.write_bytes(FTYP + MDAT + MOOV)
+    os.utime(source, (1000, 1000))
+    monkeypatch.setattr(archive_worker, '_check_disk_space_guard',
+                        lambda *_: 'ok' if partial.closed else 'insufficient')
+    assert archive.process(state=state) == 'copied'
+    assert partial.closed
+
+
+def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive):
+    source = archive.write()
+    archive.scan()
+    with sqlite3.connect(archive.db) as conn:
+        conn.execute("ALTER TABLE archive_queue DROP COLUMN opaque_seen")
+        conn.execute("UPDATE schema_version SET version=19")
+    for _ in range(2):
+        _init_db(archive.db).close()
+        assert archive.status()['source_path'] == str(source)
+        assert archive.status()['opaque_seen'] == 0
+    assert archive.process(True) == 'preserved'
+    assert archive.status()['opaque_seen'] == 1

@@ -347,7 +347,7 @@ def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
     relative = os.path.relpath(dest_path, archive_root)
     if relative.startswith('.'):
         raise OSError('invalid opaque destination')
-    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}\0{source.inode}'
+    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}'
     revision = hashlib.sha256(os.fsencode(key)).hexdigest()
     name = os.path.basename(dest_path) + '.clip'
     output = os.path.join(archive_root, '.opaque', revision, name)
