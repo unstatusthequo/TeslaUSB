@@ -181,6 +181,42 @@ def _atomic_indexing_op(db_path: str) -> Iterator[sqlite3.Connection]:
 # ---------------------------------------------------------------------------
 
 
+def record_archive_index(conn, file_path):
+    key = canonical_key(file_path)
+    if not key:
+        raise sqlite3.IntegrityError("Archive has no indexing key")
+    # An indexer may already have observed FILE_MISSING for this key.
+    conn.execute("""
+        UPDATE indexing_queue SET claimed_by=NULL, claimed_at=NULL
+        WHERE canonical_key=? AND claimed_by IS NOT NULL
+    """, (key,))
+    _insert_index_job(conn, key, file_path, priority_for_path(file_path), time.time(), 0, 'archive')
+
+
+def _insert_index_job(conn, key, file_path, priority, now, next_at, source):
+    conn.execute(
+        """
+        INSERT INTO indexing_queue
+            (canonical_key, file_path, priority,
+             enqueued_at, next_attempt_at, source)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(canonical_key) DO UPDATE SET
+            priority = MIN(priority, excluded.priority),
+            file_path = CASE
+                WHEN claimed_by IS NULL
+                    THEN excluded.file_path
+                ELSE file_path
+            END,
+            source = CASE
+                WHEN claimed_by IS NULL
+                    THEN excluded.source
+                ELSE source
+            END
+        """,
+        (key, file_path, priority, now, next_at, source),
+    )
+
+
 def enqueue_for_indexing(db_path: str, file_path: str, *,
                          priority: Optional[int] = None,
                          source: str = 'manual',
@@ -218,27 +254,7 @@ def enqueue_for_indexing(db_path: str, file_path: str, *,
         # connections (it only commits/rollbacks). Use explicit
         # try/finally to guarantee close.
         conn = _open_queue_conn(db_path)
-        conn.execute(
-            """
-            INSERT INTO indexing_queue
-                (canonical_key, file_path, priority,
-                 enqueued_at, next_attempt_at, source)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(canonical_key) DO UPDATE SET
-                priority = MIN(priority, excluded.priority),
-                file_path = CASE
-                    WHEN claimed_by IS NULL
-                        THEN excluded.file_path
-                    ELSE file_path
-                END,
-                source = CASE
-                    WHEN claimed_by IS NULL
-                        THEN excluded.source
-                    ELSE source
-                END
-            """,
-            (key, file_path, priority, now, next_at, source),
-        )
+        _insert_index_job(conn, key, file_path, priority, now, next_at, source)
         _dual_write_pipeline_indexing(db_path, file_path, key, priority, source)
         return True
     except sqlite3.Error as e:

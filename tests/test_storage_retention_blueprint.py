@@ -723,3 +723,30 @@ class TestApiClearSkippedStationaryTally:
         rv = client.post('/api/archive/skipped_stationary/clear')
         assert rv.status_code == 500
         assert rv.get_json()['success'] is False
+
+@pytest.mark.parametrize('enabled,period,default,expected', [
+    (True, 180.0, 30, 180),
+    ('true', 180, 30, 180),
+    ('true', 30, 180, 180),
+    (False, 180, 30, 30),
+    (True, 180.5, 30, 0),
+])
+def test_status_uses_current_archive_period_instead_of_last_run(
+        client, tmp_path, monkeypatch, enabled, period, default, expected):
+    import yaml
+
+    path = tmp_path / 'config.yaml'
+    row = {'enabled': enabled, 'retention_days': period}
+    path.write_text(yaml.safe_dump({'cleanup': {
+        'default_retention_days': default, 'policies': {'ArchivedClips': row},
+    }}))
+    monkeypatch.setattr('config.CONFIG_YAML', str(path))
+    monkeypatch.setattr('blueprints.storage_retention._watchdog_status',
+                        lambda: {'retention': {'retention_days': 2}})
+    body = client.get('/api/cleanup/status').get_json()
+    assert body['resolved_retention_days'] == expected
+    shown = body['config']['policies']['ArchivedClips']
+    if expected:
+        assert (shown['retention_days'] if shown['enabled'] else default) == expected
+    else:
+        assert shown['enabled'] is False

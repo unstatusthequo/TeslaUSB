@@ -543,7 +543,7 @@ def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive, monkeypatch):
         Path(dst).write_bytes(b'partial')
         raise OSError(errno.ENOSPC, 'no space for full database backup')
 
-    monkeypatch.setattr(mapping_migrations.shutil, 'copy2', full_card)
+    monkeypatch.setattr(mapping_migrations, 'snapshot', full_card)
     source = archive.write()
     archive.scan()
     with sqlite3.connect(archive.db) as conn:

@@ -10,6 +10,7 @@ Every code path that deletes files MUST call is_protected_file() first.
 import logging
 import os
 import stat
+import sqlite3
 from enum import Enum
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -178,10 +179,13 @@ def safe_delete_archive_video(path: str, *, expected: Optional[tuple[int, ...]] 
         )
         return DeleteResult(DeleteOutcome.ERROR, 0)
     try:
+        if expected is None:
+            from services.archive_queue import record_manual_deletion
+            record_manual_deletion(path)
         os.remove(path)
     except FileNotFoundError:
         return DeleteResult(DeleteOutcome.MISSING, 0)
-    except OSError as e:
+    except (OSError, sqlite3.Error) as e:
         logger.warning(
             "safe_delete_archive_video: failed to remove %s: %s", path, e,
         )
@@ -215,5 +219,11 @@ def safe_rmtree(path: str) -> bool:
         logger.warning("Refusing to remove incompletely scanned tree %s: %s", path, errors[0])
         return False
 
+    from services.archive_queue import record_manual_deletion
+    try:
+        record_manual_deletion(path, tree=True)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Failed to record folder deletion: %s", error)
+        return False
     shutil.rmtree(path)
     return True

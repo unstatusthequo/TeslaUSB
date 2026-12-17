@@ -52,7 +52,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import shutil
+from uuid import uuid4
 import sqlite3
 import sys
 from datetime import datetime, timedelta
@@ -66,6 +66,7 @@ if _WEB_DIR not in sys.path:
     sys.path.insert(0, _WEB_DIR)
 
 from services import mapping_service, sei_parser  # noqa: E402
+from services.sqlite_snapshot import snapshot  # noqa: E402
 
 # Optional config import — falls back to ``/home/pi/TeslaUSB/...`` defaults
 # if the script is invoked from a checkout that hasn't been deployed (so the
@@ -91,10 +92,10 @@ MIN_SKEW_SECONDS = 60
 
 
 def _backup_db(db_path: str) -> str:
-    """Copy the database file to a timestamped sibling and return its path."""
+    """Save committed database state before repair, including WAL pages."""
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = f"{db_path}.bak.clock_skew_repair.{ts}"
-    shutil.copy2(db_path, target)
+    target = f"{db_path}.bak.clock_skew_repair.{ts}.{uuid4().hex}"
+    snapshot(db_path, target)
     return target
 
 

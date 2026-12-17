@@ -312,6 +312,7 @@ def test_legacy_directory_success_is_rechecked_after_upgrade(sim):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.usefixtures("synchronized_clock")
 def test_partial_event_never_authorizes_age_or_capacity_deletion(sim, tmp_path, monkeypatch, fallback):
     sim.fallback = fallback
     sim.files = {FRONT: b"front", BACK: b""}
@@ -610,6 +611,7 @@ def test_empty_camera_cannot_disappear_between_attempts(sim):
 
 
 @pytest.mark.parametrize("change", ["folder", "disconnected", "keep", "invalid"])
+@pytest.mark.usefixtures("synchronized_clock")
 def test_protected_pruning_follows_live_settings(sim, tmp_path, monkeypatch, change):
     from flask import Flask
     from blueprints import cloud_archive

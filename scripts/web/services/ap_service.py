@@ -5,7 +5,7 @@ import subprocess
 import yaml
 
 from config import GADGET_DIR
-from helpers.config_updater import config_update_lock
+from helpers.config_updater import config_transaction, publish_config
 from helpers.config_yaml import load_config_yaml
 
 logger = logging.getLogger(__name__)
@@ -101,31 +101,10 @@ def _write_ap_config(ssid: str, passphrase: str):
     config["offline_ap"]["ssid"] = ssid
     config["offline_ap"]["passphrase"] = passphrase
 
-    # Write config to temporary file first (atomic write)
-    temp_file = CONFIG_YAML + ".tmp"
     try:
-        with open(temp_file, "w") as f:
-            yaml.dump(config, f, default_flow_style=False, sort_keys=False)
-
-        # Use sudo to move temp file to final location
-        result = subprocess.run(
-            ["sudo", "-n", "mv", temp_file, CONFIG_YAML],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to write config.yaml: {result.stderr}")
-    except Exception as e:
-        # Clean up temp file if it exists
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
-        raise RuntimeError(f"Failed to update config.yaml: {e}")
-    finally:
-        # Ensure temp file is removed
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
+        publish_config(CONFIG_YAML, config)
+    except Exception as error:
+        raise RuntimeError("Failed to update config.yaml") from error
 
 
 def update_ap_config(ssid: str, passphrase: str):
@@ -136,7 +115,7 @@ def update_ap_config(ssid: str, passphrase: str):
     if passphrase and (len(passphrase) < 8 or len(passphrase) > 63):
         raise ValueError("Passphrase must be 8-63 characters (or empty for open network)")
 
-    with config_update_lock:
+    with config_transaction(CONFIG_YAML):
         _write_ap_config(ssid, passphrase)
 
     # Restart wifi-monitor to reload config.yaml with new values

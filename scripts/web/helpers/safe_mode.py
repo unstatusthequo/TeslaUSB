@@ -62,11 +62,22 @@ def _write_state(state):
         os.close(directory)
 
 
+def _sync_published_state():
+    """A prior replace may be visible even when its directory sync failed."""
+    directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def check_and_increment():
     """Return the same recovery decision for every check of one Linux boot."""
     boot_id = _boot_id()
     state = _read_state()
     if state and state["boot_id"] == boot_id:
+        _sync_published_state()
         return state["count"] >= MAX_BOOTS
 
     now = time.time()
@@ -82,9 +93,13 @@ def check_and_increment():
 
 def mark_stable():
     state = _read_state()
-    if state and state["boot_id"] == _boot_id() and not state["stable"]:
-        state["stable"] = True
-        _write_state(state)
+    if not state or state["boot_id"] != _boot_id():
+        return
+    if state["stable"]:
+        _sync_published_state()
+        return
+    state["stable"] = True
+    _write_state(state)
 
 
 def enter_safe_mode():

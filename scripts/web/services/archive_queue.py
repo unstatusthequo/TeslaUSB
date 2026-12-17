@@ -492,12 +492,13 @@ class CleanupGuard:
             self._conn.close()
 
     @contextmanager
-    def allowed(self, relative: str) -> Iterator[bool]:
+    def allowed(self, relative: str, destination=None) -> Iterator[bool]:
         """Hold the reservation writer lock from the conflict check through unlink."""
         if self._conn is None:
             self._identity = os.stat(self.db_path)
             uri = Path(self.db_path).absolute().as_uri() + '?mode=rw'
             self._conn = sqlite3.connect(uri, uri=True, timeout=0)
+            self._conn.execute('PRAGMA synchronous=FULL')
 
         with self._conn:
             self._conn.execute('BEGIN IMMEDIATE')
@@ -527,7 +528,44 @@ class CleanupGuard:
                 LIMIT 1
             """, dict(relative=relative, suffix='/TeslaCam/' + relative,
                       recording=aliases[0], edit=aliases[1])).fetchone()
-            yield protected is None
+            if protected or not destination:
+                yield protected is None
+                return
+            if not _forget_copy(self._conn, destination):
+                yield True
+                return
+            # The deletion decision must survive a cut between unlink and
+            # transaction exit. Recheck all conflicts after dropping the lock.
+            self._conn.commit()
+            with self.allowed(relative) as allowed:
+                yield allowed and not self._conn.execute(
+                    "SELECT 1 FROM archive_queue WHERE dest_path=? AND recovery_stamp IS NOT NULL",
+                    (destination,),
+                ).fetchone()
+
+
+def _forget_copy(conn, path):
+    return conn.execute("""
+        UPDATE archive_queue SET recovery_stamp=NULL
+        WHERE dest_path=? AND recovery_stamp IS NOT NULL
+    """, (path,)).rowcount
+
+
+def record_manual_deletion(path, *, tree=False):
+    from config import ARCHIVE_DIR, MAPPING_DB_PATH
+
+    path = os.path.abspath(path)
+    if not path.startswith(os.path.abspath(ARCHIVE_DIR) + os.sep):
+        return
+    with _atomic_archive_op(MAPPING_DB_PATH, durable=True) as conn:
+        if tree:
+            prefix = path + os.sep
+            conn.execute("""
+                UPDATE archive_queue SET recovery_stamp=NULL
+                WHERE recovery_stamp IS NOT NULL AND substr(dest_path,1,length(?))=?
+            """, (prefix, prefix))
+        else:
+            _forget_copy(conn, path)
 
 
 def _record_review(conn, pair, reason):
@@ -542,17 +580,18 @@ def _record_review(conn, pair, reason):
     """, (first['id'], second['id'], first['source_path'], second['source_path'], reason))
 
 
-def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None, observed=None) -> None:
+def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None, observed=None, incomplete=False) -> None:
     """Defer this claim without releasing another reader's newer claim."""
     identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
     refresh = (observed.st_size, observed.st_mtime) if observed else (None, None)
-    with _atomic_archive_op(db_path, durable=bool(reason)) as conn:
+    with _atomic_archive_op(db_path, durable=bool(reason or incomplete)) as conn:
         released = conn.execute("""
             UPDATE archive_queue SET status='pending', claimed_by=NULL, claimed_at=NULL,
+                   incomplete_defers=incomplete_defers + ?,
                    expected_size=COALESCE(?, expected_size), expected_mtime=COALESCE(?, expected_mtime)
              WHERE id=? AND source_path=? AND claimed_by IS ? AND claimed_at IS ?
                AND status='claimed'
-        """, (*refresh, *identity)).rowcount
+        """, (int(incomplete), *refresh, *identity)).rowcount
         if released:
             if reason:
                 # A single job occupies both slots. Cleanup and reservations use
@@ -615,7 +654,7 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
             return False
         conn.execute("""
             UPDATE archive_queue
-               SET status=?, dest_path=?, copied_at=?, last_error=NULL,
+               SET status=?, dest_path=?, copied_at=?, last_error=NULL, incomplete_defers=0,
                    claimed_by=NULL, claimed_at=NULL
              WHERE id=?
         """, ('copied' if playable else 'preserved', dest_path, _iso_now(), row['id']))
@@ -635,15 +674,19 @@ def complete_opaque(row: dict, dest_path: str, still_verified: Callable[[], bool
                    id, 'archive_queue'
               FROM archive_queue WHERE id=?
         """, ('done' if playable else 'preserved', *source_stamp, *output_stamp, row['id']))
+        if playable:
+            from services.indexing_queue_service import record_archive_index
+            record_archive_index(conn, dest_path)
     return True
 
 
-def _commit_copied(conn, completed, dest_path):
+def _commit_copied(conn, completed, dest_path, recovery_stamp=None):
     conn.execute("""
         UPDATE archive_queue
-           SET status='copied', last_error=NULL, copied_at=?, dest_path=?, claimed_by=NULL, claimed_at=NULL
+           SET status='copied', last_error=NULL, copied_at=?, dest_path=?, claimed_by=NULL, claimed_at=NULL,
+               recovery_stamp=?, incomplete_defers=0
          WHERE source_path IN (?, ?) AND status!='copied'
-    """, (_iso_now(), dest_path, *completed))
+    """, (_iso_now(), dest_path, recovery_stamp, *completed))
     # A rescan can leave both stages. Keep the highest claim count for
     # the same job, without adding attempts from stale or repeated mirrors.
     conn.execute("""
@@ -685,6 +728,8 @@ def _commit_copied(conn, completed, dest_path):
     """, (*completed, dest_path)).fetchone()[0]
     if matched != len(set(completed)):
         raise sqlite3.IntegrityError('archive completion did not reach both queues')
+    from services.indexing_queue_service import record_archive_index
+    record_archive_index(conn, dest_path)
 
 
 def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
@@ -1677,7 +1722,7 @@ def claim_specific_pending(row_id: int, claimed_by: str, *,
 
 
 def mark_copied(row_id: int, dest_path: str, *, db_path: Optional[str] = None,
-                claim: Optional[dict] = None,
+                claim: Optional[dict] = None, source_stamp=None,
                 still_verified: Optional[Callable[[], bool]] = None) -> bool:
     """Commit the archive and its mirror together. Workers must supply their claim."""
     if not row_id:
@@ -1688,6 +1733,7 @@ def mark_copied(row_id: int, dest_path: str, *, db_path: Optional[str] = None,
             if not row:
                 return False
             path = row['source_path']
+            stamp = None
             if claim is not None:
                 peer = other_mount_path(path, recording_mounts())
                 if (row['status'] != 'claimed' or any(row[k] != claim[k] for k in (
@@ -1707,9 +1753,11 @@ def mark_copied(row_id: int, dest_path: str, *, db_path: Optional[str] = None,
                       or mirror['claimed_by'] != claim.get('pipeline_claimed_by')
                       or mirror['claimed_at'] != claim.get('pipeline_claimed_at')):
                     return False
+                if source_stamp and recording_location(path, recording_mounts()):
+                    stamp = json.dumps(source_stamp)
                 if still_verified is None or not still_verified():
                     return False
-            _commit_copied(conn, (path, path), dest_path)
+            _commit_copied(conn, (path, path), dest_path, stamp)
         return True
     except sqlite3.Error as error:
         logger.warning("mark_copied failed for id=%s: %s", row_id, error)
@@ -2076,7 +2124,7 @@ def mark_failed(row_id: int, error: str, *, claim: Optional[dict] = None,
                     """
                     UPDATE archive_queue
                        SET status = 'dead_letter',
-                           attempts = ?,
+                           attempts = ?, incomplete_defers = 0,
                            previous_last_error = last_error,
                            last_error = ?,
                            claimed_at = NULL,
@@ -2091,7 +2139,7 @@ def mark_failed(row_id: int, error: str, *, claim: Optional[dict] = None,
                     """
                     UPDATE archive_queue
                        SET status = 'pending',
-                           attempts = ?,
+                           attempts = ?, incomplete_defers = 0,
                            previous_last_error = last_error,
                            last_error = ?,
                            claimed_at = NULL,
@@ -2212,9 +2260,60 @@ def restore_pending_mirrors(conn, row_id=None):
     """, (row_id, row_id)).rowcount
 
 
+def _repair_missing(conn, limit=64):
+    """Only newly verified single-source copies carry a recovery stamp."""
+    from services.archive_worker import _stamp
+
+    cursor = conn.execute("SELECT value FROM kv_meta WHERE key='archive_repair_cursor'").fetchone()
+    after = int(cursor[0]) if cursor else 0
+    mounts = recording_mounts()
+    mounted = {m for m in mounts if os.path.ismount(m)}
+    rows = conn.execute("""
+        SELECT id, source_path, dest_path, recovery_stamp FROM archive_queue
+        WHERE id>? AND status='copied' AND recovery_stamp IS NOT NULL
+        ORDER BY id LIMIT ?
+    """, (after, limit)).fetchall()
+    for row in rows:
+        source = row['source_path']
+        location = recording_location(source, mounts)
+        if not location or location[0] not in mounted:
+            continue
+        try:
+            os.lstat(row['dest_path'])
+            continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        try:
+            if json.dumps(_stamp(os.lstat(source))) != row['recovery_stamp']:
+                continue
+        except OSError:
+            continue
+        changed = conn.execute("""
+            UPDATE archive_queue SET status='pending', copied_at=NULL
+             WHERE id=? AND NOT EXISTS (SELECT 1 FROM archive_queue WHERE source_path=?)
+        """, (row['id'], other_mount_path(source, mounts))).rowcount
+        if changed:
+            conn.execute("DELETE FROM pipeline_queue WHERE stage='archive_done' AND "
+                         "legacy_table='archive_queue' AND source_path=?", (source,))
+            restore_pending_mirrors(conn, row['id'])
+    if len(rows) == limit:
+        conn.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES('archive_repair_cursor',?)",
+                     (rows[-1]['id'],))
+    elif cursor:
+        conn.execute("DELETE FROM kv_meta WHERE key='archive_repair_cursor'")
+
+
+def repair_missing_batch(db_path):
+    with _atomic_archive_op(db_path) as conn:
+        _repair_missing(conn)
+
+
 def recover_archive_claims(db_path: str) -> Dict[str, int]:
     """Reconcile both readers before the sole archive worker takes a claim."""
     with _atomic_archive_op(db_path) as conn:
+        _repair_missing(conn)
         requeued = conn.execute("""
             UPDATE archive_queue
                SET status='pending', claimed_by=NULL, claimed_at=NULL

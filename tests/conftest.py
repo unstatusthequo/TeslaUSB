@@ -22,6 +22,8 @@ Closes #84.
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts', 'web'))
 
 # Eagerly compile the protobuf module before any test imports it.
@@ -42,3 +44,12 @@ except Exception as exc:  # noqa: BLE001 — collection-time best-effort
         "`sudo apt install -y protobuf-compiler`) and re-run pytest.",
         stacklevel=1,
     )
+
+
+@pytest.fixture
+def synchronized_clock(monkeypatch, tmp_path):
+    from helpers import session
+
+    marker = tmp_path / 'synchronized'
+    marker.touch()
+    monkeypatch.setattr(session, 'SYNCED', marker)

@@ -130,7 +130,6 @@ def preserve(row, source, dest, root, db_path, stamp, state, max_attempts, *, pl
         output, verify = store(source, dest, root, stamp, policy=policy)
         if archive_queue.complete_opaque(row, output, verify, source_stamp=stamp,
                                          db_path=db_path, playable=playable):
-            archive_worker._reset_moov_defer_count(path)
             return 'copied' if playable else 'preserved'
     except archive_worker._CopyTimeBudgetExceeded:
         if state and state.oldest() in (None, path):

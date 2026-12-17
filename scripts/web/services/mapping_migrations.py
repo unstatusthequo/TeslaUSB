@@ -17,27 +17,20 @@ Dependency direction (one-way, no cycle):
     of ``_index_video`` and we don't want them to flicker between
     modules every time the migrations module is loaded.
 
-Power-loss safety:
-    - ``_backup_db`` snapshots the SQLite file (via ``shutil.copy2``,
-      which is atomic at the OS-write level for a fully-quiesced DB)
-      before any destructive migration runs and prunes to
-      ``_BACKUP_RETENTION`` copies.
-    - Each migration runs inside a SAVEPOINT so a partial failure
-      rolls back to the previous schema version; the caller commits
-      and returns (skipping the version bump) so the migration retries
-      on next startup.
-    - ``_init_db`` configures WAL + ``synchronous=NORMAL`` +
-      ``busy_timeout=15000`` + a 4 MB WAL size cap with an
-      auto-checkpoint at 200 frames so the DB stays bounded under the
-      Pi Zero 2 W's tight memory budget while still being durable.
+The schema, data conversions and version advance in one write transaction.
+A separate reader snapshots committed WAL state while that writer excludes
+concurrent changes. Normal connections return to synchronous=NORMAL.
 """
 
 import logging
 import os
-import shutil
+import re
 import sqlite3
 from datetime import datetime
 from typing import List, Optional
+from uuid import uuid4
+
+from services.sqlite_snapshot import snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +39,7 @@ logger = logging.getLogger(__name__)
 # Database Schema & Management
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 20
+_SCHEMA_VERSION = 21
 _BACKUP_RETENTION = 3  # Keep this many migration backups before pruning oldest
 
 # Schema version that introduced ``pipeline_queue.claimed_by`` and
@@ -236,7 +229,9 @@ CREATE TABLE IF NOT EXISTS archive_queue (
     copied_at TEXT,
     expected_size INTEGER,
     expected_mtime REAL,
-    opaque_seen INTEGER NOT NULL DEFAULT 0
+    opaque_seen INTEGER NOT NULL DEFAULT 0,
+    recovery_stamp TEXT,
+    incomplete_defers INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS archive_mount_conflicts (
     first_path TEXT NOT NULL,
@@ -393,34 +388,89 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_stale_claims
 
 
 def _backup_db(db_path: str, target_version: int) -> Optional[str]:
-    """Make a copy of the DB before a destructive migration.
+    """Publish before pruning. Failure stops the migration."""
+    directory = os.path.dirname(db_path) or "."
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_path = f"{db_path}.bak.v{target_version}.{ts}.{uuid4().hex}"
+    snapshot(db_path, backup_path)
+    prefix = os.path.basename(db_path) + ".bak.v"
+    backups = sorted(
+        (entry for entry in os.scandir(directory)
+         if entry.is_file(follow_symlinks=False) and entry.name != os.path.basename(backup_path)
+         and re.fullmatch(re.escape(prefix) + r"\d+\.\d{8}-\d{6}(?:\.[a-f0-9]{32})?", entry.name)),
+        key=lambda entry: entry.stat().st_mtime_ns, reverse=True,
+    )
+    for old in backups[_BACKUP_RETENTION - 1:]:
+        try:
+            os.remove(old.path)
+        except OSError as exc:
+            logger.warning("Could not prune migration backup: %s", exc)
+    return backup_path
 
-    Returns the backup path on success, None on failure (migration still proceeds).
-    Old backups beyond ``_BACKUP_RETENTION`` are pruned.
-    """
-    if not os.path.isfile(db_path):
-        return None
-    try:
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_path = f"{db_path}.bak.v{target_version}.{ts}"
-        shutil.copy2(db_path, backup_path)
-        logger.info("Backed up geo-index DB to %s", backup_path)
 
-        # Prune older backups
-        backups = sorted(
-            f for f in os.listdir(os.path.dirname(db_path) or '.')
-            if f.startswith(os.path.basename(db_path) + '.bak.')
-        )
-        if len(backups) > _BACKUP_RETENTION:
-            for old in backups[:-_BACKUP_RETENTION]:
-                try:
-                    os.remove(os.path.join(os.path.dirname(db_path), old))
-                except OSError:
-                    pass
-        return backup_path
-    except Exception as e:
-        logger.warning("Failed to back up DB before migration: %s", e)
-        return None
+def _version(conn):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='schema_version'").fetchone():
+        return 0
+    return conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0
+
+
+def _add_column(conn, table, name, definition):
+    if name not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
+def _upgrade(conn, db_path):
+    conn.execute("BEGIN IMMEDIATE")
+    current = _version(conn)
+    if current >= _SCHEMA_VERSION:
+        return
+    if 0 < current < 19 and not _backup_db(db_path, _SCHEMA_VERSION):
+        raise sqlite3.DatabaseError("Missing migration snapshot")
+
+    # The stale-claims index references these columns in existing v16 tables.
+    if 0 < current < _PIPELINE_CLAIM_COLS_VERSION and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='pipeline_queue'"
+    ).fetchone():
+        _add_column(conn, "pipeline_queue", "claimed_by", "TEXT")
+        _add_column(conn, "pipeline_queue", "claimed_at", "REAL")
+
+    # executescript implicitly commits any pending transaction.
+    statement = ""
+    for line in _SCHEMA_SQL.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.DatabaseError("Incomplete schema statement")
+
+    _add_column(conn, "archive_queue", "opaque_seen", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "archive_queue", "recovery_stamp", "TEXT")
+    _add_column(conn, "archive_queue", "incomplete_defers", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS archive_repair_dest ON archive_queue(dest_path) "
+                 "WHERE recovery_stamp IS NOT NULL")
+    if 0 < current < 2:
+        for name in ("blinker_on_left", "blinker_on_right"):
+            _add_column(conn, "waypoints", name, "INTEGER DEFAULT 0")
+    if 0 < current < 3:
+        _migrate_v2_to_v3(conn)
+    if 0 < current < 4:
+        _migrate_v3_to_v4(conn)
+    if 0 < current < 9:
+        from services.mapping_service import _merge_all_adjacent_trip_pairs, _TRIP_GAP_MINUTES_DEFAULT
+        _merge_all_adjacent_trip_pairs(conn, _TRIP_GAP_MINUTES_DEFAULT * 60)
+    if 0 < current < 12:
+        for table in ("archive_queue", "indexing_queue"):
+            _add_column(conn, table, "previous_last_error", "TEXT")
+    if 0 < current < 13:
+        conn.execute("""
+            UPDATE archive_queue SET priority = 3 - priority
+            WHERE status IN ('pending', 'claimed', 'error') AND priority IN (1, 2)
+        """)
+    if 0 < current < 15:
+        _migrate_v14_to_v15(conn)
+    conn.execute("DELETE FROM schema_version")
+    conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
 
 
 def _init_db(db_path: str) -> sqlite3.Connection:
@@ -446,337 +496,17 @@ def _init_db(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA wal_autocheckpoint=200")  # checkpoint every ~800 KB
     conn.execute("PRAGMA foreign_keys=ON")
 
-    # Check schema version. Older code used INSERT OR REPLACE on a PRIMARY KEY
-    # column, which actually added a new row each time, so older DBs may have
-    # multiple rows. Use MAX() to read the effective version.
     try:
-        row = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
-        current = row['v'] if row and row['v'] is not None else 0
-    except sqlite3.OperationalError:
-        current = 0
+        if _version(conn) < _SCHEMA_VERSION:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                _upgrade(conn, db_path)
+            conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
-    if current < _SCHEMA_VERSION:
-        # v19 to v20 only adds a defaulted column. Duplicating the database
-        # for this step can exhaust the SD reserve before the worker starts.
-        if current > 0 and (current, _SCHEMA_VERSION) != (19, 20):
-            _backup_db(db_path, _SCHEMA_VERSION)
-
-        # v16 -> v17 pre-script ALTER TABLE: must run BEFORE
-        # executescript because the schema's
-        # ``idx_pipeline_stale_claims`` index references columns
-        # (``claimed_at``, ``status``) that don't exist yet on a
-        # legacy v16 ``pipeline_queue`` table. Without this, the
-        # CREATE INDEX IF NOT EXISTS would raise
-        # ``sqlite3.OperationalError: no such column: claimed_at``.
-        # Adding the columns first is safe — the schema's CREATE
-        # TABLE IF NOT EXISTS won't touch the existing table, and
-        # subsequent indices then reference real columns. On a
-        # fresh install the table doesn't exist yet so this block
-        # is a no-op (caught OperationalError).
-        if current > 0 and current < _PIPELINE_CLAIM_COLS_VERSION:
-            try:
-                cols = {r[1] for r in conn.execute(
-                    "PRAGMA table_info(pipeline_queue)"
-                ).fetchall()}
-                if cols:  # table exists from v16
-                    if 'claimed_by' not in cols:
-                        conn.execute(
-                            "ALTER TABLE pipeline_queue "
-                            "ADD COLUMN claimed_by TEXT"
-                        )
-                    if 'claimed_at' not in cols:
-                        conn.execute(
-                            "ALTER TABLE pipeline_queue "
-                            "ADD COLUMN claimed_at REAL"
-                        )
-            except sqlite3.Error as e:
-                # Table absent (pre-v16 install path) OR transient
-                # corruption/lock during PRAGMA — schema script will
-                # create the table WITH the v17 columns on a fresh
-                # install, and a truly broken DB will surface again on
-                # the next ``executescript(_SCHEMA_SQL)`` call so we
-                # don't lose the failure signal. Caught broadly
-                # (``sqlite3.Error`` rather than ``OperationalError``)
-                # to mirror the defensive style used elsewhere in
-                # this module.
-                logger.debug(
-                    "Pre-script v16->v17 ALTER TABLE skipped: %s", e,
-                )
-
-        conn.executescript(_SCHEMA_SQL)
-        if current < 20 and 'opaque_seen' not in {
-                column[1] for column in conn.execute("PRAGMA table_info(archive_queue)")}:
-            conn.execute("ALTER TABLE archive_queue ADD COLUMN opaque_seen INTEGER NOT NULL DEFAULT 0")
-        # Migrations for existing databases
-        if current > 0 and current < 2:
-            # v2: add blinker columns to waypoints. Gated on
-            # ``current > 0`` because issue #184 Wave 3 — Phase D
-            # moved blinker_on_left / blinker_on_right to the new
-            # ``waypoints_cold`` table; on a fresh install
-            # (``current == 0``) the v15 schema already lacks these
-            # columns on ``waypoints``, so this migration must NOT
-            # re-add them. Existing pre-v2 databases (none in
-            # production at this point, but defensive) still get the
-            # v2 → v3 → ... → v15 walk where v15 then sweeps the
-            # cold cols off into the new table.
-            for col in ('blinker_on_left', 'blinker_on_right'):
-                try:
-                    conn.execute(f"ALTER TABLE waypoints ADD COLUMN {col} INTEGER DEFAULT 0")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
-        if current > 0 and current < 3:
-            # v3: clean up duplicate trips/waypoints from earlier indexer bugs.
-            # Wrapped in a savepoint so a failure during migration doesn't leave
-            # the schema_version bumped without the data fixes applied.
-            try:
-                conn.execute("SAVEPOINT migrate_v3")
-                _migrate_v2_to_v3(conn)
-                conn.execute("RELEASE SAVEPOINT migrate_v3")
-            except Exception as e:
-                conn.execute("ROLLBACK TO SAVEPOINT migrate_v3")
-                conn.execute("RELEASE SAVEPOINT migrate_v3")
-                logger.error("Migration v2->v3 failed, leaving schema at v2: %s", e)
-                conn.commit()
-                return conn  # Skip schema_version bump so it retries next startup
-        if current > 0 and current < 4:
-            # v4: re-evaluate Sentry/Saved clips with Tesla's event.json
-            # (which has accurate GPS) instead of the prior nearest-waypoint
-            # guess. We do this by clearing their indexed_files rows so the
-            # next indexer run re-processes them through the new code path.
-            try:
-                conn.execute("SAVEPOINT migrate_v4")
-                _migrate_v3_to_v4(conn)
-                conn.execute("RELEASE SAVEPOINT migrate_v4")
-            except Exception as e:
-                conn.execute("ROLLBACK TO SAVEPOINT migrate_v4")
-                conn.execute("RELEASE SAVEPOINT migrate_v4")
-                logger.error("Migration v3->v4 failed, leaving schema at v3: %s", e)
-                conn.commit()
-                return conn
-        if current > 0 and current < 9:
-            # v9: one-shot repair pass for trips that were fragmented
-            # by the matching-SQL boundary bug fixed in this version.
-            # The bug: ``ORDER BY ABS(new_start - existing.start)`` plus
-            # the float-imprecise ``(julianday(...)-julianday(...))*86400``
-            # condition caused phantom-fragmented trips when files
-            # arrived out-of-order during indexer pauses (e.g., archive-
-            # lock starvation incident May 2026 — McDonald's drive split
-            # into 6 trips). The runtime ``_merge_adjacent_trips_for``
-            # added in this version prevents future fragmentation, but
-            # only sweeps the just-touched anchor's neighbourhood, so
-            # bad data already in the table will linger unless a future
-            # clip happens to bridge it. This one-shot global merge
-            # repairs the existing damage.
-            try:
-                # Phase 3c.2 (#100): the merge helper stays in
-                # ``mapping_service`` because it's a hot-path runtime
-                # dependency of ``_index_video``. Lazy import avoids a
-                # circular dependency at module load.
-                from services.mapping_service import (
-                    _merge_all_adjacent_trip_pairs,
-                    _TRIP_GAP_MINUTES_DEFAULT,
-                )
-                conn.execute("SAVEPOINT migrate_v9")
-                merged = _merge_all_adjacent_trip_pairs(
-                    conn, _TRIP_GAP_MINUTES_DEFAULT * 60,
-                )
-                conn.execute("RELEASE SAVEPOINT migrate_v9")
-                if merged:
-                    logger.info(
-                        "Migration v8->v9: merged %d phantom-fragmented "
-                        "trip pairs", merged,
-                    )
-            except Exception as e:
-                conn.execute("ROLLBACK TO SAVEPOINT migrate_v9")
-                conn.execute("RELEASE SAVEPOINT migrate_v9")
-                logger.error(
-                    "Migration v8->v9 failed, leaving schema at v8: %s", e,
-                )
-                conn.commit()
-                return conn
-        # v5: covering index ``idx_waypoints_trip_video`` for the
-        # ``/api/trips`` page-load N+1 fix. The index is created by the
-        # ``executescript(_SCHEMA_SQL)`` call above (CREATE INDEX IF NOT
-        # EXISTS), so no separate data migration is needed — the schema
-        # version bump is the trigger.
-        # v6: ``indexing_queue`` table for the queue-based indexer
-        # redesign. Created by the executescript call; no data migration
-        # because there's nothing in the queue on the first upgrade — the
-        # boot catch-up scan will repopulate from indexed_files diff.
-        # v7: ``idx_trips_start_time`` for callers that range-scan
-        # by ``start_time`` directly (e.g. /api/trips with date_from
-        # bounds). Created by the executescript above.
-        # v8: expression indexes ``idx_trips_day`` and
-        # ``idx_events_day`` on ``substr(<ts>, 1, 10)`` so the day-
-        # based map queries can avoid full scans. Plain timestamp
-        # indexes do NOT cover ``substr(col, 1, 10) = ?``. The
-        # expression indexes are created by the executescript above
-        # (CREATE INDEX IF NOT EXISTS is idempotent); no data
-        # migration required.
-        # v10: ``archive_queue`` table + ``archive_queue_ready``
-        # partial index for the Phase 2a producers (issue #76).
-        # Producer-only at this version — the boot catch-up scan,
-        # 60-s rescan, and inotify file watcher all enqueue rows but
-        # nothing drains them yet. The Phase 2b worker (separate PR)
-        # will be the consumer. Created by the executescript above
-        # (CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS
-        # are idempotent); no data migration required.
-        # v11: ``archive_queue_source_gone_claimed`` partial index for
-        # the Phase 4.3 (#101) files-lost banner. The Settings card
-        # polls ``count_source_gone_recent`` every 15 s, which would
-        # otherwise scan the entire growing-without-bound
-        # ``archive_queue`` table once the ``source_gone`` count
-        # reaches the thousands. The partial index keeps the query
-        # O(log n) and is tiny because only ``source_gone`` rows are
-        # included. Created by the executescript above; no data
-        # migration required.
-        if current > 0 and current < 12:
-            # v12 (#132): ``previous_last_error`` column on
-            # ``archive_queue`` and ``indexing_queue`` so the Failed
-            # Jobs UI can show multi-cycle failure history (failed →
-            # retried → failed-with-different-error). On the next
-            # failure each worker rotates the prior ``last_error``
-            # into ``previous_last_error`` before writing the new
-            # error. ALTER is idempotent on retry — duplicate-column
-            # OperationalError is caught and ignored.
-            for table in ('archive_queue', 'indexing_queue'):
-                try:
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN previous_last_error TEXT"
-                    )
-                except sqlite3.OperationalError:
-                    pass
-        if current > 0 and current < 13:
-            # v13 (#178): swap archive_queue priority constants so
-            # SentryClips/SavedClips events drain BEFORE RecentClips.
-            # Pre-#178: P1=RecentClips, P2=Events. Post-#178: P1=Events,
-            # P2=RecentClips. Producers re-tag new rows with the correct
-            # constant once the code update lands; this migration flips
-            # the existing in-flight backlog so users don't have to wait
-            # for the old rows to drain the slow way.
-            #
-            # Only non-terminal statuses are touched — pending/claimed/
-            # error rows will be re-inspected by the worker, so their
-            # priority must reflect the new mapping. Terminal-status
-            # rows (copied, source_gone, skipped_stationary, dead_letter)
-            # are left alone: their ``priority`` value is historical and
-            # mutating it would mislead future debugging of "what got
-            # picked when".
-            #
-            # CASE form is symmetric and idempotent — running the
-            # statement twice is a no-op modulo a second swap. The
-            # ``current < 13`` gate prevents that anyway.
-            try:
-                conn.execute("SAVEPOINT migrate_v13")
-                cur = conn.execute(
-                    """
-                    UPDATE archive_queue
-                       SET priority = CASE priority
-                                          WHEN 1 THEN 2
-                                          WHEN 2 THEN 1
-                                          ELSE priority
-                                      END
-                     WHERE status IN ('pending', 'claimed', 'error')
-                       AND priority IN (1, 2)
-                    """
-                )
-                flipped = cur.rowcount
-                conn.execute("RELEASE SAVEPOINT migrate_v13")
-                if flipped:
-                    logger.info(
-                        "Migration v12->v13: flipped priority on %d "
-                        "non-terminal archive_queue row(s) "
-                        "(events now P1, RecentClips now P2)", flipped,
-                    )
-            except Exception as e:
-                conn.execute("ROLLBACK TO SAVEPOINT migrate_v13")
-                conn.execute("RELEASE SAVEPOINT migrate_v13")
-                logger.error(
-                    "Migration v12->v13 failed, leaving schema at v12: %s", e,
-                )
-                conn.commit()
-                return conn
-        # v14 (issue #184 Wave 2 — Phase E): ``kv_meta`` table for
-        # service-level scalars (boot catch-up watermark, etc.).
-        # Created by the executescript above (CREATE TABLE IF NOT
-        # EXISTS is idempotent); no data migration required — the
-        # first ``boot_catchup_scan`` after the upgrade will take the
-        # full O(N) hit, then write the watermark, and every
-        # subsequent boot will short-circuit on the watermark.
-        if current > 0 and current < 15:
-            # v15 (issue #184 Wave 3 — Phase D): split the
-            # ``waypoints`` table into hot (lat/lon/heading/
-            # speed_mps/autopilot_state) and cold (accel/gear/
-            # steering/brake/blinker) tables. Cold telemetry moves
-            # to ``waypoints_cold`` (1:1 by id), then the cold
-            # columns are dropped from ``waypoints``.
-            #
-            # Wrapped in a single SAVEPOINT so a failure mid-
-            # migration leaves the schema at v14 (cold cols still
-            # on ``waypoints``) — readers that LEFT JOIN to
-            # ``waypoints_cold`` (created above) will see no rows
-            # there but will continue to find cold values inline,
-            # so the UI is preserved during a partial migration.
-            try:
-                conn.execute("SAVEPOINT migrate_v15")
-                _migrate_v14_to_v15(conn)
-                conn.execute("RELEASE SAVEPOINT migrate_v15")
-            except Exception as e:
-                conn.execute("ROLLBACK TO SAVEPOINT migrate_v15")
-                conn.execute("RELEASE SAVEPOINT migrate_v15")
-                logger.error(
-                    "Migration v14->v15 failed, leaving schema at v14: %s",
-                    e,
-                )
-                conn.commit()
-                return conn
-        if current > 0 and current < 16:
-            # v16 (issue #184 Wave 4 — Phase I.1): unified
-            # ``pipeline_queue`` table. Created idempotently above by
-            # the executescript; nothing to migrate at this step
-            # because dual-write fills it from the four legacy queues
-            # going forward, and the optional ``backfill_legacy_queues()``
-            # helper (in ``services.pipeline_queue_service``) populates
-            # any backlog rows that were enqueued pre-upgrade.
-            #
-            # The backfill is intentionally NOT run here:
-            #   * It can take seconds to minutes on a Pi with thousands
-            #     of pending rows; running it inside ``_init_db`` would
-            #     delay every gadget_web start.
-            #   * It's safe to run multiple times — the unique constraint
-            #     ``(source_path, stage, legacy_table)`` makes it
-            #     idempotent.
-            # Instead, ``web_control.py`` schedules the backfill on a
-            # background thread after gadget_web is serving requests,
-            # so the user never waits on it.
-            logger.info("Migration v15->v16: pipeline_queue table ready")
-        if current > 0 and current < _PIPELINE_CLAIM_COLS_VERSION:
-            # v17 (issue #184 Wave 4 PR-D / issue #193): the
-            # ``claimed_by`` and ``claimed_at`` columns and the
-            # ``idx_pipeline_stale_claims`` partial index were
-            # already added by the v16->v17 pre-script ALTER TABLE
-            # block (above) and the ``executescript(_SCHEMA_SQL)``
-            # call (CREATE INDEX IF NOT EXISTS). This block exists
-            # only to log the version bump for operators tailing
-            # the journal during upgrade.
-            logger.info(
-                "Migration v16->v17: pipeline_queue claim-bookkeeping "
-                "columns + idx_pipeline_stale_claims ready"
-            )
-        conn.execute("DELETE FROM schema_version")
-        conn.execute(
-            "INSERT INTO schema_version (version) VALUES (?)",
-            (_SCHEMA_VERSION,)
-        )
-        conn.commit()
-        logger.info("Geo-index database initialized (v%d) at %s", _SCHEMA_VERSION, db_path)
-
-    return conn
-
-
-# ---------------------------------------------------------------------------
-# Migrations
-# ---------------------------------------------------------------------------
 
 def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
     """Clean up duplicate trips and waypoints from earlier indexer bugs.
@@ -1068,20 +798,14 @@ def _waypoints_has_cold_columns(conn: sqlite3.Connection) -> bool:
     Idempotent on re-runs: if the cols are gone, the migration is a
     no-op.
     """
-    try:
-        cols = {
-            row['name']
-            for row in conn.execute("PRAGMA table_info(waypoints)").fetchall()
-        }
-    except sqlite3.Error:
-        return False
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(waypoints)")}
     return any(c in cols for c in _COLD_COLUMNS)
 
 
 def _migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
     """Split cold telemetry off the main ``waypoints`` table.
 
-    Steps (run inside the v15 SAVEPOINT in :func:`_init_db`):
+    Steps (run inside the upgrade transaction in :func:`_init_db`):
 
     1. **Capture cold data in a TEMP TABLE first** — required because
        step 2's table rewrite would otherwise lose any rows the
@@ -1240,22 +964,13 @@ def _migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
     # FK integrity check — defensive verification that the
     # rewrite preserved waypoints_cold.id -> waypoints(id).
     # PRAGMA foreign_key_check returns one row per violation.
-    # Empty result = clean. Raise inside the v15 SAVEPOINT on
-    # violation so the SAVEPOINT rolls back deterministically
-    # to v14 (the outer ``except sqlite3.Error`` in ``_init_db``
-    # catches this and ROLLBACKs cleanly). Letting it slide here
-    # would defer the failure to ``conn.commit()`` at the
-    # outermost transaction, which propagates a bare
-    # ``sqlite3.IntegrityError`` and crashes ``gadget_web`` at
-    # boot — bypassing the SAVEPOINT-rollback path entirely on a
-    # power-loss-prone device.
     violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         violation_summary = [tuple(v) for v in violations]
         logger.error(
             "v14->v15: PRAGMA foreign_key_check returned %d "
             "violations after rewrite; raising IntegrityError "
-            "to force SAVEPOINT rollback to v14. Rows: %r",
+            "to force upgrade rollback. Rows: %r",
             len(violations), violation_summary,
         )
         raise sqlite3.IntegrityError(
@@ -1272,11 +987,11 @@ def _migrate_v14_to_v15(conn: sqlite3.Connection) -> None:
 def _drop_cold_cols_via_rewrite(conn: sqlite3.Connection) -> None:
     """Drop the cold telemetry columns from ``waypoints`` in ONE
     table rewrite using the standard SQLite "12-step ALTER TABLE"
-    pattern, adapted to run inside an existing SAVEPOINT.
+    pattern, adapted to run inside an existing transaction.
 
     Issue #188 (PR #187 review finding #5): the prior implementation
     issued eight ``ALTER TABLE waypoints DROP COLUMN`` statements
-    inside the v15 SAVEPOINT. SQLite ≥ 3.35 implements DROP COLUMN
+    inside the upgrade transaction. SQLite ≥ 3.35 implements DROP COLUMN
     as an in-place table rewrite, so 8 drops = 8 rewrites = 8x
     read+write of the entire ``waypoints`` table into the WAL. On a
     Pi Zero 2 W with a 1M-row waypoints table (~100 MB), that's

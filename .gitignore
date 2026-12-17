@@ -44,6 +44,9 @@ tesla_salt.bin
 
 # Config backups (timestamped copies left by setup_usb.sh)
 config.yaml.bak.*
+config.yaml.previous
+.settings-*
+.snapshot-*
 
 # AI tool configs (managed externally, not part of the repo)
 .claude/
