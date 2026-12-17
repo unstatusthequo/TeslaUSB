@@ -8,7 +8,9 @@ from typing import NamedTuple, Optional
 from services.sei_parser import SeiSidecar
 
 
-_EARTH_RADIUS_M = 6_371_000
+_MAX_ZONE_RADIUS_M = math.pi * 6_371_000
+# Both WGS84 curvature radii are at least a(1-f)^2. Round down to err toward hiding a fix.
+_MIN_CURVATURE_RADIUS_M = 6_335_439
 _ZONE_ROUNDING_MARGIN_M = 1
 _STALE_SECONDS = 300
 
@@ -34,7 +36,7 @@ def _inside(lat, lon, zone):
     a = (math.sin(math.radians(lat - center_lat) / 2) ** 2
          + math.cos(math.radians(lat)) * math.cos(math.radians(center_lat))
          * math.sin(math.radians(lon - center_lon) / 2) ** 2)
-    distance = 2 * _EARTH_RADIUS_M * math.asin(math.sqrt(min(1, a)))
+    distance = 2 * _MIN_CURVATURE_RADIUS_M * math.asin(math.sqrt(min(1, a)))
     return distance <= meters + _ZONE_ROUNDING_MARGIN_M
 
 
@@ -99,7 +101,7 @@ class RecordedPosition:
                 raise ValueError('Retention must be 1 to 86400 seconds')
             zones = []
             for lat, lon, radius in private_zones:
-                if not _coordinates(lat, lon) or not _number(radius, 1, math.pi * _EARTH_RADIUS_M):
+                if not _coordinates(lat, lon) or not _number(radius, 1, _MAX_ZONE_RADIUS_M):
                     raise ValueError('Invalid private zone')
                 zones.append((lat, lon, radius))
             self._zones = tuple(zones)

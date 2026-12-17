@@ -128,14 +128,18 @@ def test_only_new_recordings_after_pause_or_disable(service):
     assert client.get(URL, headers=headers).status_code == 503
 
 
-@pytest.mark.parametrize('point,center', [
-    (POINT, POINT), (POINT, (12.34568, -45.67891)), ((1, 179.9999), (1, -179.9999)),
-    ((90, 90), (90, -90)),
-    ((10 + math.degrees(100 / 6_371_000), 1), (10, 1)),
+@pytest.mark.parametrize('point,zone', [
+    (POINT, (*POINT, 100)),
+    (POINT, (12.34568, -45.67891, 100)),
+    ((1, 179.9999), (1, -179.9999, 100)),
+    ((90, 90), (90, -90, 100)),
+    ((10 + math.degrees(100 / 6_371_000), 1), (10, 1, 100)),
+    ((10.00226, 20), (10, 20, 250)),
+    ((0.00902, 20), (0, 20, 1000)),
 ])
-def test_private_zone_suppresses_entire_sample_and_old_cache(service, point, center, caplog):
+def test_private_zone_suppresses_entire_sample_and_old_cache(service, point, zone, caplog):
     owner, client, headers, *_ = service
-    zones = [(*center, 100)]
+    zones = [zone]
     owner.position.enable(retention_seconds=900, private_zones=zones)
     zones.clear()
     owner.position.publish(clip(120, (10, 10)))
