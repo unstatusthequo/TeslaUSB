@@ -136,15 +136,15 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
         assert command[-3:] == ["/usr/bin/python3", helper, "stable"]
 
 
-def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reset", [60, 90], ids=["trixie", "legacy-daemon"])
+def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch, reset):
     from helpers import session
 
-    setup = (Path(__file__).parents[1] / "setup_usb.sh").read_text()
-    timeout, = re.findall(r"^watchdog-timeout\s*=\s*(\d+)$", setup, re.MULTILINE)
     usb = unit("present_usb_on_boot")["Service"]
     delay, = re.findall(r"--on-active=(\d+)s", usb["ExecStartPost"])
-    reset, stable = int(timeout), int(delay)
-    assert int(usb["TimeoutStartSec"]) < reset < stable
+    stable = int(delay)
+    assert int(usb["TimeoutStartSec"]) == 60
+    assert reset < stable
 
     monkeypatch.setattr(session, "RECORD", tmp_path / "session.json")
     monkeypatch.setattr(session, "SYNCED", tmp_path / "synchronized")

@@ -590,7 +590,6 @@ REQUIRED_PACKAGES=(
   samba
   samba-common-bin
   ffmpeg
-  watchdog
   wireless-tools
   iw
   hostapd
@@ -846,14 +845,9 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
     install_pkg_safe "$pkg" || echo "Warning: install of $pkg reported an error"
   done
 
-  # Cleanup
+  # Leave package cleanup to the operator. Autoremove can stop an existing watchdog.
   disable_install_swap
   start_nonessential_services
-
-  # Remove orphaned packages to save disk space
-  echo "Removing orphaned packages..."
-  apt-get autoremove -y >/dev/null 2>&1 || true
-  echo "  ✓ Orphaned packages removed"
 else
   echo "All required packages already installed; skipping apt install."
 fi
@@ -1021,7 +1015,7 @@ for other_gadget in /sys/kernel/config/usb_gadget/*/; do
   fi
 done
 
-# Ensure config.txt contains dtoverlay=dwc2 and dtparam=watchdog=on under [all]
+# Ensure config.txt contains dtoverlay=dwc2 under [all]
 # Note: We use dtoverlay=dwc2 WITHOUT dr_mode parameter to allow auto-detection
 CONFIG_CHANGED=0
 if [ -f "$CONFIG_FILE" ]; then
@@ -1039,16 +1033,6 @@ if [ -f "$CONFIG_FILE" ]; then
       echo "dtoverlay=dwc2 already present in $CONFIG_FILE"
     fi
 
-    # Check and add dtparam=watchdog=on (only if not already present)
-    if ! grep -q '^dtparam=watchdog=on$' "$CONFIG_FILE"; then
-      # Add dtparam=watchdog=on right after [all] line
-      sed -i '/^\[all\]/a dtparam=watchdog=on' "$CONFIG_FILE"
-      echo "Added dtparam=watchdog=on under [all] section in $CONFIG_FILE"
-      CONFIG_CHANGED=1
-    else
-      echo "dtparam=watchdog=on already present in $CONFIG_FILE"
-    fi
-
     # Reduce GPU memory to 16MB (headless system doesn't need GPU, frees 48MB RAM)
     if ! grep -q '^gpu_mem=' "$CONFIG_FILE"; then
       sed -i '/^\[all\]/a gpu_mem=16' "$CONFIG_FILE"
@@ -1059,8 +1043,8 @@ if [ -f "$CONFIG_FILE" ]; then
     fi
   else
     # No [all] section - append it with both entries
-    printf '\n[all]\ndtoverlay=dwc2\ndtparam=watchdog=on\ngpu_mem=16\n' >> "$CONFIG_FILE"
-    echo "Appended [all] section with dtoverlay=dwc2, dtparam=watchdog=on and gpu_mem=16 to $CONFIG_FILE"
+    printf '\n[all]\ndtoverlay=dwc2\ngpu_mem=16\n' >> "$CONFIG_FILE"
+    echo "Appended [all] section with dtoverlay=dwc2 and gpu_mem=16 to $CONFIG_FILE"
     CONFIG_CHANGED=1
   fi
 else
@@ -1652,90 +1636,6 @@ else
   echo "Sysctl configuration already exists at $SYSCTL_CONF"
 fi
 
-# Configure hardware watchdog
-# ALWAYS overwrite with known-good config to prevent boot loops from aggressive settings
-WATCHDOG_CONF="/etc/watchdog.conf"
-echo "Configuring hardware watchdog..."
-if [ -f "$WATCHDOG_CONF" ]; then
-  cp "$WATCHDOG_CONF" "${WATCHDOG_CONF}.bak.$(date +%s)"
-  echo "  Backed up existing config"
-fi
-cat > "$WATCHDOG_CONF" <<'EOF'
-# TeslaUSB Hardware Watchdog Configuration
-# Simple, reliable config for Raspberry Pi Zero 2W
-#
-# WARNING: Do not add aggressive settings like min-memory or repair-binary
-# as they can cause boot loops on low-memory devices like Pi Zero 2W.
-# See TeslaUSB readme.md for details.
-
-# Watchdog device
-watchdog-device = /dev/watchdog
-
-# Watchdog timeout (hardware reset after 90 seconds of no response)
-# Note: 90s gives headroom for transient SDIO bus contention on the
-# Pi Zero 2 W (the SD card and WiFi chip share one SDIO controller).
-# A heavy archive catch-up + concurrent Tesla writes + WiFi traffic
-# can briefly stall the watchdog daemon; 60s was sometimes enough to
-# trigger spurious reboots during 1000+ clip backlog drains.
-watchdog-timeout = 90
-
-# Reboot if 1-minute load average exceeds 24 (6x the 4 cores).
-# A spiky-but-recovering workload won't trip this.
-max-load-1 = 24
-
-# Reboot if 5-minute load average exceeds 16 (4x the 4 cores).
-# Catches sustained CPU/IO storms (e.g. a wedged indexer churning on
-# Tesla recordings) where load stays high for several minutes but the
-# 1-minute average never spikes above 24. Without this, the kernel
-# watchdog daemon happily pets the dog while userspace is stuck in D
-# state waiting on slow exFAT I/O.
-max-load-5 = 16
-
-# Realtime priority for watchdog daemon
-realtime = yes
-priority = 1
-EOF
-chmod 644 "$WATCHDOG_CONF"
-echo "  Applied TeslaUSB watchdog configuration"
-
-# Issue #104 mitigation D: boost the watchdog daemon's CPU + I/O
-# scheduling so a heavy archive backlog drain (which saturates the
-# shared SDIO controller on the Pi Zero 2 W) cannot starve it long
-# enough to miss its /dev/watchdog ping window. Without this the
-# daemon inherits default Nice=0 + best-effort I/O, which a
-# CPU-bound load 7+ + saturated SDIO can deprive of slices for the
-# ~3-6 minutes a single contended _atomic_copy takes — long enough
-# to exceed the 90s hardware-watchdog timeout. The drop-in is always
-# overwritten so a corrupted prior file can't survive.
-WATCHDOG_DROPIN_DIR="/etc/systemd/system/watchdog.service.d"
-WATCHDOG_DROPIN_FILE="${WATCHDOG_DROPIN_DIR}/teslausb-priority.conf"
-echo "Configuring watchdog.service priority drop-in (issue #104)..."
-mkdir -p "$WATCHDOG_DROPIN_DIR"
-cat > "$WATCHDOG_DROPIN_FILE" <<'EOF'
-# TeslaUSB watchdog.service priority boost (issue #104)
-#
-# Why: the Pi Zero 2 W shares one SDIO controller between the SD card
-# and the WiFi chip. A heavy archive backlog drain (Tesla writing
-# 6 MB/s + archive reads + indexer parses + SD writes) can saturate
-# the bus and CPU long enough to starve the userspace watchdog daemon
-# for several minutes, missing its 90 s /dev/watchdog ping window and
-# triggering a hardware reset. Boosting Nice + giving it realtime I/O
-# priority makes the daemon scheduler-resilient without affecting
-# correctness — it does negligible work per tick.
-[Service]
-Nice=-5
-IOSchedulingClass=realtime
-IOSchedulingPriority=0
-EOF
-chmod 644 "$WATCHDOG_DROPIN_FILE"
-systemctl daemon-reload
-echo "  Installed $WATCHDOG_DROPIN_FILE"
-
-# Enable and start watchdog service
-echo "Enabling watchdog service..."
-systemctl enable watchdog.service || true
-systemctl restart watchdog.service 2>/dev/null || echo "  Note: Watchdog will start on next reboot (requires dtparam=watchdog=on)"
-
 echo "System reliability features configured."
 
 # ===== Create Persistent Swapfile for FSCK Operations =====
@@ -1963,8 +1863,9 @@ echo " - web UI:         http://<pi_ip>/  (service: gadget_web.service)"
 echo " - gadget auto-present on boot: present_usb_on_boot.service (with optional cleanup)"
 echo "Samba shares: use user '$TARGET_USER' and the password set in SAMBA_PASS"
 echo
-echo "System Reliability Features Enabled:"
-echo " - Hardware watchdog: Auto-reboot on system hang (watchdog.service)"
+echo "System reliability:"
+python3 -I "$SCRIPT_DIR/scripts/hardware_watchdog.py" --setup ||
+  echo "WARNING: Check hardware watchdog ownership before relying on recovery."
 echo " - Service auto-restart: All services restart on failure"
 echo " - Memory limits: Services limited to prevent OOM crashes"
 echo " - Kernel panic auto-reboot: 10 second timeout"
@@ -2003,11 +1904,10 @@ if [ ! -d /sys/class/udc ] || [ -z "$(ls -A /sys/class/udc 2>/dev/null)" ]; then
     echo "Next steps:"
     echo "  1. Reboot the Raspberry Pi:  sudo reboot"
     echo "  2. After reboot, the USB gadget will be automatically enabled"
-    echo "  3. Hardware watchdog will activate for system protection"
-    echo "  4. Access the web interface at: http://$(hostname -I | awk '{print $1}'):$WEB_PORT/"
+    echo "  3. Access the web interface at: http://$(hostname -I | awk '{print $1}'):$WEB_PORT/"
     echo ""
     echo "The system is configured and ready, but requires a reboot to activate"
-    echo "the USB gadget hardware support and hardware watchdog."
+    echo "the USB gadget hardware support."
     echo "============================================"
     exit 0
 fi

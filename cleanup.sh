@@ -181,25 +181,14 @@ cleanup_system_configs() {
     sysctl --system >/dev/null 2>&1 || true
   fi
 
-  # Restore watchdog config (only if we modified it)
-  if [ -f "/etc/watchdog.conf" ]; then
-    if grep -q "TeslaUSB Hardware Watchdog Configuration" /etc/watchdog.conf 2>/dev/null; then
-      echo "  Restoring default watchdog config..."
-      # Just remove our custom config - watchdog package will use defaults
-      rm -f /etc/watchdog.conf
-    fi
-  fi
-
-  # Restore config.txt (remove dwc2 and watchdog entries from [all] section)
+  # Leave existing watchdog settings with their owner.
   if [ -f "$CONFIG_FILE" ]; then
     echo "  Restoring $CONFIG_FILE..."
     cp "$CONFIG_FILE" "${CONFIG_FILE}.cleanup_backup.$(date +%s)" 2>/dev/null || true
 
-    # Remove dtoverlay=dwc2 and dtparam=watchdog=on lines
     sed -i '/^dtoverlay=dwc2$/d' "$CONFIG_FILE"
-    sed -i '/^dtparam=watchdog=on$/d' "$CONFIG_FILE"
 
-    echo "    Removed dwc2 overlay and watchdog parameter"
+    echo "    Removed dwc2 overlay"
   fi
 }
 
@@ -415,7 +404,7 @@ main() {
   echo "  2. Optionally remove installed packages:"
   echo "     sudo apt remove --autoremove python3-flask python3-waitress \\"
   echo "          python3-av python3-pil samba samba-common-bin ffmpeg \\"
-  echo "          watchdog hostapd dnsmasq"
+  echo "          hostapd dnsmasq"
   echo
   echo "Note: This cleanup script remains in $GADGET_DIR"
   echo "      The scripts/ and templates/ directories also remain"
@@ -433,7 +422,7 @@ echo "  - USB gadget configuration and loop devices"
 echo "  - Samba share configuration and user"
 echo "  - System configuration files (NetworkManager, modules, sudoers, sysctl)"
 echo "  - Persistent swap file"
-echo "  - /boot/firmware/config.txt modifications (dwc2, watchdog)"
+echo "  - /boot/firmware/config.txt modifications (dwc2)"
 echo "  - Mount directories ($MNT_DIR)"
 echo "  - Generated files in $GADGET_DIR"
 echo
