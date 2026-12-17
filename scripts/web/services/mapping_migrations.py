@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 # Database Schema & Management
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 19
+_SCHEMA_VERSION = 20
 _BACKUP_RETENTION = 3  # Keep this many migration backups before pruning oldest
 
 # Schema version that introduced ``pipeline_queue.claimed_by`` and
@@ -235,7 +235,8 @@ CREATE TABLE IF NOT EXISTS archive_queue (
     claimed_by TEXT,
     copied_at TEXT,
     expected_size INTEGER,
-    expected_mtime REAL
+    expected_mtime REAL,
+    opaque_seen INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS archive_mount_conflicts (
     first_path TEXT NOT NULL,
@@ -455,9 +456,9 @@ def _init_db(db_path: str) -> sqlite3.Connection:
         current = 0
 
     if current < _SCHEMA_VERSION:
-        # Backup before any destructive migration (only when an existing DB
-        # is being upgraded, not on first install)
-        if current > 0:
+        # v19 to v20 only adds a defaulted column. Duplicating the database
+        # for this step can exhaust the SD reserve before the worker starts.
+        if current > 0 and (current, _SCHEMA_VERSION) != (19, 20):
             _backup_db(db_path, _SCHEMA_VERSION)
 
         # v16 -> v17 pre-script ALTER TABLE: must run BEFORE
@@ -503,6 +504,9 @@ def _init_db(db_path: str) -> sqlite3.Connection:
                 )
 
         conn.executescript(_SCHEMA_SQL)
+        if current < 20 and 'opaque_seen' not in {
+                column[1] for column in conn.execute("PRAGMA table_info(archive_queue)")}:
+            conn.execute("ALTER TABLE archive_queue ADD COLUMN opaque_seen INTEGER NOT NULL DEFAULT 0")
         # Migrations for existing databases
         if current > 0 and current < 2:
             # v2: add blinker columns to waypoints. Gated on

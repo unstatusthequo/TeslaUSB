@@ -658,7 +658,7 @@ class TestPeekCache:
         # Same mtime but a different size — Tesla reused the slot with
         # a different-bitrate camera. Cache must invalidate.
         with open(path, 'wb') as f:
-            f.write(b"x" * 4096)
+            f.write(b"\0\0\0\x10ftypisom" + bytes(4084))
         os.utime(path, (old, old))
         archive_producer.enqueue_with_peek([path], db_path=db)
         assert called['count'] == 2

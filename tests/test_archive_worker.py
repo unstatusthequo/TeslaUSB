@@ -3626,7 +3626,7 @@ class TestProcessOneClaimAdaptiveWiring:
         # Build a synthetic claimed row with fresh stable mtime so the
         # stable-write gate doesn't preempt the copy.
         src = tmp_path / "clip.mp4"
-        src.write_bytes(b"X" * 1024)
+        src.write_bytes(_build_minimal_mp4(b"X" * 976))
         old_mtime = time.time() - 3600  # 1 hr old → past stable gate
         os.utime(str(src), (old_mtime, old_mtime))
 
@@ -3680,7 +3680,7 @@ class TestProcessOneClaimAdaptiveWiring:
         )
 
         src = tmp_path / "clip.mp4"
-        src.write_bytes(b"Y" * 1024)
+        src.write_bytes(_build_minimal_mp4(b"Y" * 976))
         old_mtime = time.time() - 3600
         os.utime(str(src), (old_mtime, old_mtime))
 

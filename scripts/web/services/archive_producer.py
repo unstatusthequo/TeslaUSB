@@ -74,7 +74,7 @@ logger = logging.getLogger(__name__)
 # Subdirectories of TeslaCam that we walk on every scan. The order is
 # the priority order — RecentClips first because those are the most
 # time-sensitive.
-_WATCH_SUBDIRS = ('RecentClips', 'SentryClips', 'SavedClips')
+_WATCH_SUBDIRS = ('RecentClips', 'SentryClips', 'SavedClips', 'EncryptedClips')
 
 # Default rescan interval (seconds). Overridable via the
 # ``rescan_interval_seconds`` arg to :func:`start_producer` (which the
@@ -395,7 +395,10 @@ def enqueue_with_peek(paths: Iterable[str],
     Returns ``{enqueued, skipped_stationary, considered}`` so callers
     can update their own counters.
     """
+    from services import archive_opaque
+
     pending_enqueue: List[str] = []
+    opaque_paths = set()
     skipped = 0
     considered = 0
     stable_age = _stable_write_age_seconds()
@@ -425,6 +428,14 @@ def enqueue_with_peek(paths: Iterable[str],
         # exact ``(path, mtime, size)`` was stationary on a prior
         # iteration. Eliminates the ~700 MB/min of mmap reads the
         # naive 60-s rescan was doing on parked-overnight RecentClips.
+        try:
+            if archive_opaque.candidate(raw, st):
+                opaque_paths.add(raw)
+                pending_enqueue.append(raw)
+                continue
+        except OSError:
+            pending_enqueue.append(raw)
+            continue
         if _peek_cache_lookup(raw, mtime, size):
             _record_skip()
             skipped += 1
@@ -449,8 +460,9 @@ def enqueue_with_peek(paths: Iterable[str],
     enqueued = 0
     if pending_enqueue:
         try:
-            enqueued = archive_queue.enqueue_many_for_archive(
-                pending_enqueue, db_path=db_path,
+            enqueued = archive_opaque.revisit(pending_enqueue, db_path)
+            enqueued += archive_queue.enqueue_many_for_archive(
+                pending_enqueue, db_path=db_path, opaque_paths=opaque_paths,
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(

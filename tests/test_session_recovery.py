@@ -399,7 +399,8 @@ def test_sigterm_during_real_copy_preserves_partial_and_blocks_restart(tmp_path,
 
     source = tmp_path / 'TeslaCam' / 'SavedClips' / 'event' / 'clip.mp4'
     source.parent.mkdir(parents=True)
-    original = b'synthetic footage' * 1024
+    from test_archive_worker import _build_minimal_mp4
+    original = _build_minimal_mp4(b'synthetic footage' * 1024)
     source.write_bytes(original)
     archive = tmp_path / 'archive'
     destination = archive / 'SavedClips' / 'event' / source.name

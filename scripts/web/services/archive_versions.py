@@ -1,7 +1,12 @@
-"""Read-only conflict evidence and worker-only, no-replace version copies."""
+"""Read-only conflict evidence and private, no-replace copies of originals."""
+from __future__ import annotations
+
 import errno
+import hashlib
 import os
 import re
+import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -18,10 +23,16 @@ def _open(stack, parent, name, flags):
     return fd
 
 
-def _directory(stack, path, parent=None):
+def _directory(stack, path, parent=None, *, create=False):
     for part in Path(path).parts:
         if part == '..':
             raise OSError('invalid directory')
+        if create and parent is not None:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            os.fsync(parent)
         parent = _open(stack, parent, part, _DIRECTORY)
     return parent
 
@@ -137,60 +148,127 @@ def _check_running():
         raise InterruptedError('preservation interrupted')
 
 
-def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
-    fullness = archive_worker._disk_fullness_pct(archive_root)
-    delay, always = archive_worker._adaptive_chunk_pause(config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS, fullness)
-    limit = archive_worker._adaptive_load_threshold(config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD, fullness)
-    interval = max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+class CopySlice:
+    """A suspended transfer owns only an anonymous SD file, never a USB descriptor."""
+
+    def __init__(self, root, *, chunk_size=None, pause=None, load=None, budget=0, prior=None):
+        fullness = archive_worker._disk_fullness_pct(root)
+        self.interval = chunk_size or max(_CHUNK, config.ARCHIVE_QUEUE_COPY_CHUNK_BYTES)
+        self.delay, self.always = archive_worker._adaptive_chunk_pause(
+            config.ARCHIVE_QUEUE_CHUNK_PAUSE_SECONDS if pause is None else pause, fullness)
+        self.limit = archive_worker._adaptive_load_threshold(
+            config.ARCHIVE_QUEUE_LOAD_PAUSE_THRESHOLD if load is None else load, fullness)
+        self.deadline = time.monotonic() + budget if budget > 0 else None
+        self.pause_due = 0
+        self.partial = prior.partial if prior else None
+        self.stamp = prior.stamp if prior else None
+        self.verified = prior.verified if prior else 0
+        self.digest = prior.digest if prior else hashlib.sha256()
+        self.hashed = prior.hashed if prior else 0
+
+    def check_budget(self, dst, *, before, offset, delay=0):
+        if self.deadline is not None and time.monotonic() + delay >= self.deadline:
+            self.pause_due = delay
+            if dst is None:
+                raise archive_worker._CopyTimeBudgetExceeded('yielding snapshot fingerprint')
+            self.stamp = archive_worker._stamp(os.fstat(dst))
+            if before is not None and self.stamp != before:
+                raise OSError('snapshot changed during readback')
+            self.verified = offset if before is not None else 0
+            if not os.fstat(dst).st_nlink and self.partial is None:
+                self.partial = os.fdopen(os.dup(dst), 'r+b')
+            raise archive_worker._CopyTimeBudgetExceeded('yielding opaque snapshot')
+
+
+def _stream_original(src, dst, size, policy, *, before=None):
+    interval = policy.interval
+    hashing = dst is None
+    copy = not hashing and before is None
+    offset = policy.hashed if hashing else 0
+    if not hashing and policy.stamp and policy.stamp == (before or archive_worker._stamp(os.fstat(dst))):
+        offset = policy.stamp.size if copy else policy.verified
+    if offset > size:
+        raise OSError('preserved copy is longer than its source')
     until_pause = interval
-    os.lseek(src, 0, os.SEEK_SET)
-    os.lseek(dst, 0, os.SEEK_SET)
-    remaining = size
+    os.lseek(src, offset, os.SEEK_SET)
+    if not hashing:
+        os.lseek(dst, offset, os.SEEK_SET)
+    remaining = size - offset
     while remaining:
         _check_running()
-        data = os.read(src, min(_CHUNK, remaining))
+        data = os.read(src, min(_CHUNK, remaining, until_pause))
         if not data:
             raise OSError('source shortened')
-        if copy:
+        if hashing:
+            policy.digest.update(data)
+            policy.hashed += len(data)
+        elif copy:
             if os.write(dst, data) != len(data):
-                raise OSError('short conflict write')
+                raise OSError('short preservation write')
         elif os.read(dst, len(data)) != data:
-            raise OSError('conflict copy differs')
+            raise OSError('preserved copy differs')
         remaining -= len(data)
         until_pause -= len(data)
+        delay = 0
         if remaining and until_pause <= 0:
-            if delay > 0 and (always or (limit > 0 and os.getloadavg()[0] > limit)):
-                archive_worker._stop_event.wait(delay)
+            if policy.always or (policy.limit > 0 and os.getloadavg()[0] > policy.limit):
+                delay = policy.delay
             until_pause = interval
-    if os.read(src, 1) or os.read(dst, 1):
+        if remaining or copy or hashing:
+            policy.check_budget(dst, before=before, offset=size - remaining, delay=delay)
+        if delay > 0:
+            archive_worker._stop_event.wait(delay)
+    if os.read(src, 1) or (not hashing and os.read(dst, 1)):
         raise OSError('version length changed')
+
+
+def verify_playable(source, dest, stamp, expected, policy):
+    with open(source, 'rb', opener=archive_worker._open_nofollow) as src, \
+            open(dest, 'rb', opener=archive_worker._open_nofollow) as dst:
+        def unchanged():
+            return (archive_worker._stamp(os.fstat(src.fileno())) == expected
+                    and archive_worker._stamp(os.fstat(dst.fileno())) == stamp)
+
+        if not unchanged():
+            raise archive_worker._CopyDeferred('recording changed before readback')
+        _stream_original(src.fileno(), dst.fileno(), expected.size, policy, before=stamp)
+        if not unchanged():
+            raise archive_worker._CopyDeferred('recording changed during readback')
 
 
 def _check_space(archive_root, size):
     if size and archive_worker._check_disk_space_guard(archive_root, size) in (
         'critical', 'insufficient',
     ):
-        raise OSError(errno.ENOSPC, 'insufficient space for conflict copies')
+        raise OSError(errno.ENOSPC, 'insufficient space for preservation')
 
 
-def _preserve_one(stack, target, name, fd, source, archive_root):
+def _preserve_one(stack, target, name, fd, source, archive_root, *, before_publish=None, policy=None):
+    policy = policy or CopySlice(archive_root)
     src = _open(stack, None, f'/proc/self/fd/{fd}', os.O_RDONLY)
     if archive_worker._stamp(os.fstat(src)) != source:
         raise OSError('version changed before copying')
     try:
         dst = _open(stack, target, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        _check_space(archive_root, source.size)
-        # Linux removes an interrupted anonymous copy on close. linkat publishes
-        # the finished inode without replacing a concurrent or previous result.
-        dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
-        _copy_or_verify(src, dst, source.size, archive_root, copy=True)
+        if policy.partial is None:
+            _check_space(archive_root, source.size)
+            dst = _open(stack, target, '.', os.O_TMPFILE | os.O_RDWR)
+        else:
+            dst = policy.partial.fileno()
+            if (archive_worker._stamp(os.fstat(dst)) != policy.stamp
+                    or _mount_id(dst) != _mount_id(target)):
+                raise OSError('suspended snapshot changed')
+            _check_space(archive_root, source.size - policy.stamp.size)
+        _stream_original(src, dst, source.size, policy)
         os.fsync(dst)
         publish = True
     else:
         publish = False
     before = archive_worker._stamp(os.fstat(dst))
-    _copy_or_verify(src, dst, source.size, archive_root)
+    _stream_original(src, dst, source.size, policy, before=before)
+    if publish and before_publish:
+        before_publish()
     _check_running()
     if (archive_worker._stamp(os.fstat(src)) != source
             or archive_worker._stamp(os.fstat(dst)) != before):
@@ -203,14 +281,14 @@ def _preserve_one(stack, target, name, fd, source, archive_root):
         # Publishing changes ctime on the linked inode.
         before = before._replace(ctime_ns=after.ctime_ns)
     if after != before or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise OSError('changed or unprotected conflict copy')
+        raise OSError('changed or unprotected preserved copy')
     os.fsync(dst)
     return [os.fstat(target).st_ino, _mount_id(target), *after]
 
 
-def _output_directory(stack, root, revision, *, create=False):
+def _output_directory(stack, root, revision, *, create=False, namespace='.conflicts'):
     target = root
-    for component in ('.conflicts', revision):
+    for component in (namespace, revision):
         if create:
             target = stack.enter_context(archive_worker._recovery_dir(target, component))
         else:
@@ -218,7 +296,7 @@ def _output_directory(stack, root, revision, *, create=False):
         info = os.fstat(target)
         if (info.st_uid != os.geteuid() or info.st_mode & 0o077
                 or _mount_id(target) != _mount_id(root)):
-            raise OSError('unsafe conflict directory')
+            raise OSError('unsafe preservation directory')
     return target
 
 
@@ -278,3 +356,65 @@ def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
         verify_outputs(archive_root, outputs)
         _check_running()
         return outputs
+
+
+def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
+                    source: archive_worker._FileStamp, *, policy=None) -> tuple[str, Callable[[], bool]]:
+    """Preserve an opaque original and return a lightweight commit-time check."""
+    _check_running()
+    if (not all(os.path.isabs(p) and os.path.normpath(p) == p and '\0' not in p
+                for p in (source_path, dest_path, archive_root))
+            or not dest_path.lower().endswith('.mp4')
+            or os.path.basename(source_path) != os.path.basename(dest_path)):
+        raise OSError('invalid opaque clip path')
+    relative = os.path.relpath(dest_path, archive_root)
+    if relative.startswith('.'):
+        raise OSError('invalid opaque destination')
+    key = f'{relative}\0{source.size}\0{source.mtime_ns}\0{source.ctime_ns}'
+    name = os.path.basename(dest_path) + '.clip'
+
+    def open_source(stack):
+        parent = _directory(stack, os.path.dirname(source_path))
+        fd = _open(stack, parent, os.path.basename(source_path), os.O_PATH | os.O_NOFOLLOW)
+        if archive_worker._stamp(os.fstat(fd)) != source or _mount_id(fd) != _mount_id(parent):
+            raise OSError('opaque source changed')
+        return fd
+
+    def check_paths(expected=None):
+        _check_running()
+        with ExitStack() as check:
+            if _mount_id(open_source(check)) != source_mount:
+                raise OSError('opaque source mount changed')
+            root = _directory(check, archive_root)
+            current = _output_directory(check, root, revision, namespace='.opaque')
+            directory = [os.fstat(current).st_ino, _mount_id(current)]
+            if directory != identity:
+                raise OSError('opaque directory changed')
+            if expected is not None:
+                fd = _open(check, current, name, os.O_PATH | os.O_NOFOLLOW)
+                if (_mount_id(fd) != _mount_id(current)
+                        or directory + list(archive_worker._stamp(os.fstat(fd))) != expected):
+                    raise OSError('opaque copy changed')
+        return True
+
+    with ExitStack() as stack:
+        fd = open_source(stack)
+        source_mount = _mount_id(fd)
+        policy = policy or CopySlice(archive_root)
+        if policy.hashed < source.size:
+            src = _open(stack, None, f'/proc/self/fd/{fd}', os.O_RDONLY)
+            _stream_original(src, None, source.size, policy)
+        revision = hashlib.sha256(os.fsencode(key) + policy.digest.digest()).hexdigest()
+        output = os.path.join(archive_root, '.opaque', revision, name)
+        root = _directory(stack, archive_root, create=True)
+        target = _output_directory(stack, root, revision, namespace='.opaque', create=True)
+        identity = [os.fstat(target).st_ino, _mount_id(target)]
+        evidence = _preserve_one(stack, target, name, fd, source, archive_root,
+                                 before_publish=check_paths, policy=policy)
+        os.fsync(target)
+
+    def still_verified():
+        return check_paths(evidence)
+
+    still_verified()
+    return output, still_verified
