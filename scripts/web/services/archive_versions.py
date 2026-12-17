@@ -1,7 +1,11 @@
-"""Read-only conflict evidence and worker-only, no-replace version copies."""
+"""Read-only conflict evidence and private, no-replace copies of originals."""
+from __future__ import annotations
+
 import errno
+import hashlib
 import os
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -153,9 +157,9 @@ def _copy_or_verify(src, dst, size, archive_root, *, copy=False):
             raise OSError('source shortened')
         if copy:
             if os.write(dst, data) != len(data):
-                raise OSError('short conflict write')
+                raise OSError('short preservation write')
         elif os.read(dst, len(data)) != data:
-            raise OSError('conflict copy differs')
+            raise OSError('preserved copy differs')
         remaining -= len(data)
         until_pause -= len(data)
         if remaining and until_pause <= 0:
@@ -170,10 +174,10 @@ def _check_space(archive_root, size):
     if size and archive_worker._check_disk_space_guard(archive_root, size) in (
         'critical', 'insufficient',
     ):
-        raise OSError(errno.ENOSPC, 'insufficient space for conflict copies')
+        raise OSError(errno.ENOSPC, 'insufficient space for preservation')
 
 
-def _preserve_one(stack, target, name, fd, source, archive_root):
+def _preserve_one(stack, target, name, fd, source, archive_root, *, before_publish=None):
     src = _open(stack, None, f'/proc/self/fd/{fd}', os.O_RDONLY)
     if archive_worker._stamp(os.fstat(src)) != source:
         raise OSError('version changed before copying')
@@ -191,6 +195,8 @@ def _preserve_one(stack, target, name, fd, source, archive_root):
         publish = False
     before = archive_worker._stamp(os.fstat(dst))
     _copy_or_verify(src, dst, source.size, archive_root)
+    if publish and before_publish:
+        before_publish()
     _check_running()
     if (archive_worker._stamp(os.fstat(src)) != source
             or archive_worker._stamp(os.fstat(dst)) != before):
@@ -203,14 +209,14 @@ def _preserve_one(stack, target, name, fd, source, archive_root):
         # Publishing changes ctime on the linked inode.
         before = before._replace(ctime_ns=after.ctime_ns)
     if after != before or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise OSError('changed or unprotected conflict copy')
+        raise OSError('changed or unprotected preserved copy')
     os.fsync(dst)
     return [os.fstat(target).st_ino, _mount_id(target), *after]
 
 
-def _output_directory(stack, root, revision, *, create=False):
+def _output_directory(stack, root, revision, *, create=False, namespace='.conflicts'):
     target = root
-    for component in ('.conflicts', revision):
+    for component in (namespace, revision):
         if create:
             target = stack.enter_context(archive_worker._recovery_dir(target, component))
         else:
@@ -218,7 +224,7 @@ def _output_directory(stack, root, revision, *, create=False):
         info = os.fstat(target)
         if (info.st_uid != os.geteuid() or info.st_mode & 0o077
                 or _mount_id(target) != _mount_id(root)):
-            raise OSError('unsafe conflict directory')
+            raise OSError('unsafe preservation directory')
     return target
 
 
@@ -278,3 +284,61 @@ def preserve(paths: tuple[str, str], archive_root: str, snapshot_dict: dict,
         verify_outputs(archive_root, outputs)
         _check_running()
         return outputs
+
+
+def preserve_opaque(source_path: str, dest_path: str, archive_root: str,
+                    source: archive_worker._FileStamp) -> tuple[str, Callable[[], bool]]:
+    """Preserve an opaque original and return a lightweight commit-time check."""
+    _check_running()
+    if (not all(os.path.isabs(p) and os.path.normpath(p) == p and '\0' not in p
+                for p in (source_path, dest_path, archive_root))
+            or not dest_path.lower().endswith('.mp4')
+            or os.path.basename(source_path) != os.path.basename(dest_path)):
+        raise OSError('invalid opaque clip path')
+    relative = os.path.relpath(dest_path, archive_root)
+    if relative.startswith('.'):
+        raise OSError('invalid opaque destination')
+    key = f'{relative}\0{source.size}\0{source.mtime_ns}'
+    revision = hashlib.sha256(os.fsencode(key)).hexdigest()
+    name = os.path.basename(dest_path) + '.clip'
+    output = os.path.join(archive_root, '.opaque', revision, name)
+
+    def open_source(stack):
+        parent = _directory(stack, os.path.dirname(source_path))
+        fd = _open(stack, parent, os.path.basename(source_path), os.O_PATH | os.O_NOFOLLOW)
+        if archive_worker._stamp(os.fstat(fd)) != source or _mount_id(fd) != _mount_id(parent):
+            raise OSError('opaque source changed')
+        return fd
+
+    def check_paths(expected=None):
+        _check_running()
+        with ExitStack() as check:
+            if _mount_id(open_source(check)) != source_mount:
+                raise OSError('opaque source mount changed')
+            root = _directory(check, archive_root)
+            current = _output_directory(check, root, revision, namespace='.opaque')
+            directory = [os.fstat(current).st_ino, _mount_id(current)]
+            if directory != identity:
+                raise OSError('opaque directory changed')
+            if expected is not None:
+                fd = _open(check, current, name, os.O_PATH | os.O_NOFOLLOW)
+                if (_mount_id(fd) != _mount_id(current)
+                        or directory + list(archive_worker._stamp(os.fstat(fd))) != expected):
+                    raise OSError('opaque copy changed')
+        return True
+
+    with ExitStack() as stack:
+        fd = open_source(stack)
+        source_mount = _mount_id(fd)
+        root = _directory(stack, archive_root)
+        target = _output_directory(stack, root, revision, namespace='.opaque', create=True)
+        identity = [os.fstat(target).st_ino, _mount_id(target)]
+        evidence = _preserve_one(stack, target, name, fd, source, archive_root,
+                                 before_publish=check_paths)
+        os.fsync(target)
+
+    def still_verified():
+        return check_paths(evidence)
+
+    still_verified()
+    return output, still_verified
