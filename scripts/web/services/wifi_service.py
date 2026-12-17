@@ -6,8 +6,9 @@ import os
 import threading
 import time
 from datetime import datetime
+from uuid import uuid4
 
-from services.network_policy import secure_station
+from services.network_policy import active_uuid, secure_station
 
 logger = logging.getLogger(__name__)
 
@@ -110,26 +111,6 @@ def get_current_wifi_connection():
         }
 
 
-def _get_current_connection_name():
-    """Get the name of the currently active WiFi connection."""
-    try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE,STATE", "connection", "show", "--active"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            for line in result.stdout.splitlines():
-                parts = line.split(":")
-                if len(parts) >= 3 and "wireless" in parts[1].lower() and "activated" in parts[2].lower():
-                    return parts[0]
-        return None
-    except Exception:
-        return None
-
-
 def _activate_connection(connection_name: str, timeout: int = 30):
     """Try to activate a NetworkManager connection. Returns success boolean."""
     if not secure_station("id", connection_name):
@@ -161,31 +142,32 @@ def _activate_connection(connection_name: str, timeout: int = 30):
         return False
 
 
-def _promote_new_connection(connection_name: str):
-    """Set connection_name to priority 100 and decrement all other wireless connections by 10."""
+def _promote_new_connection(uid: str):
+    """Set uid to priority 100 and decrement all other wireless connections by 10."""
     try:
         # Set new connection to highest priority
         subprocess.run(
-            ["sudo", "-n", "nmcli", "connection", "modify", connection_name,
+            ["sudo", "-n", "nmcli", "connection", "modify", "uuid", uid,
+             "connection.autoconnect", "yes",
              "connection.autoconnect-priority", "100"],
-            capture_output=True, text=True, check=False, timeout=5,
+            capture_output=True, text=True, check=True, timeout=5,
         )
         # Get all wireless connections and decrement others
         result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT-PRIORITY", "connection", "show"],
+            ["nmcli", "-t", "-f", "UUID,TYPE,AUTOCONNECT-PRIORITY", "connection", "show"],
             capture_output=True, text=True, check=False, timeout=5,
         )
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 parts = line.split(":")
-                if len(parts) >= 3 and "wireless" in parts[1].lower() and parts[0] != connection_name:
+                if len(parts) >= 3 and "wireless" in parts[1].lower() and parts[0] != uid:
                     try:
                         old_pri = int(parts[2]) if parts[2] else 0
                     except ValueError:
                         old_pri = 0
                     new_pri = max(0, old_pri - 10)
                     subprocess.run(
-                        ["sudo", "-n", "nmcli", "connection", "modify", parts[0],
+                        ["sudo", "-n", "nmcli", "connection", "modify", "uuid", parts[0],
                          "connection.autoconnect-priority", str(new_pri)],
                         capture_output=True, text=True, check=False, timeout=5,
                     )
@@ -213,246 +195,85 @@ def _save_station(ssid, password):
                               service + ".Settings")
     wifi = "802-11-wireless"
     security = "802-11-wireless-security"
-    for path in settings.ListConnections():
-        station = dbus.Interface(bus.get_object(service, path), service + ".Settings.Connection")
-        profile = station.GetSettings()
-        wireless = profile.get(wifi, {})
-        if bytes(wireless.get("ssid", [])) != ssid.encode():
-            continue
-        if (wireless.get("mode", "infrastructure") != "infrastructure"
-                or profile.get(security, {}).get("key-mgmt") not in ("sae", "wpa-psk")):
-            continue
-        profile[security]["psk"] = password
-        station.Update(profile)
-        return str(profile["connection"]["id"])
-
-    name = f"WiFi-{ssid}"
+    # Policy grants trust by UUID. A matching SSID is not proof of identity.
+    uid = str(uuid4())
     settings.AddConnection(dbus.Dictionary({
-        "connection": {"type": wifi, "id": name, "interface-name": "wlan0"},
+        "connection": {"type": wifi, "id": f"WiFi-{uid}", "uuid": uid,
+                       "interface-name": "wlan0", "autoconnect": False},
         wifi: {"ssid": dbus.ByteArray(ssid.encode()), "mode": "infrastructure"},
         security: {"key-mgmt": "wpa-psk", "psk": password},
     }, signature="sa{sv}"))
-    return name
+    return uid
+
+
+def _discard_candidate(uid):
+    try:
+        subprocess.run(["nmcli", "connection", "delete", "uuid", uid],
+                       capture_output=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Could not remove inactive Wi-Fi candidate")
+
+
+def _activate_uuid(uid):
+    try:
+        subprocess.run(
+            ["nmcli", "connection", "up", "uuid", uid, "ifname", "wlan0"],
+            capture_output=True, timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    # NetworkManager can finish asynchronously after nmcli times out.
+    for delay in (0, 2, 2, 2, 2, 2):
+        if delay:
+            time.sleep(delay)
+        if active_uuid() == uid:
+            return True
+    return False
 
 
 def update_wifi_credentials(ssid: str, password: str):
-    """
-    Update WiFi credentials using NetworkManager with failsafe mechanisms.
-
-    This function:
-    1. Stores the current working connection info
-    2. Validates input
-    3. Creates or modifies a NetworkManager connection
-    4. Attempts to activate the new connection
-    5. If connection fails, reverts to the previous connection
-    6. If revert also fails, starts the fallback AP
-    7. Saves status for display on the settings page
-
-    Returns a dict with success status, message, and details about any failover actions.
-    """
-    # Validate inputs
+    """Try a distinct secured profile and restore the previous station on failure."""
     if not ssid or len(ssid) > 32:
         raise ValueError("SSID must be 1-32 characters")
-
     if not password or not 8 <= len(password) <= 63:
         raise ValueError("Password must be 8-63 characters")
 
-    # Store the current working connection before making changes
-    previous_connection = get_current_wifi_connection()
-    previous_connection_name = _get_current_connection_name()
-    previous_ssid = previous_connection.get("current_ssid") if previous_connection.get("connected") else None
-
+    previous = active_uuid()
+    previous_ssid = get_current_wifi_connection().get("current_ssid")
     try:
-        connection_name = _save_station(ssid, password)
+        uid = _save_station(ssid, password)
     except Exception:
         raise RuntimeError("Could not save secured Wi-Fi profile") from None
 
-    try:
-        if not secure_station("id", connection_name):
-            raise ValueError("Secured Wi-Fi profile unavailable")
-        subprocess.run(
-            ["nmcli", "connection", "up", "id", connection_name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+    if not secure_station("uuid", uid):
+        _discard_candidate(uid)
+        raise ValueError("Secured Wi-Fi profile unavailable")
 
-        # Wait a moment and check if we're actually connected
-        import time
-        time.sleep(3)
-        current = get_current_wifi_connection()
+    connected = _activate_uuid(uid)
+    if not connected:
+        _discard_candidate(uid)
 
-        if current.get("connected") and current.get("current_ssid") == ssid:
-            # Success! Set this as highest priority, decrement others
-            _promote_new_connection(connection_name)
-            status = {
-                "success": True,
-                "message": f"Successfully connected to '{ssid}'",
-                "new_ssid": ssid,
-                "previous_ssid": previous_ssid,
-                "action": "connected",
-            }
-            _save_wifi_status(status)
-            return status
-        else:
-            # New connection failed - wait a bit more for NetworkManager to potentially auto-reconnect
-            # NetworkManager often auto-reconnects to previous network after a failed attempt
-            for retry in range(5):  # Check up to 5 times over 10 seconds
-                time.sleep(2)
-                current = get_current_wifi_connection()
-                current_connected_ssid = current.get("current_ssid") if current.get("connected") else None
+    if connected:
+        _promote_new_connection(uid)
+        action = "connected"
+        message = f"Successfully connected to '{ssid}'"
+    elif previous and secure_station("uuid", previous) and (
+            active_uuid() == previous or _activate_uuid(previous)):
+        action = "reverted"
+        message = f"Failed to connect to '{ssid}'. Restored the previous Wi-Fi profile."
+    elif _start_fallback_ap():
+        action = "ap_started"
+        message = f"Failed to connect to '{ssid}'. Fallback AP has been started for direct access."
+    else:
+        action = "failed"
+        message = f"Failed to connect to '{ssid}'. Please connect to the fallback AP to reconfigure."
 
-                # Check if we've connected to the NEW network (late success)
-                if current.get("connected") and current_connected_ssid == ssid:
-                    _promote_new_connection(connection_name)
-                    status = {
-                        "success": True,
-                        "message": f"Successfully connected to '{ssid}'",
-                        "new_ssid": ssid,
-                        "previous_ssid": previous_ssid,
-                        "action": "connected",
-                    }
-                    _save_wifi_status(status)
-                    return status
-
-                # Check if NetworkManager auto-reconnected to the previous network
-                if current.get("connected") and previous_ssid and current_connected_ssid == previous_ssid:
-                    # We're back on the previous network
-                    error_msg = "Connection verification failed"
-                    status = {
-                        "success": False,
-                        "message": f"Failed to connect to '{ssid}'. Reverted to previous network '{previous_ssid}'.",
-                        "new_ssid": ssid,
-                        "previous_ssid": previous_ssid,
-                        "action": "reverted",
-                        "error": error_msg,
-                    }
-                    _save_wifi_status(status)
-                    return status
-
-            # After all retries, check final state
-            current = get_current_wifi_connection()
-            current_connected_ssid = current.get("current_ssid") if current.get("connected") else None
-
-            # Final check for auto-reconnection
-            if current.get("connected") and previous_ssid and current_connected_ssid == previous_ssid:
-                error_msg = "Connection verification failed"
-                status = {
-                    "success": False,
-                    "message": f"Failed to connect to '{ssid}'. Reverted to previous network '{previous_ssid}'.",
-                    "new_ssid": ssid,
-                    "previous_ssid": previous_ssid,
-                    "action": "reverted",
-                    "error": error_msg,
-                }
-                _save_wifi_status(status)
-                return status
-
-            # Try to manually reconnect to the previous network
-            reverted = False
-            ap_started = False
-
-            if previous_connection_name and previous_ssid:
-                if _activate_connection(previous_connection_name):
-                    current = get_current_wifi_connection()
-                    if current.get("connected"):
-                        reverted = True
-
-            if not reverted:
-                # Could not revert - start the fallback AP
-                ap_started = _start_fallback_ap()
-
-            # Build the failure status
-            error_msg = "Connection verification failed"
-
-            if reverted:
-                status = {
-                    "success": False,
-                    "message": f"Failed to connect to '{ssid}'. Reverted to previous network '{previous_ssid}'.",
-                    "new_ssid": ssid,
-                    "previous_ssid": previous_ssid,
-                    "action": "reverted",
-                    "error": error_msg,
-                }
-            elif ap_started:
-                status = {
-                    "success": False,
-                    "message": f"Failed to connect to '{ssid}' and could not restore previous connection. Fallback AP has been started for direct access.",
-                    "new_ssid": ssid,
-                    "previous_ssid": previous_ssid,
-                    "action": "ap_started",
-                    "error": error_msg,
-                }
-            else:
-                status = {
-                    "success": False,
-                    "message": f"Failed to connect to '{ssid}'. Please connect to the fallback AP to reconfigure.",
-                    "new_ssid": ssid,
-                    "previous_ssid": previous_ssid,
-                    "action": "failed",
-                    "error": error_msg,
-                }
-
-            _save_wifi_status(status)
-            return status
-
-    except subprocess.TimeoutExpired:
-        # Timeout - check if we're still connected (NetworkManager might have auto-reconnected)
-        import time
-        time.sleep(2)
-        current = get_current_wifi_connection()
-        reverted = False
-        ap_started = False
-
-        # Check if we're already back on the previous network
-        if current.get("connected") and previous_ssid and current.get("current_ssid") == previous_ssid:
-            reverted = True
-        elif previous_connection_name:
-            # Try to manually reconnect
-            if _activate_connection(previous_connection_name, timeout=15):
-                current = get_current_wifi_connection()
-                if current.get("connected"):
-                    reverted = True
-
-        if not reverted:
-            ap_started = _start_fallback_ap()
-
-        if reverted:
-            status = {
-                "success": False,
-                "message": f"Connection to '{ssid}' timed out. Reverted to previous network '{previous_ssid}'.",
-                "new_ssid": ssid,
-                "previous_ssid": previous_ssid,
-                "action": "reverted",
-                "error": "timeout",
-            }
-        elif ap_started:
-            status = {
-                "success": False,
-                "message": f"Connection to '{ssid}' timed out and could not restore previous connection. Fallback AP has been started.",
-                "new_ssid": ssid,
-                "previous_ssid": previous_ssid,
-                "action": "ap_started",
-                "error": "timeout",
-            }
-        else:
-            status = {
-                "success": False,
-                "message": f"Connection to '{ssid}' timed out.",
-                "new_ssid": ssid,
-                "previous_ssid": previous_ssid,
-                "action": "failed",
-                "error": "timeout",
-            }
-
-        _save_wifi_status(status)
-        return status
-
-    except ValueError as e:
-        raise e
-    except Exception:
-        raise RuntimeError("Could not update Wi-Fi credentials") from None
+    status = {"success": connected, "message": message, "action": action,
+              "new_ssid": ssid, "previous_ssid": previous_ssid}
+    if not connected:
+        status["error"] = "Connection verification failed"
+    _save_wifi_status(status)
+    return status
 
 
 def get_saved_networks():

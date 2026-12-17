@@ -5,7 +5,7 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
 ## Set the order
 
 1. Save the home and hotspot connections in NetworkManager on the Pi. Use Raspberry Pi Imager or the local network settings. Keep passwords in NetworkManager. Settings uses the system D-Bus to save WPA credentials. Setup installs python3-dbus. A failed change can restore a secured connection or start the fallback access point. It will not reconnect an open network.
-2. Run `nmcli -f NAME,UUID,TYPE connection show` locally. Check the saved profiles and disable automatic connection to any networks you do not trust. TeslaUSB does not change NetworkManager's system-wide autoconnect settings.
+2. Run `nmcli -f NAME,UUID,TYPE,DEVICE connection show` locally. Find the active profile by looking for `wlan0` in the DEVICE column. Check the saved profiles and disable automatic connection to any networks you do not trust. TeslaUSB does not change NetworkManager's system-wide autoconnect settings.
 3. Create `/etc/teslausb` as root if needed. Use `sudoedit /etc/teslausb/networks.json`. Replace the two example UUIDs below with your saved connection UUIDs. Only root should have write access.
 
 ```json
@@ -14,6 +14,8 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
   {"uuid": "22222222-2222-4222-8222-222222222222", "metered": true}
 ]
 ```
+
+When you submit a password in Settings, TeslaUSB creates a new profile with a new UUID, even if the network name matches a saved profile. The old credentials and policy entry stay in place. After a successful change, check the active UUID and replace the old entry in `networks.json` if you want to trust the new profile. A new UUID has its own upload allowance. Account for any data already used before setting that limit.
 
 In automatic mode the Wi-Fi monitor tries visible, secured profiles on `wlan0` in file order. It tries the next profile if authentication fails. It can switch back to home when it becomes visible. A switch may disconnect the dashboard. The monitor leaves the forced access point alone. Only visible SSIDs are eligible for explicit retries. NetworkManager handles hidden profiles. After an activation failure, TeslaUSB waits three minutes before retrying that profile. Repeated failures double the delay up to 30 minutes. Reboot clears the delay. While disconnected without a valid list, the monitor can recover a secured saved Wi-Fi profile with autoconnect enabled, in NetworkManager priority order. This recovery grants no bulk access.
 

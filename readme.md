@@ -393,7 +393,7 @@ Protected files use the `.clip` extension and keep their original bytes. Copy th
 
 ## Use a phone hotspot
 
-On a checkout with [network_policy.py](scripts/web/services/network_policy.py), configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Recording, local archiving and lightweight status stay available.
+On a checkout with [network_policy.py](scripts/web/services/network_policy.py), configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. After changing a password in Settings, verify the new profile UUID before updating the trusted list. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Recording, local archiving and lightweight status stay available.
 
 ## Set up a spare card
 

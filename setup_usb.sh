@@ -38,6 +38,8 @@ early_memory_optimization() {
   echo "  Memory optimization complete"
 }
 
+python3 "$POLICY"
+
 # Handle legacy /var/swap file (Raspberry Pi OS creates it as a file;
 # we need it to be a directory for /var/swap/fsck.swap)
 if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
@@ -46,8 +48,6 @@ if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
   mv /var/swap /var/swap.old
 fi
 
-# Check before changing services, swap or boot configuration.
-python3 "$POLICY"
 early_memory_optimization
 
 # Check if yq is installed (required to read config.yaml)

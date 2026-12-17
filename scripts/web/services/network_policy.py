@@ -103,8 +103,7 @@ def _retry_state():
 
 def reconnect():
     """Retry visible secured stations. Saved fallback never grants traffic trust."""
-    active = _device()
-    connected = active.get("GENERAL.CON-UUID") if _connected(active) else None
+    connected = active_uuid()
     trusted = profiles()
     if connected and not trusted:
         return True
@@ -153,6 +152,11 @@ def _connected(device):
     return device.get("GENERAL.STATE", "").split(" ", 1)[0] == "100"
 
 
+def active_uuid():
+    device = _device()
+    return device.get("GENERAL.CON-UUID") if _connected(device) else None
+
+
 def current():
     for _ in range(2):
         link = _sample()
@@ -182,7 +186,10 @@ def _sample():
         return Link("offline")
     if any(f" dev {WIFI} " not in f" {line} " or "nexthop" in line for line in routes):
         return Link("restricted")
-    if _device() != device:
+    confirmation = _device()
+    if not confirmation:
+        return None
+    if confirmation != device:
         return Link("restricted")
     if device.get("GENERAL.METERED") not in ("no", "no (guessed)"):
         return Link("metered", uid, link.budget)
