@@ -1,0 +1,86 @@
+<details class="settings-section" id="storage-health" data-url="{{ url_for('api.storage_health') }}">
+    <summary>Storage Health</summary>
+    <div class="section-content">
+        <div class="storage-heading">
+            <strong role="status"></strong>
+            <button type="button" class="btn btn-secondary">Refresh</button>
+        </div>
+        <p>Ages apply at refresh. After a card change, earlier checks and backups may describe the old card.
+            Confirm a new clip in the car.</p>
+        <div class="storage-findings"></div>
+        <p>Manufacturer wear data unavailable. Card age unknown. Workload cannot predict remaining life.</p>
+        <a href="{{ url_for('jobs.failed_jobs_page') }}#archive-conflicts">Review archive conflicts</a>
+    </div>
+</details>
+<style>
+    #storage-health .section-content { overflow-wrap:anywhere; font-size:.9rem; line-height:1.45; }
+    #storage-health .storage-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+    #storage-health .storage-findings { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr)); gap:10px; }
+    #storage-health article { padding:12px; border:1px solid var(--border-color); border-radius:var(--radius-lg); }
+    #storage-health h3 { font-size:1rem; margin:0; }
+    #storage-health p { color:var(--text-secondary); margin:10px 0; }
+    #storage-health article p { margin:6px 0 0; }
+    #storage-health [data-level] { font-weight:600; text-transform:capitalize; }
+    #storage-health [data-level="unknown"] { color:var(--text-secondary); }
+    #storage-health [data-level="healthy"] { color:var(--msg-success-text); }
+    #storage-health [data-level="warning"] { color:var(--msg-warning-text); }
+    #storage-health [data-level="degraded"], #storage-health [data-level="critical"] { color:var(--msg-error-text); }
+    #storage-health a { color:var(--text-primary); text-decoration:underline; }
+</style>
+<script>
+(() => {
+    const panel = document.getElementById('storage-health');
+    const status = panel.querySelector('[role="status"]');
+    const grid = panel.querySelector('.storage-findings');
+    const refresh = panel.querySelector('button');
+    let request;
+
+    function card({title, observation, guidance, level}) {
+        const item = document.createElement('article');
+        const heading = document.createElement('h3');
+        heading.className = 'storage-heading';
+        const badge = document.createElement('span');
+        badge.dataset.level = level;
+        badge.textContent = level;
+        heading.append(title, badge);
+        const detail = document.createElement('div');
+        detail.textContent = observation;
+        item.append(heading, detail);
+        if (guidance) {
+            const action = document.createElement('p');
+            action.textContent = guidance;
+            item.append(action);
+        }
+        return item;
+    }
+
+    async function update() {
+        if (request) request.abort();
+        if (!panel.open || document.hidden) return;
+        const controller = new AbortController();
+        request = controller;
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        const started = new Date();
+        refresh.disabled = true;
+        grid.replaceChildren();
+        status.textContent = 'Checking storage…';
+        try {
+            const response = await fetch(panel.dataset.url, {cache:'no-store', signal:controller.signal});
+            if (!response.ok) throw new Error();
+            const data = await response.json();
+            if (controller !== request) return;
+            grid.replaceChildren(...data.findings.map(card));
+            status.textContent = data.overall[0].toUpperCase() + data.overall.slice(1)
+                + ' at ' + started.toLocaleString();
+        } catch {
+            if (controller === request) status.textContent = 'Unknown. Refresh to retry the storage checks.';
+        } finally {
+            clearTimeout(timeout);
+            if (controller === request) refresh.disabled = false;
+        }
+    }
+    refresh.addEventListener('click', update);
+    panel.addEventListener('toggle', update);
+    document.addEventListener('visibilitychange', update);
+})();
+</script>
