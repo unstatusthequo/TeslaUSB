@@ -61,6 +61,35 @@ code and test results. Record any remaining risks in the PR.
   worktree. Test failure and recovery paths and obtain an independent review
   before merging. A separate Codex session can review the diff.
 
+## Reserve the shared test Pi
+
+TeslaUSB Roadmap Management assigns one session at a time to the shared
+Raspberry Pi Zero 2 W and its USB volumes. This includes read-only probes,
+SSH, background jobs and access from other hosts. A turn covers only work
+the user has authorized. Device restrictions still apply.
+
+1. Message **TeslaUSB Roadmap Management** in this project before connecting.
+   Give your issue, chat, intended actions, authorization, readiness and
+   estimated duration. Report cancellations or delays. Continue offline
+   work while waiting. Never claim a free lock or take over an overdue turn.
+2. Management queues ready, authorized requests in arrival order unless
+   the user sets a priority. It records each turn on the project Mac mini,
+   claims `~/.local/share/teslausb-test-pi.lock` with an atomic `mkdir` and
+   writes the chat, scope and unique grant ID to `owner` inside it.
+   Only Management may create, change or release this lock.
+3. Wait for a direct grant from Management. Check that the owner and grant
+   ID match before connecting or reconnecting. From another host, have
+   Management verify the match. If anything differs, stop and report it.
+4. When finished, stop your jobs, clean up temporary resources and close
+   connections. Send Management the grant ID, cleanup result, device state
+   and any remaining changes. Report trouble immediately. Never pass a turn
+   directly to another chat.
+5. Management verifies the matching release and safe state, clears only
+   that reservation, then reserves the Pi for the next ready chat and
+   tells it to proceed. If a session disappears, cleanup is uncertain or
+   the lock disagrees with the queue, pause handoffs until reconciled.
+   Elapsed time alone never releases the Pi.
+
 ## Choose checks by risk
 
 Use one dedicated chat per issue. At the start of work and again before
