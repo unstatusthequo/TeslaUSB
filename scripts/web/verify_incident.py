@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import zipfile
 
 from services import incident_evidence as evidence
 
+PACKAGE_DOMAIN = b'TeslaUSB package v1\x00'
 CHUNK = 1024**2
 MAX_MANIFEST = 2 * 1024**2
 WARNING = 'Original videos may contain embedded location and telemetry.'
@@ -39,7 +41,7 @@ def _hash_prefix(stream):
 
 def seal(stream, seed):
     digest = _hash_prefix(stream)
-    envelope = evidence.sign(_seal_body(digest.hexdigest()), seed)
+    envelope = evidence.sign(_seal_body(digest.hexdigest()), seed, domain=PACKAGE_DOMAIN)
     stream.write(evidence.encode(envelope))
     stream.flush()
     os.fsync(stream.fileno())
@@ -58,6 +60,8 @@ def _check_inventory(package):
     if not items or len(set(expected)) != len(expected) or package.namelist() != expected:
         raise ValueError('missing, added, reordered or duplicate package members')
     for item in items:
+        if not re.fullmatch(r'originals/[0-9]{3}\.(mp4|avi|mov|mkv)', item['member']):
+            raise ValueError('invalid original name')
         info = package.getinfo(item['member'])
         if info.file_size != item['size']:
             raise ValueError('wrong original size')
@@ -74,7 +78,7 @@ def verify(stream, public_key):
     before = os.fstat(stream.fileno())
     digest = _hash_prefix(stream)
     comment = stream.read(SIGNATURE_ENVELOPE_SIZE)
-    if evidence.authenticate(comment, public_key) != _seal_body(digest.hexdigest()):
+    if evidence.authenticate(comment, public_key, domain=PACKAGE_DOMAIN) != _seal_body(digest.hexdigest()):
         raise ValueError('package contents differ from signature')
     digest.update(comment)
     try:

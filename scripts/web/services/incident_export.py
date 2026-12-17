@@ -3,8 +3,10 @@
 from contextlib import ExitStack, closing
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import stat
 import struct
 import zipfile
 
@@ -25,6 +27,11 @@ SAMPLES = {
 }
 
 
+def _optional_fields(values, fields):
+    return {key: value for key, value in values.items() if key in fields
+            and (type(value) in (bool, int, str) or type(value) is float and math.isfinite(value))}
+
+
 def _first_sample(path, fields):
     try:
         from services.sei_parser import extract_sei_messages
@@ -33,11 +40,11 @@ def _first_sample(path, fields):
             sample = next(samples, None)
     except ImportError as error:
         raise ValueError('SEI decoder unavailable') from error
-    except (ValueError, struct.error, IndexError):
+    except (ValueError, struct.error, LookupError, EOFError, OverflowError, OSError, MemoryError):
         return {}
     if sample is None:
         return {}
-    return {field: getattr(sample, field) for field in fields}
+    return _optional_fields(vars(sample), fields)
 
 
 def _companion(path, item, fields):
@@ -53,7 +60,7 @@ def _companion(path, item, fields):
         raise ValueError('invalid event.json') from None
     if not isinstance(data, dict):
         raise ValueError('invalid event.json')
-    return {k: data[k] for k in fields if isinstance(data.get(k), (str, int, float))}
+    return _optional_fields(data, fields)
 
 
 def _inventory(data, groups):
@@ -126,13 +133,21 @@ def _write(stream, manifest, sources, seed):
 def _verified_digest(stream, manifest, public_key):
     checked = checker.verify(stream, public_key)
     if checked['manifest'] != manifest:
-        raise ValueError('existing package differs from requested export')
+        groups = checked['manifest']['included_fields']
+        raise ValueError(f'existing package differs from requested export (existing options {groups})')
     return checked['artifact_sha256']
 
 
-def _verify_unreceipted_export(directory, path, manifest, public_key):
-    with path.open('rb') as stream:
+def _verify_unreceipted_export(directory, name, manifest, public_key):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise OSError('unsafe export file')
         digest = _verified_digest(stream, manifest, public_key)
+        if not os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+            raise OSError('export replaced during retry')
     os.fsync(directory)
     return digest
 
@@ -147,8 +162,10 @@ def _publish(root, name, manifest, sources, seed, public_key):
             root.mkdir(mode=0o700)
         os.fsync(parent)
         directory = files._directory(stack, root)
+        if os.fstat(directory).st_dev != os.fstat(parent).st_dev:
+            raise OSError('export directory is on a different filesystem')
         if vault._present(root / name):
-            return _verify_unreceipted_export(directory, root / name, manifest, public_key)
+            return _verify_unreceipted_export(directory, name, manifest, public_key)
         with vault._publish(directory, name) as fd:
             with os.fdopen(fd, 'w+b', closefd=False) as stream:
                 _write(stream, manifest, sources, seed)

@@ -74,7 +74,9 @@ def test_portable_export(sealed, archive, capsys):
     result = check(path, sealed['public_key'])
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['manifest'] == manifest
-    assert check(path, 'ab' * 32).returncode == 1
+    wrong = check(path, 'ab' * 32)
+    assert wrong.returncode == 1 and not wrong.stdout
+    assert 'verification failed' in wrong.stderr
 
 
 @pytest.mark.parametrize('flags,expected', [
@@ -241,7 +243,15 @@ def test_embedded_sample(archive, capsys, option, keys):
             assert item['first_sample']['vehicle_speed_mps'] == 12
 
 
-def test_process_exit_during_copy(sealed, monkeypatch, capsys):
+@pytest.mark.parametrize('stage', ['copy', 'package', 'receipt'])
+def test_process_exit(sealed, monkeypatch, capsys, stage):
+    link = os.link
+
+    def publish(src, dst, **kwargs):
+        link(src, dst, **kwargs)
+        if (stage == 'package' and dst.endswith('.zip')) or (stage == 'receipt' and dst.endswith('.export-0')):
+            os._exit(71)
+
     write = zipfile.ZipFile.open
 
     def interrupt(package, name, mode='r', **kwargs):
@@ -252,14 +262,23 @@ def test_process_exit_during_copy(sealed, monkeypatch, capsys):
     pid = os.fork()
     if pid == 0:
         try:
-            monkeypatch.setattr(zipfile.ZipFile, 'open', interrupt)
+            if stage == 'copy':
+                monkeypatch.setattr(zipfile.ZipFile, 'open', interrupt)
+            else:
+                monkeypatch.setattr(os, 'link', publish)
             request(sealed)
         finally:
             os._exit(72)
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 71
-    assert not list((file_safety.VAULT.parent / 'teslausb-exports').iterdir())
-    assert vault.status(sealed['id']) == sealed
-    export(sealed, capsys)
+    files = list((file_safety.VAULT.parent / 'teslausb-exports').iterdir())
+    assert len(files) == int(stage != 'copy')
+    if stage == 'receipt':
+        assert request(sealed) == 1
+    else:
+        assert vault.status(sealed['id']) == sealed
+        export(sealed, capsys)
+    events = vault.status(sealed['id'])['evidence']['events']
+    assert len(events) == 2 and events[-1]['event'] == 'export-0'
 
 
 def test_unsafe_destination(sealed, tmp_path):
@@ -295,3 +314,85 @@ def test_no_implicit_privacy_flags(sealed):
     with pytest.raises(SystemExit):
         request(sealed, '--loc')
     assert vault.status(sealed['id']) == sealed
+
+
+def test_nonfinite_optional_fields(archive, capsys):
+    import test_sei_parser as sei
+
+    folder = archive / 'SavedClips/one'
+    event = folder / 'event.json'
+    event.write_bytes(b'{"speed":NaN,"brake":true}')
+    clip = folder / 'front.mp4'
+    payload = sei._make_sei_protobuf(lat=37.774929, lon=10, speed=float('nan'))
+    clip.write_bytes(sei.TestExtractSeiMessages()._make_synthetic_mp4([payload]))
+    for path in [clip, event]:
+        os.utime(path, (1000, 1000))
+    sealed = vault.lock(vault.plan([EVENT])['id'], [EVENT])
+    with zipfile.ZipFile(export(sealed, capsys, '--telemetry', '--location')['path']) as package:
+        manifest = json.loads(package.read('manifest.json'))
+        assert manifest['companions'][EVENT] == {'brake': True}
+        sample = manifest['items'][-1]['first_sample']
+        assert 'vehicle_speed_mps' not in sample
+        assert sample['latitude_deg'] == pytest.approx(37.774929)
+
+
+def test_package_signature_domain(sealed, capsys):
+    from services import incident_evidence
+
+    with zipfile.ZipFile(export(sealed, capsys)['path']) as package:
+        with pytest.raises(ValueError):
+            incident_evidence.authenticate(package.comment, sealed['public_key'])
+
+
+@pytest.mark.parametrize('kind', ['link', 'fifo', 'public', 'hardlink'])
+def test_unsafe_retry_file(sealed, tmp_path, kind):
+    root = tmp_path / 'teslausb-exports'
+    root.mkdir(mode=0o700)
+    path = root / (sealed['id'] + '-0.zip')
+    if kind == 'fifo':
+        os.mkfifo(path)
+    elif kind == 'public':
+        path.touch()
+        path.chmod(0o644)
+    elif kind == 'hardlink':
+        os.link(file_safety.incident_key(), path)
+    else:
+        path.symlink_to(file_safety.incident_key())
+    assert request(sealed) == 1
+    assert vault.status(sealed['id']) == sealed
+
+
+def test_export_filesystem_must_match_reserve(sealed, monkeypatch, tmp_path, capsys):
+    root = tmp_path / 'teslausb-exports'
+    root.mkdir(mode=0o700)
+    fstat = os.fstat
+
+    def other_device(fd):
+        info = fstat(fd)
+        if info.st_ino == root.stat().st_ino:
+            return os.stat_result((*info[:2], -1, *info[3:]))
+        return info
+
+    monkeypatch.setattr(os, 'fstat', other_device)
+    assert request(sealed) == 1
+    assert 'different filesystem' in capsys.readouterr().err
+    assert not list(root.iterdir())
+    assert vault.status(sealed['id']) == sealed
+
+
+def test_receipt_space_recovery_and_concurrent_lock(sealed, monkeypatch, capsys):
+    def full(*args):
+        with pytest.raises(BlockingIOError):
+            vault.lock(sealed['id'], [EVENT])
+        raise OSError('vault full')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(vault, '_record_export', full)
+        assert request(sealed) == 1
+        assert 'vault full' in capsys.readouterr().err
+    assert vault.status(sealed['id']) == sealed
+    saved, = (file_safety.VAULT.parent / 'teslausb-exports').iterdir()
+    inode = saved.stat().st_ino
+    report = export(sealed, capsys)
+    assert Path(report['path']).stat().st_ino == inode
+    assert len(vault.status(sealed['id'])['evidence']['events']) == 2

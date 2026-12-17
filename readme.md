@@ -303,7 +303,7 @@ Run the check on a trusted system with the local vault and installed software. I
 
 **Original videos can reveal location and embedded telemetry even when you omit all optional fields.** The ZIP is unencrypted. It contains each protected video in the selection, including any grid video. The inventory includes original relative paths, times, sizes, and hashes. Check names for personal information. Keep previews and privacy edits outside the ZIP. The exporter skips vault thumbnails and never copies raw `event.json`. It cannot tell whether someone edited a video before you locked it.
 
-Use the ID, public key, and latest head you saved separately for a protected version 2 incident. Run the command in the foreground. Leave room for an uncompressed copy, the inventory, and 1 MiB of overhead above the recording reserve and vault margin.
+Use the ID, public key, and latest head you saved separately for a protected version 2 incident. Run the command in the foreground. The vault stays busy during export. Other attempts to lock, release, or check clips may need to retry. Leave room for an uncompressed copy, the inventory, and 1 MiB of overhead above the recording reserve and vault margin.
 
 ```sh
 sudo python3 scripts/web/incident.py export "$id" --public-key "$pin" --head "$head"
@@ -317,7 +317,7 @@ Add any of these flags in full to include extra information. Each defaults to of
 | `--location` | Estimated latitude and longitude, city, street | Latitude and longitude |
 | `--telemetry` | Speed, gear, brake, accelerator, steering angle | Speed in m/s, brake, gear, steering angle |
 
-Only the listed scalar event fields pass through. Review their text before sharing. A requested invalid event file or one over 64 KiB stops the export. The embedded data reader looks for the first SEI sample near the start of each MP4. An empty `first_sample` means none was available within the parser limits. These values are a sample, not a trip history.
+Only the listed scalar event fields pass through. The exporter omits non-finite numbers. Review their text before sharing. A requested invalid event file or one over 64 KiB stops the export. The embedded data reader looks for the first SEI sample near the start of each MP4. An empty `first_sample` means none was available within the parser limits. These values are a sample, not a trip history.
 
 1. Save the returned `head` and `artifact_sha256` with your external incident record. Keep the previous head for comparison.
 2. Copy the ZIP at the reported `path` under `/var/lib/teslausb-exports` to a trusted computer. Keep the signing key on the Pi.
@@ -333,7 +333,7 @@ Replace `incident.zip` with the copied filename. Before opening the ZIP, require
 
 The checker reads the ZIP without extracting files. It authenticates the exact ZIP bytes, then checks the member list, lengths, and SHA-256 hashes against `manifest.json`. Numbered files in `originals/` map to source names through `items[].member`. A changed signature, file, or inventory fails verification. Repacking the ZIP also invalidates it. A valid signature establishes what the key holder packaged. It cannot prove vehicle identity, capture time, fault, or legal admissibility.
 
-**After an interruption**, run `status` and compare the history with your saved checkpoint. If the head is unchanged, retry the same command. Linux discards the unnamed partial file. If the ZIP reached disk before its receipt, the retry verifies the existing package and records it only if it matches. If the head changed, check the latest numbered export receipt and digest before updating your checkpoint. Investigate unexplained differences. Each successful export with a new head creates a separate ZIP. Completed ZIPs remain after vault release and use space until you remove them. Verify your off-device copy first.
+**After an interruption**, run `status` and compare the history with your saved checkpoint. If the head is unchanged, retry the same command. Linux discards the unnamed partial file. If the ZIP reached disk before its receipt, the retry verifies the existing package and records it only if it matches. If the head changed, check the latest numbered export receipt and digest before updating your checkpoint. Investigate unexplained differences. If an unrelated file blocks the export, preserve it separately before retrying. Each successful export with a new head creates a separate ZIP. Completed ZIPs remain after vault release and use space until you remove them. Verify your off-device copy first.
 
 ### Incident record format
 
@@ -343,7 +343,7 @@ Each record is compact ASCII JSON with sorted keys, Python JSON escaping, intege
 
 The chain starts at `ID.json`. After all saved copies pass a fresh hash check, `ID.protected` seals the inventory. Each `ID.export-N` receipt records the SHA-256 of a complete artifact. The CLI verifies the ZIP before publication and appends the receipt after syncing the directory. The final `ID.released` authorizes removal before the first unlink. An abandoned incomplete selection can go directly to release. The local failure marker is operational state outside the chain.
 
-Package version 1 uses an uncompressed ZIP with a fixed-length comment. The comment holds a signed envelope in the same canonical format and signing domain. Its body contains `event` set to `incident-package`, `version` set to 1, and the lowercase `sha256` of every byte before the comment, including its length field. This covers the inventory, the originals, and the ZIP directory. The receipt digest also includes the comment.
+Package version 1 uses an uncompressed ZIP with a fixed-length comment. The comment holds a signed envelope in the same canonical format. The package signing domain is `TeslaUSB package v1` followed by one zero byte. Its body contains `event` set to `incident-package`, `version` set to 1, and the lowercase `sha256` of every byte before the comment, including its length field. This covers the inventory, the originals, and the ZIP directory. The receipt digest also includes the comment.
 
 Clients can call `plan(paths)`, then `lock(preview['id'], paths)`. Retain the ID for `status(id)` and `resume(id)`. Only the overall `protected` state indicates completion. `independently_verified` stays false because this is a local check. Existing version 1 selections remain unsigned (`evidence` is null). They still support status, resume and release. To sign available originals, preview and lock a new selection.
 
