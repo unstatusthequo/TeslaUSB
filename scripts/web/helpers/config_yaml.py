@@ -5,7 +5,9 @@ import yaml
 
 class _ConfigLoader(yaml.SafeLoader):
     def flatten_mapping(self, node):
-        # Validate inherited keys too, before PyYAML collapses duplicates into a dict.
+        # PyYAML can discard earlier << mappings while expanding inherited keys.
+        if sum(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value) > 1:
+            raise ValueError("Duplicate YAML merge key")
         super().flatten_mapping(node)
         seen = set()
         for key, value in node.value:
