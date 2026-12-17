@@ -838,6 +838,80 @@ def _deferred_path_filter(conn: sqlite3.Connection,
     return "AND NOT is_deferred(source_path)"
 
 
+def refresh_cloud_checks(events, cloud):
+    """Recover interrupted cloud claims under the exclusive cloud worker lock."""
+    db = _resolve_pipeline_db()
+    if not db or not os.path.isfile(db):
+        return
+    conn = _open_pipeline_conn(db)
+    try:
+        with conn:
+            discovered = {key for _, key, _ in events}
+            unfinished = conn.execute(
+                """SELECT source_path, status FROM pipeline_queue WHERE stage='cloud_pending'
+                   AND legacy_table='cloud_synced_files' AND status IN ('in_progress','pending')
+                   AND (claimed_by='cloud_archive' OR claimed_by IS NULL)"""
+            )
+            recover = []
+            for key, state in unfinished:
+                if state == 'pending' and key in discovered:
+                    continue
+                legacy = cloud.execute(
+                    "SELECT status FROM cloud_synced_files WHERE file_path=?", (key,),
+                ).fetchone()
+                status = legacy[0] if legacy else 'pending'
+                if state == 'in_progress' or status in ('synced', 'dead_letter'):
+                    recover.append((key, status))
+            for key, status in recover:
+                _finish_cloud_check(conn, key, status, None)
+            conn.executemany(
+                """DELETE FROM pipeline_queue WHERE stage='cloud_done'
+                   AND legacy_table='cloud_synced_files' AND source_path=?""",
+                [(key,) for _, key, _ in events],
+            )
+            conn.executemany(
+                """UPDATE pipeline_queue SET status='pending'
+                   WHERE stage='cloud_pending' AND source_path=?
+                     AND legacy_table='cloud_synced_files' AND status='failed'""",
+                [(key,) for _, key, _ in events],
+            )
+    finally:
+        conn.close()
+
+
+def _finish_cloud_check(conn, key, status, error):
+    done = status == 'synced'
+    state = {'synced': 'done', 'dead_letter': 'dead_letter'}.get(status, 'pending')
+    now = _now_epoch()
+    conn.execute(
+        """UPDATE OR REPLACE pipeline_queue SET stage=?, status=?, completed_at=?,
+                  last_error=?, claimed_by=NULL, claimed_at=NULL,
+                  attempts=CASE WHEN ? THEN 0 ELSE attempts END,
+                  enqueued_at=CASE WHEN ? THEN ? ELSE enqueued_at END
+           WHERE stage='cloud_pending' AND source_path=? AND legacy_table='cloud_synced_files'
+             AND (claimed_by IS NULL OR claimed_by='cloud_archive')""",
+        (STAGE_CLOUD_DONE if done else STAGE_CLOUD_PENDING, state,
+         now if done else None, error, done, state == 'pending', now, key),
+    )
+
+
+def finish_cloud_check(key, status, error):
+    """Only verified checks advance. Failed attempts remain claimable until capped."""
+    db = _resolve_pipeline_db()
+    if not db or not os.path.isfile(db):
+        return
+    conn = None
+    try:
+        conn = _open_pipeline_conn(db)
+        with conn:
+            _finish_cloud_check(conn, key, status, error)
+    except sqlite3.Error as exc:
+        logger.warning("Cloud mirror update failed: %s", exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def claim_next_for_stage(
     *,
     stage: str,
@@ -845,6 +919,7 @@ def claim_next_for_stage(
     db_path: Optional[str] = None,
     now: Optional[float] = None,
     exclude: Optional[Container[str]] = None,
+    eligible: Optional[Container[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim the next pending row in ``stage``.
 
@@ -896,6 +971,7 @@ def claim_next_for_stage(
             whose claimer crashed and recycle them back to
             ``status='pending'``.
         db_path: Override the geodata.db path (test injection).
+        eligible: Limit claims to the current source inventory.
         exclude: Source paths deferred for this worker round.
         now: Override the "current time" used for ``next_retry_at``
             comparisons AND for the ``claimed_at`` timestamp
@@ -932,6 +1008,8 @@ def claim_next_for_stage(
     conn = None
     try:
         conn = _open_pipeline_conn(db_path)
+        if eligible is not None:
+            conn.create_function("is_eligible", 1, eligible.__contains__)
         conn.execute("BEGIN IMMEDIATE")
         sel = conn.execute(
             f"""SELECT * FROM pipeline_queue
@@ -939,6 +1017,7 @@ def claim_next_for_stage(
                   AND status = 'pending'
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
                   {_deferred_path_filter(conn, exclude)}
+                  {"AND is_eligible(source_path)" if eligible is not None else ""}
                 ORDER BY priority ASC, enqueued_at ASC, id ASC
                 LIMIT 1""",
             (stage, now),

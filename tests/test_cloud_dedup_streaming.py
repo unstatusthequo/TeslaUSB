@@ -86,7 +86,7 @@ def cloud_conn(tmp_path):
 
 
 @pytest.fixture
-def teslacam_with_three_events(tmp_path, monkeypatch):
+def teslacam_with_three_events(tmp_path, monkeypatch, cloud_conn):
     """Build SentryClips with three events.
 
     * 2026-05-12_10-00-00 → status='synced'   → must be SKIPPED
@@ -99,6 +99,11 @@ def teslacam_with_three_events(tmp_path, monkeypatch):
     _make_event_dir(str(sentry), "2026-05-12_10-00-00")
     _make_event_dir(str(sentry), "2026-05-12_11-00-00")
     _make_event_dir(str(sentry), "2026-05-12_12-00-00")
+
+    key = "SentryClips/2026-05-12_10-00-00"
+    with cloud_conn:
+        svc._pin_source(cloud_conn, str(teslacam / key), key)
+        svc._record_comparison(cloud_conn, key, svc.Comparison(level="size"))
 
     # Disable archive sweep so the test stays focused on event dirs.
     import config

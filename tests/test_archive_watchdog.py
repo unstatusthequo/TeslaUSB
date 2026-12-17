@@ -1144,39 +1144,28 @@ class TestNoUSBGadgetCalls:
 
 
 def _make_cloud_db(tmp_path):
-    """Create a minimal cloud_sync.db matching the production schema."""
+    from services import cloud_archive_service as cloud
     db_path = str(tmp_path / "cloud_sync.db")
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS cloud_synced_files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_path TEXT NOT NULL UNIQUE,
-                file_size INTEGER,
-                file_mtime REAL,
-                remote_path TEXT,
-                status TEXT DEFAULT 'pending',
-                synced_at TEXT,
-                retry_count INTEGER DEFAULT 0,
-                last_error TEXT
-            )
-        """)
-        conn.commit()
-    finally:
-        conn.close()
+    cloud._init_cloud_tables(db_path).close()
     return db_path
 
 
-def _record_synced(cloud_db, file_path, status='synced'):
-    conn = sqlite3.connect(cloud_db)
-    try:
+def _record_synced(cloud_db, file_path, status='synced', local=None):
+    import json
+    from services import cloud_archive_service as cloud
+    from services.cloud_verification import file_stamp
+    with sqlite3.connect(cloud_db) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO cloud_synced_files (file_path, status) VALUES (?, ?)",
             (file_path, status),
         )
-        conn.commit()
-    finally:
-        conn.close()
+        if status == "synced":
+            clip = Path(local or file_path)
+            conn.execute(
+                """INSERT INTO cloud_verification(file_path,inventory,target,level,checked_at)
+                   VALUES (?,?,?,'hash',?)""",
+                (file_path, json.dumps({clip.name: file_stamp(clip)}), cloud._target(), time.time()),
+            )
 
 
 class TestRetentionRespectsCloudSync:
@@ -1189,7 +1178,8 @@ class TestRetentionRespectsCloudSync:
     """
 
     @pytest.fixture
-    def cloud_db(self, tmp_path):
+    def cloud_db(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("services.cloud_archive_service._load_provider_creds", lambda: {"fake": True})
         return _make_cloud_db(tmp_path)
 
     def test_unsynced_old_clip_is_kept_when_protection_on(
@@ -1270,14 +1260,9 @@ class TestRetentionRespectsCloudSync:
         assert summary['kept_unsynced_count'] == 0
         assert not os.path.exists(unsynced)
 
-    def test_no_cloud_configured_skips_check(
+    def test_explicit_keep_survives_disconnect(
         self, db, archive_root, monkeypatch,
     ):
-        """Even with delete_unsynced=False, when no provider is
-        configured the cloud check is short-circuited and age-only
-        deletion proceeds. Otherwise users without cloud sync would
-        never see retention work.
-        """
         old_mtime = time.time() - (40 * 86400)
         clip = _make_archive_mp4(
             archive_root, "RecentClips/2024-01-01_00-00-00/front.mp4",
@@ -1292,9 +1277,9 @@ class TestRetentionRespectsCloudSync:
         summary = archive_watchdog._run_retention_prune(
             archive_root, db, retention_days=30,
         )
-        assert summary['deleted_count'] == 1
-        assert summary['kept_unsynced_count'] == 0
-        assert not os.path.exists(clip)
+        assert summary['deleted_count'] == 0
+        assert summary['kept_unsynced_count'] == 1
+        assert os.path.exists(clip)
 
     def test_relative_path_match_works(
         self, db, archive_root, cloud_db, monkeypatch,
@@ -1310,7 +1295,7 @@ class TestRetentionRespectsCloudSync:
         )
         rel = os.path.relpath(clip, archive_root).replace(os.sep, '/')
         # Record using the RELATIVE path only.
-        _record_synced(cloud_db, rel, status='synced')
+        _record_synced(cloud_db, rel, status='synced', local=clip)
         monkeypatch.setattr(
             archive_watchdog, '_resolve_delete_unsynced', lambda: False,
         )
@@ -1397,50 +1382,17 @@ class TestRetentionRespectsCloudSync:
 class TestResolveDeleteUnsynced:
     """Phase 1 item 1.3 — auto-default resolution when YAML key is unset."""
 
-    def test_none_with_cloud_configured_protects(self, monkeypatch):
-        # Patch via sys.modules so the lazy `from config import` sees them.
-        import config as cfg_module
-        monkeypatch.setattr(
-            cfg_module, 'CLOUD_ARCHIVE_DELETE_UNSYNCED', None,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            archive_watchdog, '_is_cloud_configured', lambda: True,
-        )
-        assert archive_watchdog._resolve_delete_unsynced() is False
-
-    def test_none_without_cloud_configured_age_only(self, monkeypatch):
-        import config as cfg_module
-        monkeypatch.setattr(
-            cfg_module, 'CLOUD_ARCHIVE_DELETE_UNSYNCED', None,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            archive_watchdog, '_is_cloud_configured', lambda: False,
-        )
-        assert archive_watchdog._resolve_delete_unsynced() is True
-
-    def test_explicit_true_overrides_cloud_configured(self, monkeypatch):
-        import config as cfg_module
-        monkeypatch.setattr(
-            cfg_module, 'CLOUD_ARCHIVE_DELETE_UNSYNCED', True,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            archive_watchdog, '_is_cloud_configured', lambda: True,
-        )
-        assert archive_watchdog._resolve_delete_unsynced() is True
-
-    def test_explicit_false_overrides_no_cloud(self, monkeypatch):
-        import config as cfg_module
-        monkeypatch.setattr(
-            cfg_module, 'CLOUD_ARCHIVE_DELETE_UNSYNCED', False,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            archive_watchdog, '_is_cloud_configured', lambda: False,
-        )
-        assert archive_watchdog._resolve_delete_unsynced() is False
+    @pytest.mark.parametrize("policy,connected,allow", [
+        ("null", True, False), ("null", False, True),
+        ("true", True, True), ("false", False, False),
+    ])
+    def test_live_policy(self, tmp_path, monkeypatch, policy, connected, allow):
+        import config
+        path = tmp_path / "config.yaml"
+        path.write_text(f"cloud_archive: {{delete_unsynced: {policy}}}\n")
+        monkeypatch.setattr(config, "CONFIG_YAML", str(path))
+        monkeypatch.setattr(archive_watchdog, "_is_cloud_configured", lambda: connected)
+        assert archive_watchdog._resolve_delete_unsynced() is allow
 
 
 class TestResolveRetentionDays:
@@ -2523,6 +2475,7 @@ def full_archive(tmp_path, db, archive_root, monkeypatch):
     protected = Path(_make_archive_mp4(archive_root, 'SavedClips/rear.mp4', mtime=now - 2))
     synced = _make_archive_mp4(archive_root, 'SavedClips/old.mp4', mtime=now - 1)
     cloud = _make_cloud_db(tmp_path)
+    monkeypatch.setattr("services.cloud_archive_service._load_provider_creds", lambda: {"fake": True})
     _record_synced(cloud, synced)
     _record_synced(cloud, str(protected), status='pending')
     monkeypatch.setattr(archive_watchdog, '_retention_state', archive_watchdog._retention_state.copy())
