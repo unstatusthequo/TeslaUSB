@@ -85,7 +85,7 @@ Only a `location` grant can read `GET /v1/position`. Local clients use the same 
 
 Omit `Accept` for JSON. The source is `clip_sei` and `live` is always false. `recorded_at` uses the MP4 creation time in UTC plus the latest GPS frame offset. Offsets outside 0 to 60 seconds invalidate the sample. `observed_at` is when the owner first supplied that fix. `age_seconds` counts from recording. At five minutes the state changes from `recorded` to `stale`. Polling and replaying a clip cannot refresh it.
 
-The owner keeps one position in memory for 1 to 86,400 seconds from recording. A fix inside or on a private zone never enters the cache. Missing GPS, unusable times, a clock rollback, private locations and expired positions all give a paired reader the same HTTP 503 response as disabled sharing. Discard any previous display on failure. Responses use `Cache-Control: no-store`.
+The owner keeps one position in memory for 1 to 86,400 seconds from recording. The service adds one meter to each radius to cover rounding at the boundary. A fix inside or on a private zone never enters the cache. Missing GPS, unusable times, a clock rollback, private locations and expired positions all give a paired reader the same HTTP 503 response as disabled sharing. Discard any previous display on failure. Responses use `Cache-Control: no-store`.
 
 - Call `owner.position.pause()` to clear the position and stop accepting samples. Call `owner.position.resume()` to accept only fixes recorded after resuming.
 - Call `owner.position.purge()` to clear the position and reject earlier fixes while keeping the sharing settings.

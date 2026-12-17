@@ -1,3 +1,4 @@
+import math
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -130,6 +131,7 @@ def test_only_new_recordings_after_pause_or_disable(service):
 @pytest.mark.parametrize('point,center', [
     (POINT, POINT), (POINT, (12.34568, -45.67891)), ((1, 179.9999), (1, -179.9999)),
     ((90, 90), (90, -90)),
+    ((10 + math.degrees(100 / 6_371_000), 1), (10, 1)),
 ])
 def test_private_zone_suppresses_entire_sample_and_old_cache(service, point, center, caplog):
     owner, client, headers, *_ = service

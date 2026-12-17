@@ -9,6 +9,7 @@ from services.sei_parser import SeiSidecar
 
 
 _EARTH_RADIUS_M = 6_371_000
+_ZONE_ROUNDING_MARGIN_M = 1
 _STALE_SECONDS = 300
 
 
@@ -33,7 +34,8 @@ def _inside(lat, lon, zone):
     a = (math.sin(math.radians(lat - center_lat) / 2) ** 2
          + math.cos(math.radians(lat)) * math.cos(math.radians(center_lat))
          * math.sin(math.radians(lon - center_lon) / 2) ** 2)
-    return 2 * _EARTH_RADIUS_M * math.asin(math.sqrt(min(1, a))) <= meters
+    distance = 2 * _EARTH_RADIUS_M * math.asin(math.sqrt(min(1, a)))
+    return distance <= meters + _ZONE_ROUNDING_MARGIN_M
 
 
 def _latest(clip):
