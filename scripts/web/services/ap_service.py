@@ -5,6 +5,7 @@ import subprocess
 import yaml
 
 from config import GADGET_DIR
+from helpers.config_updater import config_update_lock
 from helpers.config_yaml import load_config_yaml
 
 logger = logging.getLogger(__name__)
@@ -85,14 +86,7 @@ def get_ap_config():
         return {"ssid": "TeslaUSB", "passphrase": ""}
 
 
-def update_ap_config(ssid: str, passphrase: str):
-    """Update AP SSID and passphrase in config.yaml and reload AP to apply changes."""
-    # Validate inputs
-    if not ssid or len(ssid) > 32:
-        raise ValueError("SSID must be 1-32 characters")
-    if passphrase and (len(passphrase) < 8 or len(passphrase) > 63):
-        raise ValueError("Passphrase must be 8-63 characters (or empty for open network)")
-
+def _write_ap_config(ssid: str, passphrase: str):
     # Read current config
     try:
         with open(CONFIG_YAML, "r") as f:
@@ -132,6 +126,18 @@ def update_ap_config(ssid: str, passphrase: str):
         # Ensure temp file is removed
         if os.path.exists(temp_file):
             os.remove(temp_file)
+
+
+def update_ap_config(ssid: str, passphrase: str):
+    """Update AP SSID and passphrase in config.yaml and reload AP to apply changes."""
+    # Validate inputs
+    if not ssid or len(ssid) > 32:
+        raise ValueError("SSID must be 1-32 characters")
+    if passphrase and (len(passphrase) < 8 or len(passphrase) > 63):
+        raise ValueError("Passphrase must be 8-63 characters (or empty for open network)")
+
+    with config_update_lock:
+        _write_ap_config(ssid, passphrase)
 
     # Restart wifi-monitor to reload config.yaml with new values
     result = subprocess.run(
