@@ -495,13 +495,17 @@ def mounted(window, tmp_path, monkeypatch):
     return path
 
 
-def test_mode_lock_at_deadline_retries(window, mounted, monkeypatch):
+@pytest.mark.parametrize('between_mounts', [False, True])
+def test_mode_lock_at_deadline_retries(window, mounted, monkeypatch, between_mounts):
     window.preserve()
     monkeypatch.setattr('time.time', lambda: NOW + 500)
     directory = os.open(config.GADGET_DIR, os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
-        window.collect()
+        with monkeypatch.context() as transition:
+            if between_mounts:
+                transition.setattr(os.path, 'ismount', lambda path: False)
+            window.collect()
         assert window.latest()['state'] == 'collecting'
     finally:
         os.close(directory)

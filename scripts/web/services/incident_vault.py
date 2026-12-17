@@ -104,8 +104,12 @@ def _session(create=False):
 def _guard_mounts(stack, paths):
     # lock_usb_mode takes the exclusive lock before disconnecting the gadget.
     if any(name.startswith(('present/', 'edit/')) for name in paths):
-        fd = files._directory(stack, config.GADGET_DIR)
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        guard_recording_mounts(stack)
+
+
+def guard_recording_mounts(stack):
+    fd = files._directory(stack, config.GADGET_DIR)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
 def _open_source(stack, name):

@@ -165,18 +165,11 @@ def _entries(fd, depth):
 
 def _candidates(row):
     zone = ZoneInfo(row['zone'])
-    sources = [('archive', Path(config.ARCHIVE_DIR))]
-    for origin, mount in zip(('present', 'edit'), recording_mounts()):
-        if os.path.ismount(mount):
-            sources.append((origin, Path(mount) / 'TeslaCam'))
     found = {}
-    for origin, root in sources:
+
+    def scan(origin, root):
         try:
             with ExitStack() as stack:
-                if origin != 'archive':
-                    vault._guard_mounts(stack, [origin + '/'])
-                    if not os.path.ismount(root.parent):
-                        continue
                 fd = files._directory(stack, root)
                 for relative in _entries(fd, 2):
                     name = origin + '/' + relative
@@ -190,7 +183,15 @@ def _candidates(row):
         except BlockingIOError:
             raise
         except OSError:
-            continue
+            return
+
+    scan('archive', Path(config.ARCHIVE_DIR))
+    # Both mount points can be absent during the same mode switch.
+    with ExitStack() as stack:
+        vault.guard_recording_mounts(stack)
+        for origin, mount in zip(('present', 'edit'), recording_mounts()):
+            if os.path.ismount(mount):
+                scan(origin, Path(mount) / 'TeslaCam')
     return found
 
 
