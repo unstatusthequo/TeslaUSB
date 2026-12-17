@@ -542,3 +542,21 @@ def test_resume_keeps_partial_if_source_changes_during_open(historical_pair, mon
     partial, = Path(checkpoint.partial).parent.joinpath('recovered').rglob('*.partial')
     assert partial.read_bytes() == pair.clip[:32]
     assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+
+def test_conflicting_destination_is_visible_after_restart(historical_pair, monkeypatch):
+    from blueprints import system_health
+
+    pair = historical_pair
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', pair.db)
+    old = _build_minimal_mp4(b'distinct')
+    assert len(old) == len(pair.clip)
+    _existing_archive(pair, old)
+    assert pair.process() == 'pending'
+    archive_queue.recover_archive_claims(pair.db)
+    health = system_health._archive_block()
+    assert health['queue_depth'] == 2
+    assert health['dead_letter_count'] == 0
+    assert health.get('conflict_count', 0) == 1
+    assert pair.dest.read_bytes() == old
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]

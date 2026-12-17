@@ -471,7 +471,19 @@ def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
         conn.close()
 
 
-def release_mount_claim(row: dict, *, db_path: str) -> None:
+def _record_review(conn, pair, reason):
+    first, second = sorted(pair, key=lambda job: job['source_path'])
+    conn.execute("""
+        INSERT INTO archive_reviews(first_id, second_id, first_path, second_path, reason)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(first_path, second_path) DO UPDATE SET
+            first_id=excluded.first_id, second_id=excluded.second_id,
+            reason=excluded.reason, token=excluded.token
+        WHERE (first_id,second_id,reason) != (excluded.first_id,excluded.second_id,excluded.reason)
+    """, (first['id'], second['id'], first['source_path'], second['source_path'], reason))
+
+
+def release_mount_claim(row: dict, *, db_path: str, peer=None, reason=None) -> None:
     """Defer this claim without releasing another reader's newer claim."""
     identity = row['id'], row['source_path'], row['claimed_by'], row['claimed_at']
     with _atomic_archive_op(db_path) as conn:
@@ -481,6 +493,8 @@ def release_mount_claim(row: dict, *, db_path: str) -> None:
                AND status='claimed'
         """, identity).rowcount
         if released:
+            if reason and peer:
+                _record_review(conn, (row, peer), reason)
             conn.execute("""
                 UPDATE pipeline_queue SET status='pending', claimed_by=NULL, claimed_at=NULL
                  WHERE legacy_id=? AND source_path=? AND (claimed_by IS NULL OR claimed_by IS ?)
@@ -561,7 +575,13 @@ def complete_mount_pair(pair: tuple[dict, dict], dest_path: str,
              WHERE legacy_table='archive_queue' AND stage='archive_pending'
                AND source_path IN (?, ?)
         """, completed)
+        if not finish_peer and peer['status'] == 'pending':
+            _record_review(conn, pair, 'The verified archive differs from the other queued version.')
         if finish_peer:
+            conn.execute(
+                'DELETE FROM archive_reviews WHERE first_path=? AND second_path=?',
+                _conflict_key(pair),
+            )
             conn.execute(
                 'DELETE FROM archive_mount_conflicts WHERE first_path=? AND second_path=?',
                 _conflict_key(pair),
