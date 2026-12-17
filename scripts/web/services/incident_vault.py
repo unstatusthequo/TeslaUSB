@@ -64,10 +64,11 @@ def _space():
                 available_bytes=max(0, available))
 
 
-def _check_root():
+def _check_root(root=None):
     if os.geteuid() != _OWNER:
         raise PermissionError('use an authenticated administrator shell')
-    root = file_safety.VAULT
+    if root is None:
+        root = file_safety.VAULT
     for tree in (config.ARCHIVE_DIR, config.MNT_DIR, config.RO_MNT_DIR, config.GADGET_DIR):
         other = Path(tree).resolve()
         if root == other or root in other.parents or other in root.parents:
@@ -495,6 +496,20 @@ def lock(key, paths):
         data, preview = _preview(paths, key[:16], pins, lifetime)
         if data['id'] != key or not preview['fits']:
             raise ValueError('selection changed or insufficient space')
+        saved = _signed_record(directory, 'json', data, data['public_key'])
+        return _run(directory, saved, pins)
+
+
+def protect_clip(name, remember):
+    """Persist the request binding before publishing any part of the selection."""
+    with _session(create=True) as directory, ExitStack() as lifetime:
+        pins = {}
+        data, preview = _preview([name], secrets.token_hex(8), pins, lifetime)
+        if len(data['items']) != 1 or data['items'][0]['playback'] != 'recognized':
+            raise ValueError('waiting for a closed video')
+        if not preview['fits']:
+            raise OSError('vault full')
+        remember(data['id'])
         saved = _signed_record(directory, 'json', data, data['public_key'])
         return _run(directory, saved, pins)
 

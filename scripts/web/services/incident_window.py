@@ -1,0 +1,266 @@
+"""Durable, local incident requests. Only the collector accesses recordings."""
+
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import config
+from services import archive_versions as files, file_safety, incident_evidence, incident_vault as vault
+from services.archive_queue import recording_mounts
+
+_WAKE = threading.Event()
+_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
+_SEGMENT = 60
+
+
+@contextmanager
+def _database(create=False):
+    root = file_safety.incident_requests()
+    vault._check_root(root)
+    path = root / 'requests.db'
+    if create:
+        if vault._free() < 1024 * 1024:
+            raise OSError('recording reserve reached')
+        root.mkdir(mode=0o700, exist_ok=True)
+        vault._check_root(root)
+        with ExitStack() as stack:
+            os.fsync(files._directory(stack, root.parent))
+    with closing(sqlite3.connect(path.as_uri() + ('?mode=rwc' if create else '?mode=rw'),
+                                 uri=True, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA synchronous=EXTRA')
+        if create:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS requests (
+                    id INTEGER PRIMARY KEY, start INTEGER, end INTEGER, zone TEXT,
+                    angles TEXT, taps INTEGER DEFAULT 1, state TEXT DEFAULT 'received',
+                    missing TEXT DEFAULT '[]', problem TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS clips (
+                    request INTEGER, stamp INTEGER, angle TEXT, vault_id TEXT, sealed INTEGER,
+                    PRIMARY KEY(request, stamp, angle)
+                );
+                CREATE TABLE IF NOT EXISTS access (id INTEGER PRIMARY KEY, digest BLOB);
+            """)
+            with ExitStack() as stack:
+                os.fsync(files._directory(stack, root))
+        yield db
+
+
+def web_token():
+    vault.public_key()
+    token = secrets.token_hex(32)
+    with _database(create=True) as db:
+        db.execute('INSERT OR REPLACE INTO access VALUES (1, ?)',
+                   (hashlib.sha256(token.encode()).digest(),))
+    return {'token': token}
+
+
+def authorized(token):
+    if len(token) != 64 or not file_safety.incident_requests().exists():
+        return False
+    with _database() as db:
+        saved = db.execute('SELECT digest FROM access WHERE id=1').fetchone()
+        return saved is not None and secrets.compare_digest(
+            saved['digest'], hashlib.sha256(token.encode()).digest())
+
+
+def _report(db, row):
+    if row is None:
+        return None
+    result = dict(row)
+    result['missing'] = json.loads(row['missing'])
+    result['angles'] = row['angles'].split(',')
+    result['ids'] = [r[0] for r in db.execute(
+        'SELECT vault_id FROM clips WHERE request=? AND sealed ORDER BY stamp, angle', (row['id'],))]
+    return result
+
+
+def latest():
+    with _database() as db:
+        db.execute('BEGIN')
+        return _report(db, db.execute('SELECT * FROM requests ORDER BY id DESC LIMIT 1').fetchone())
+
+
+def preserve():
+    now = int(time.time())
+    settings = config.config.get('incident', {})
+    before = settings.get('before_seconds', 120)
+    after = settings.get('after_seconds', 60)
+    if any(type(v) is not int or not 0 <= v <= 900 for v in (before, after)) or not before + after:
+        raise ValueError('set a nonempty incident window of 0 to 900 seconds on each side')
+    zone = settings.get('timezone', 'UTC')
+    try:
+        ZoneInfo(zone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError('unknown camera timezone') from exc
+    angles = settings.get('expected_cameras', list(config.CAMERA_ANGLES[:4]))
+    if not isinstance(angles, list) or not angles or not set(angles) <= set(config.CAMERA_ANGLES):
+        raise ValueError('invalid expected cameras')
+    start, end = now - before, now + after
+    with _database(create=True) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        active = db.execute("""
+            SELECT id FROM requests WHERE state IN ('received','collecting')
+            AND start <= ? AND end >= ? AND zone=? ORDER BY id DESC LIMIT 1
+        """, (end, start, zone)).fetchone()
+        if active:
+            key = active['id']
+            db.execute("""UPDATE requests SET start=min(start, ?), end=max(end, ?),
+                          taps=taps+1 WHERE id=?""", (start, end, key))
+        else:
+            key = db.execute('INSERT INTO requests(start,end,zone,angles) VALUES (?,?,?,?)',
+                             (start, end, zone, ','.join(angles))).lastrowid
+        report = _report(db, db.execute('SELECT * FROM requests WHERE id=?', (key,)).fetchone())
+    _WAKE.set()
+    return report
+
+
+def _entries(fd, depth):
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.name.startswith('.'):
+                continue
+            if entry.is_file(follow_symlinks=False):
+                if entry.name.lower().endswith('.mp4'):
+                    yield entry.name
+            elif depth and entry.is_dir(follow_symlinks=False):
+                with ExitStack() as stack:
+                    child = files._directory(stack, entry.name, fd)
+                    if files._mount_id(child) == files._mount_id(fd):
+                        for name in _entries(child, depth - 1):
+                            yield entry.name + '/' + name
+
+
+def _candidates(row):
+    zone = ZoneInfo(row['zone'])
+    sources = [('archive', Path(config.ARCHIVE_DIR))]
+    for origin, mount in zip(('present', 'edit'), recording_mounts()):
+        if os.path.ismount(mount):
+            sources.append((origin, Path(mount) / 'TeslaCam'))
+    found = {}
+    for origin, root in sources:
+        try:
+            with ExitStack() as stack:
+                if origin != 'archive':
+                    vault._guard_mounts(stack, [origin + '/'])
+                    if not os.path.ismount(root.parent):
+                        continue
+                fd = files._directory(stack, root)
+                for relative in _entries(fd, 2):
+                    name = origin + '/' + relative
+                    info = incident_evidence.source(name, config.CAMERA_ANGLES)
+                    if not info['angle'] or not info['filename_time']:
+                        continue
+                    local = datetime.fromisoformat(info['filename_time'])
+                    stamp = int(local.replace(tzinfo=zone).timestamp())
+                    if row['start'] - _SEGMENT < stamp < row['end']:
+                        found.setdefault((stamp, info['angle']), []).append(name)
+        except OSError:
+            continue
+    return found
+
+
+def _gaps(row, angles, sealed):
+    missing = []
+    for angle in sorted(angles):
+        cursor = row['start']
+        for stamp in sorted(t for t, a in sealed if a == angle):
+            if stamp > cursor:
+                missing.append(dict(angle=angle, start=cursor, end=stamp))
+            cursor = max(cursor, stamp + _SEGMENT)
+        if cursor < row['end']:
+            missing.append(dict(angle=angle, start=cursor, end=row['end']))
+    return missing
+
+
+def _protect(db, request, slot, prior, names, final):
+    bound = False
+
+    def remember(key):
+        nonlocal bound
+        bound = True
+        db.execute('INSERT OR REPLACE INTO clips VALUES (?,?,?,?,0)', (request, *slot, key))
+
+    if prior:
+        key = prior['vault_id']
+        if prior['sealed']:
+            return not final or vault.status(key)['state'] == 'protected'
+        if vault._present(file_safety.VAULT / (key + '.json')):
+            return vault.resume(key)['state'] == 'protected'
+    for name in names:
+        try:
+            return vault.protect_clip(name, remember)['state'] == 'protected'
+        except (ValueError, OSError):
+            if bound:
+                raise
+    return False
+
+
+def _collect(db, row):
+    request = row['id']
+    db.execute("UPDATE requests SET state='collecting' WHERE id=? AND state='received'", (request,))
+    clips = {(c['stamp'], c['angle']): c for c in db.execute(
+        'SELECT * FROM clips WHERE request=?', (request,))}
+    found = _candidates(row)
+    slots = clips.keys() | found.keys()
+    sealed = set()
+    settle = max(config.ARCHIVE_QUEUE_STABLE_WRITE_AGE_SECONDS,
+                 config.ARCHIVE_QUEUE_RECENT_CLIPS_STABLE_WRITE_AGE_SECONDS)
+    final = time.time() >= row['end'] + _SEGMENT + settle + 120
+    for slot in sorted(slots):
+        prior = clips.get(slot)
+        try:
+            protected = _protect(db, request, slot, prior, found.get(slot, []), final)
+        except (OSError, ValueError, KeyError, TypeError):
+            protected = False
+        if protected:
+            sealed.add(slot)
+        if protected != bool(prior and prior['sealed']):
+            db.execute('UPDATE clips SET sealed=? WHERE request=? AND stamp=? AND angle=?',
+                       (protected, request, *slot))
+
+    angles = set(row['angles'].split(',')) | {a for _, a in slots}
+    missing = _gaps(row, angles, sealed)
+    problem = ''
+    state = 'collecting'
+    if final:
+        if missing or slots - sealed:
+            state = 'partial' if sealed else 'failed'
+            problem = 'Missing, overwritten or unclosed footage. Check clock, mounts, key and vault space.'
+        else:
+            state = 'protected'
+    # A tap during a copy invalidates this scan's coverage decision.
+    db.execute("""UPDATE requests SET state=?, missing=?, problem=?, angles=?
+                  WHERE id=? AND taps=?""",
+               (state, json.dumps(missing), problem, ','.join(sorted(angles)), request, row['taps']))
+
+
+def collect():
+    if not file_safety.incident_requests().exists():
+        return
+    with _database() as db, ExitStack() as stack:
+        directory = files._directory(stack, file_safety.incident_requests())
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for row in db.execute("SELECT * FROM requests WHERE state IN ('received','collecting')").fetchall():
+            _collect(db, row)
+
+
+def run():
+    while True:
+        _WAKE.clear()
+        try:
+            collect()
+        except _ERRORS:
+            logging.exception('Incident collection interrupted, will retry')
+        _WAKE.wait(15)

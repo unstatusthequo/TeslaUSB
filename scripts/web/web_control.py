@@ -9,6 +9,7 @@ Organized using blueprints for better maintainability.
 import logging
 import signal
 import sys
+import threading
 
 from flask import Flask
 import os
@@ -479,7 +480,6 @@ if __name__ == "__main__":
     # Read more in
     # ``services.pipeline_queue_service.backfill_legacy_queues``.
     try:
-        import threading
         _backfill_logger = logging.getLogger('teslausb.pipeline_backfill')
 
         def _run_pipeline_backfill():
@@ -513,6 +513,12 @@ if __name__ == "__main__":
         media_health.start()
     except Exception as exc:
         print(f"Warning: storage monitoring unavailable: {exc}")
+
+    try:
+        from services import incident_window
+        threading.Thread(target=incident_window.run, name='incident-window', daemon=True).start()
+    except Exception as exc:
+        print(f"Warning: incident collection unavailable: {exc}")
 
     signal.signal(signal.SIGTERM, _stop_web)
 

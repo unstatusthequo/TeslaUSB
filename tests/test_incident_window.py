@@ -1,0 +1,306 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+
+import pytest
+
+import config
+import incident
+from services import file_safety, incident_vault as vault
+
+NOW = 1700000040
+ANGLES = ('front', 'back', 'left_repeater', 'right_repeater')
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    root = tmp_path / 'archive'
+    root.mkdir()
+    monkeypatch.setattr(config, 'ARCHIVE_DIR', str(root))
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(vault, '_OWNER', os.geteuid())
+    monkeypatch.setattr(vault, '_floor', lambda: 1)
+    monkeypatch.setitem(config.config, 'incident', dict(before_seconds=60, after_seconds=60))
+    vault.init_key()
+    return root
+
+
+def clip(root, offset, angle, folder='RecentClips'):
+    stamp = datetime.fromtimestamp(NOW + offset, timezone.utc).strftime('%Y-%m-%d_%H-%M-%S')
+    path = root / folder / f'{stamp}-{angle}.mp4'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'\x00\x00\x00\x10ftypisom0000\x00\x00\x00\x08moov\x00\x00\x00\x0cmdatdata')
+    os.utime(path, (1000, 1000))
+    return path
+
+
+def test_preserve(archive, monkeypatch, capsys):
+    monkeypatch.setattr('time.time', lambda: NOW)
+    assert incident.main(['preserve']) == 0
+    received = json.loads(capsys.readouterr().out)
+    assert received['state'] == 'received'
+    from services import incident_window as window
+    assert window.latest() == received
+    assert (received['start'], received['end']) == (NOW - 60, NOW + 60)
+    for angle in ANGLES:
+        for offset in (-120, -60, 0, 60):
+            clip(archive, offset, angle)
+    window.collect()
+    assert window.latest()['state'] == 'collecting'
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    report = window.latest()
+    assert report['state'] == 'protected'
+    assert not report['missing']
+    assert len(report['ids']) == 8
+    for key in report['ids']:
+        saved = vault.status(key)
+        assert saved['state'] == 'protected' and saved['evidence']['head']
+    assert len(list(archive.rglob('*.mp4'))) == 16
+
+
+@pytest.fixture
+def window(archive, monkeypatch):
+    from services import incident_window
+    monkeypatch.setattr('time.time', lambda: NOW)
+    config.config['incident']['expected_cameras'] = ['front']
+    config.config['incident']['after_seconds'] = 0
+    return incident_window
+
+
+@pytest.mark.parametrize('cut', ['intent', '.json', '.clip', '.protected'])
+def test_power_cut(window, archive, monkeypatch, cut):
+    path = clip(archive, -60, 'front')
+    original = path.read_bytes()
+    window.preserve()
+    link = os.link
+
+    def interrupt(src, dst, **kwargs):
+        if cut == 'intent':
+            raise SystemExit
+        link(src, dst, **kwargs)
+        if dst.endswith(cut):
+            raise SystemExit
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'link', interrupt)
+        with pytest.raises(SystemExit):
+            window.collect()
+    assert window.latest()['state'] == 'collecting'
+    if cut in ('.clip', '.protected'):
+        path.unlink()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    window.collect()
+    report = window.latest()
+    assert report['state'] == 'protected'
+    assert report['ids'] == vault.inventory()['ids']
+    payload, = file_safety.VAULT.glob('*.clip')
+    assert payload.read_bytes() == original
+
+
+def test_concurrent_taps_and_tap_during_copy(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        replies = list(pool.map(lambda _: window.preserve(), range(8)))
+    assert {r['id'] for r in replies} == {1}
+    copy = vault._copy
+
+    def tap(*args):
+        monkeypatch.setattr('time.time', lambda: NOW + 60)
+        assert window.preserve()['taps'] == 9
+        copy(*args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(vault, '_copy', tap)
+        window.collect()
+    assert window.latest()['end'] == NOW + 60
+    clip(archive, 0, 'front')
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert len(list(file_safety.VAULT.glob('*.clip'))) == 2
+
+
+def test_active_truncated_and_late_close(window, archive, monkeypatch):
+    path = clip(archive, -60, 'front')
+    path.touch()
+    window.preserve()
+    window.collect()
+    assert not vault.inventory()['ids']
+    path.write_bytes(path.read_bytes()[:-1])
+    os.utime(path, (1000, 1000))
+    window.collect()
+    assert not vault.inventory()['ids']
+    clip(archive, -60, 'front')
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+
+
+def test_missing_window_and_angle_after_rotation(window, archive, monkeypatch):
+    config.config['incident'].update(before_seconds=120, expected_cameras=['front', 'back'])
+    clip(archive, -120, 'front', 'SavedClips/event')
+    clip(archive, -120, 'front')
+    rotating = clip(archive, -60, 'right_pillar')
+    rotating.touch()
+    window.preserve()
+    window.collect()
+    rotating.unlink()
+    monkeypatch.setattr('time.time', lambda: NOW + 600)
+    window.collect()
+    result = window.latest()
+    assert result['state'] == 'partial'
+    assert len(result['ids']) == 1
+    assert result['missing'] == [
+        dict(angle='back', start=NOW - 120, end=NOW),
+        dict(angle='front', start=NOW - 60, end=NOW),
+        dict(angle='right_pillar', start=NOW - 120, end=NOW),
+    ]
+
+
+def test_without_originals(window, monkeypatch):
+    window.preserve()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert window.latest()['missing'] == [dict(angle='front', start=NOW - 60, end=NOW)]
+
+
+def test_recording_reserve(window, archive, monkeypatch):
+    path = clip(archive, -60, 'front')
+    window.preserve()
+    monkeypatch.setattr(vault, '_free', lambda: 0)
+    with pytest.raises(OSError):
+        window.preserve()
+    assert window.latest()['taps'] == 1
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert path.exists() and not vault.inventory()['ids']
+
+
+def test_no_false_protection_if_vault_damaged(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    window.preserve()
+    window.collect()
+    payload, = file_safety.VAULT.glob('*.clip')
+    payload.write_bytes(b'changed')
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert payload.read_bytes() == b'changed'
+    assert len(vault.inventory()['ids']) == 1
+
+
+def test_mounted_sources_only(window, archive, tmp_path, monkeypatch):
+    root = tmp_path / 'present'
+    path = clip(root / 'TeslaCam', -60, 'front')
+    monkeypatch.setattr(window, 'recording_mounts', lambda: (str(root), str(tmp_path / 'edit')))
+    monkeypatch.setattr(vault, 'recording_mounts', window.recording_mounts)
+    (archive / 'RecentClips').symlink_to(path.parent)
+    window.preserve()
+    window.collect()
+    assert not vault.inventory()['ids']
+    monkeypatch.setattr(os.path, 'ismount', lambda p: str(p) == str(root))
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    key, = window.latest()['ids']
+    assert vault.status(key)['selection'] == ['present/RecentClips/' + path.name]
+
+
+@pytest.mark.parametrize('seconds', [-1, 901, False, '60', 0])
+def test_invalid_window(window, seconds):
+    config.config['incident']['before_seconds'] = seconds
+    with pytest.raises(ValueError):
+        window.preserve()
+    assert not file_safety.incident_requests().exists()
+
+
+def test_restart_after_process_exit(window, archive, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    path = clip(archive, -60, 'front')
+    window.preserve()
+    script = """
+import os, sys
+from pathlib import Path
+import config
+from services import file_safety, incident_vault as vault, incident_window
+config.ARCHIVE_DIR = sys.argv[1]
+file_safety.VAULT = Path(sys.argv[2])
+vault._OWNER = os.geteuid()
+vault._floor = lambda: 1
+link = os.link
+def cut(src, dst, **kwargs):
+    link(src, dst, **kwargs)
+    if dst.endswith('.clip'):
+        os._exit(42)
+os.link = cut
+incident_window.collect()
+"""
+    child = subprocess.run([sys.executable, '-c', script, archive, file_safety.VAULT],
+                           cwd=Path(incident.__file__).parent, timeout=15)
+    assert child.returncode == 42
+    path.unlink()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert len(vault.inventory()['ids']) == 1
+
+
+def test_collector_cannot_relock_released_selection(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    window.preserve()
+    window.collect()
+    key, = window.latest()['ids']
+    vault.release(key, confirm=key)
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'failed'
+    assert vault.inventory()['ids'] == [key]
+    assert not list(file_safety.VAULT.glob('*.clip'))
+
+
+def test_failed_copy_retries_same_admission(window, archive, monkeypatch):
+    source = clip(archive, -60, 'front')
+    window.preserve()
+    with monkeypatch.context() as fault:
+        def fail(*args):
+            raise OSError('short write')
+
+        fault.setattr(vault, '_copy', fail)
+        window.collect()
+    key, = vault.inventory()['ids']
+    assert vault.status(key)['state'] == 'failed'
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['ids'] == [key] and window.latest()['state'] == 'protected'
+    payload, = file_safety.VAULT.glob('*.clip')
+    assert payload.read_bytes() == source.read_bytes()
+
+
+def test_private_request_store(window, tmp_path):
+    root = file_safety.incident_requests()
+    root.symlink_to(tmp_path)
+    with pytest.raises(OSError):
+        window.preserve()
+    root.unlink()
+    window.preserve()
+    assert not file_safety.safe_rmtree(str(root))
+    assert not file_safety.safe_remove(str(root / 'requests.db'))
+    assert window.latest()['state'] == 'received'
+
+
+def test_timezone_and_optional_angles(window, archive, monkeypatch):
+    config.config['incident']['timezone'] = 'America/New_York'
+    for angle in config.CAMERA_ANGLES:
+        clip(archive, -60 - 5 * 3600, angle)
+    window.preserve()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert len(window.latest()['ids']) == 6
