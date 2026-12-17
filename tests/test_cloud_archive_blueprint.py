@@ -147,6 +147,69 @@ def test_config_rewrite_cannot_turn_ambiguous_policy_into_opt_out(cloud_page, mo
     assert not archive_watchdog._resolve_delete_unsynced()
 
 
+def _assert_cleanup_keeps_clip(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from services import archive_watchdog as watchdog
+    from services.mapping_service import _init_db
+
+    db = str(tmp_path / "geodata.db")
+    _init_db(db).close()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    clip = archive / "old.mp4"
+    clip.write_bytes(b"only local copy")
+    os.utime(clip, (1000, 1000))
+    monkeypatch.setattr("config.CLOUD_ARCHIVE_DB_PATH", str(tmp_path / "missing.db"))
+    monkeypatch.setattr(watchdog, "_resolve_free_space_target_pct", lambda: 10)
+    monkeypatch.setattr(watchdog, "_safe_disk_usage", lambda _: SimpleNamespace(total=1000, free=0))
+    age = watchdog._run_retention_prune(str(archive), db, 30)
+    capacity = watchdog._run_capacity_prune(str(archive), db)
+    assert clip.read_bytes() == b"only local copy"
+    assert age["kept_unsynced_count"] == capacity["capacity_kept_unsynced_count"] == 1
+
+
+@pytest.mark.parametrize("duplicate", ["provider: ''", "delete_unsynced: false, delete_unsynced: true"])
+def test_sync_toggle_cannot_silently_resolve_duplicate_keys(cloud_page, tmp_path, monkeypatch, duplicate):
+    client, settings, _ = cloud_page
+    original = "cloud_archive: {provider: dropbox, " + duplicate + "}"
+    settings.write_text(original)
+    response = client.post("/cloud/api/toggle_sync", json={"enabled": False})
+    assert not response.get_json()["success"]
+    assert settings.read_text() == original
+    _assert_cleanup_keeps_clip(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("change", ["provider", "credentials"])
+def test_opt_out_rechecks_connection_at_save(cloud_page, base_form, tmp_path, monkeypatch, change):
+    from blueprints import cloud_archive as page
+    from helpers.config_updater import update_config_yaml
+
+    client, settings, credentials = cloud_page
+    credentials.touch()
+    assert 'name="retention_provider" value="dropbox"' in client.get("/cloud/").get_data(as_text=True)
+    save = page._update_config_yaml
+
+    def change_before_commit(*args, **kwargs):
+        if change == "provider":
+            update_config_yaml({"cloud_archive.provider": "onedrive", "cloud_archive.delete_unsynced": False})
+        else:
+            credentials.unlink()
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(page, "_update_config_yaml", change_before_commit)
+    form = dict(base_form, retention_provider="dropbox")
+    assert client.post("/cloud/settings", data=form).status_code == 302
+    saved = yaml.safe_load(settings.read_text())["cloud_archive"]
+    if change == "provider":
+        assert saved["provider"] == "onedrive"
+        assert saved["delete_unsynced"] is False
+    else:
+        assert not credentials.exists()
+        assert saved["delete_unsynced"] is None
+    _assert_cleanup_keeps_clip(tmp_path, monkeypatch)
+
+
 @pytest.mark.parametrize("updated,keep", [
     ("cloud_archive: {provider: '', delete_unsynced: null}", False),
     ("cloud_archive: {provider: '', delete_unsynced: false}", True),
