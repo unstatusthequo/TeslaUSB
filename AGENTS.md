@@ -25,16 +25,29 @@ Use Claude Opus 5.5 Medium through CLIProxyAPI when reviewers disagree or a
 high-risk change warrants a second opinion, especially if it could lose
 footage or prevent boot. Skip this extra review for routine changes.
 
-Use the configured local CLIProxyAPI client. Send `POST /v1/messages` with
-`model` set to `claude-opus-5-5`, `thinking.type` to `adaptive`, and
-`output_config.effort` to `medium`. The proxy forwards prompts to a hosted model.
+On the project Mac mini, send Claude reviews only through
+`~/.local/bin/teslausb-review high-risk` for high-risk work or
+`~/.local/bin/teslausb-review disagreement` for disagreement alone.
+Pipe one sanitized review request on standard input. The helper uses
+`claude-opus-5-5` with adaptive thinking and medium effort. It runs one
+review at a time on this Mac and checks quota before and after each call.
+
+Above 40% remaining in every applicable window, either category may proceed.
+At 25% through 40%, report the warning and reserve Claude for high-risk work.
+Below 25%, or if quota is stale or unknown, skip Claude. Never bypass the
+helper, retry a failed call, or split a request to evade its limits.
+
+If the helper is missing, busy, or declines the request, or Claude returns
+no complete verdict, use an independent Codex reviewer. Report warnings and
+fallbacks. Keep all required checks and hold the merge if a required review
+is unavailable. A failed post-check does not justify repeating a review.
+
+The proxy forwards prompts to a hosted model.
 Share only the relevant, authorized diff and context. Exclude credentials,
 personal configuration, vehicle data, and footage.
 
 Ask for specific failure cases and tests. Resolve disagreements against the
-code and test results. Record any remaining risks in the PR. If the proxy or
-model is unavailable, report that and still complete any required independent
-review through another reviewer.
+code and test results. Record any remaining risks in the PR.
 
 ## Choose the workflow
 
