@@ -1499,6 +1499,8 @@ def test_bad_credentials_do_not_disable_protection(cloud_cleanup, monkeypatch, f
     "cloud_archive: {provider: simulated, delete_unsynced: on}",
     "cloud_archive: {provider: simulated, provider: ''}",
     "cloud_archive: {provider: simulated, delete_unsynced: false, delete_unsynced: true}",
+    "cloud_archive: {<<: {provider: simulated, delete_unsynced: on}}",
+    "cloud_archive: {provider: simulated, <<: {delete_unsynced: false, delete_unsynced: true}}",
 ])
 def test_uncertain_settings_keep_clip(cloud_cleanup, yaml_text):
     run, settings, _, clip = cloud_cleanup
@@ -1538,6 +1540,23 @@ def test_protection_can_start_mid_pass(cloud_cleanup, monkeypatch, initial, chan
     monkeypatch.setattr(archive_watchdog, "_yield_retention_lock", change_settings)
     assert run() == 1
     assert clip.exists() != other.exists()
+
+
+def test_cloud_opt_out_still_protects_disputed_clip(cloud_cleanup, db):
+    run, settings, _, other = cloud_cleanup
+    relative = "SavedClips/event/front.mp4"
+    disputed = Path(_make_archive_mp4(other.parent, relative, mtime=12345))
+    digest = sha256(disputed.read_bytes()).digest()
+    with sqlite3.connect(db) as conn:
+        conn.execute("""
+            INSERT INTO archive_decisions(revision, relative, action, manifest)
+            VALUES ('pending', ?, 'preserve', '{}')
+        """, (relative,))
+    assert run() == 0
+    settings.write_text("cloud_archive: {provider: simulated, delete_unsynced: true}")
+    assert run() == 1
+    assert not other.exists()
+    assert sha256(disputed.read_bytes()).digest() == digest
 
 
 def test_auto_requires_current_clip_proof_after_reconnect(cloud_cleanup):
