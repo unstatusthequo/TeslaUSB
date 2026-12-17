@@ -10,6 +10,8 @@
 
 - [#15](https://github.com/unstatusthequo/TeslaUSB/issues/15) adds signed ZIP exports of protected videos, a camera gap report, and an offline checker. Event metadata, location, and telemetry each require a separate flag. Original videos can still contain embedded data.
 
+- [#16](https://github.com/unstatusthequo/TeslaUSB/issues/16) adds an optional [off-device retention command](docs/INCIDENT_RETENTION.md) for signed exports. Preview runs offline. A confirmed upload can create a paid S3 compliance lock. The command checks the exact version, retention and restored bytes before reporting it as immutable.
+
 ### Power loss recovery
 
 - [#42](https://github.com/unstatusthequo/TeslaUSB/issues/42) keeps unreadable cloud tracking data in place, retries interrupted uploads without resetting their counts and includes committed WAL data in migration and clock repair backups. Geodata changes and their schema version commit together.

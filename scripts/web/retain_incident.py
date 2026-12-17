@@ -1,0 +1,234 @@
+"""Preview, retain or restore one signed incident ZIP on the owner's computer."""
+
+import argparse
+import base64
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import time
+
+import verify_incident
+from services.incident_evidence import encode
+
+UTC = timezone.utc
+STAMP = '%Y-%m-%dT%H:%M:%SZ'
+MAX_BYTES = 5 * 1024**3
+
+
+@dataclass(frozen=True)
+class Copy:
+    bucket: str
+    owner: str
+    region: str
+    until: datetime
+    sha256: str
+    public_key: str
+
+    @property
+    def key(self):
+        return f'teslausb/incidents/{self.sha256}.zip'
+
+    @property
+    def destination(self):
+        return dict(Bucket=self.bucket, ExpectedBucketOwner=self.owner)
+
+    @property
+    def checksum(self):
+        return base64.b64encode(bytes.fromhex(self.sha256)).decode()
+
+    def identity(self):
+        return dict(bucket=self.bucket, owner=self.owner, region=self.region, key=self.key,
+                    until=self.until.strftime(STAMP), sha256=self.sha256, public_key=self.public_key)
+
+    def verify(self, stream):
+        result = verify_incident.verify(stream, self.public_key)
+        if result['artifact_sha256'] != self.sha256:
+            raise ValueError('ZIP differs from the saved export digest')
+        manifest = result['manifest']
+        return dict(id=manifest['id'], previous=manifest['previous'],
+                    bytes=os.fstat(stream.fileno()).st_size, **self.identity())
+
+
+@contextmanager
+def _client(region):
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    try:
+        session = boto3.Session()
+        if region not in session.get_available_regions('s3'):
+            raise ValueError('use a standard AWS region')
+        config = Config(ignore_configured_endpoint_urls=True, retries={'total_max_attempts': 1})
+        with closing(session.client('s3', region_name=region, config=config)) as client:
+            yield client
+    except (BotoCoreError, ClientError) as error:
+        raise OSError('AWS request failed') from error
+
+
+def _transfer(source, target, length):
+    if type(length) is not int or not 0 < length <= MAX_BYTES:
+        raise ValueError('invalid ZIP length')
+    while length:
+        chunk = source.read(min(length, verify_incident.CHUNK))
+        if not chunk:
+            raise ValueError('short ZIP')
+        target.write(chunk)
+        length -= len(chunk)
+    if source.read(1):
+        raise ValueError('unexpected trailing data')
+    target.flush()
+    target.seek(0)
+
+
+def _preview(copy, stream):
+    plan = copy.verify(stream)
+    plan.update(status='preview', mode='COMPLIANCE',
+                control='The listed AWS account controls access. Even root cannot delete this '
+                        'version or shorten its lock before the UTC deadline. New versions and '
+                        'delete markers can hide it. Expiry does not delete it.',
+                cost='AWS charges for storage through expiry and until removal, requests, '
+                     'and applicable data transfer. Budget for a full upload and download. '
+                     'Check https://aws.amazon.com/s3/pricing/ for your region.',
+                privacy='The ZIP is unencrypted and may include location and telemetry.')
+    plan['confirm'] = hashlib.sha256(encode(plan)).hexdigest()
+    days = (copy.until - datetime.now(UTC)).total_seconds() / 86400
+    plan['days_remaining'] = round(days, 4)
+    plan['storage_gib_days_to_expiry'] = round(days * plan['bytes'] / 1024**3, 6)
+    return plan
+
+
+def _retain(client, copy, stream):
+    bucket = client.head_bucket(**copy.destination)
+    if bucket.get('BucketRegion') != copy.region:
+        raise ValueError('bucket region differs from preview')
+    listing = client.list_object_versions(**copy.destination, Prefix=copy.key, MaxKeys=2)
+    versions = listing.get('Versions', [])
+    if (listing.get('IsTruncated') is not False or listing.get('Name') != copy.bucket
+            or listing.get('Prefix') != copy.key or listing.get('DeleteMarkers') or len(versions) > 1):
+        raise ValueError('ambiguous version history')
+    if versions:
+        if versions[0].get('Key') != copy.key:
+            raise ValueError('unexpected object')
+        return versions[0].get('VersionId')
+
+    if copy.until <= datetime.now(UTC):
+        raise ValueError('retention deadline has passed')
+    stream.seek(0)
+    response = client.put_object(**copy.destination, Key=copy.key, Body=stream, IfNoneMatch='*',
+                                 ChecksumAlgorithm='SHA256', ChecksumSHA256=copy.checksum,
+                                 ObjectLockMode='COMPLIANCE',
+                                 ObjectLockRetainUntilDate=copy.until)
+    return response.get('VersionId')
+
+
+def _read_back(client, copy, version, stream):
+    if not isinstance(version, str) or not version.strip() or version == 'null':
+        raise ValueError('missing version')
+    started = time.monotonic()
+    response = client.get_object(**copy.destination, Key=copy.key, VersionId=version, ChecksumMode='ENABLED')
+    with closing(response['Body']) as body:
+        if response.get('VersionId') != version or response.get('ChecksumSHA256') != copy.checksum:
+            raise ValueError('version or checksum mismatch')
+        _transfer(body, stream, response.get('ContentLength'))
+    receipt = copy.verify(stream)
+    mode = response.get('ObjectLockMode')
+    deadline = response.get('ObjectLockRetainUntilDate')
+    date = response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('date')
+    checked = datetime.now(UTC)
+    enforced = (mode == 'COMPLIANCE' and deadline == copy.until and copy.until > checked
+                and date and (copy.until - parsedate_to_datetime(date)).total_seconds()
+                > time.monotonic() - started)
+    return dict(receipt, version=version, status='immutable' if enforced else 'restored_only',
+                observed_mode=mode, observed_until=deadline.astimezone(UTC).strftime(STAMP) if deadline else None,
+                checked_at=checked.strftime(STAMP))
+
+
+def _store(copy, path, confirm):
+    if copy.until <= datetime.now(UTC):
+        raise ValueError('retention deadline has passed')
+    with tempfile.TemporaryFile() as snapshot:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('expected a regular ZIP')
+            _transfer(source, snapshot, info.st_size)
+        plan = _preview(copy, snapshot)
+        if confirm is None:
+            return plan
+        if confirm != plan['confirm']:
+            raise ValueError('preview no longer matches')
+        with _client(copy.region) as client:
+            version = _retain(client, copy, snapshot)
+            snapshot.seek(0)
+            snapshot.truncate()
+            receipt = _read_back(client, copy, version, snapshot)
+            if receipt['status'] != 'immutable':
+                raise ValueError('retention unverified')
+            return receipt
+
+
+def _restore(copy, path, version):
+    if os.path.lexists(path):
+        raise FileExistsError('choose a new output name')
+    with tempfile.NamedTemporaryFile(dir=path.parent) as output:
+        with _client(copy.region) as client:
+            receipt = _read_back(client, copy, version, output)
+        os.fsync(output.fileno())
+        os.link(output.name, path)
+        return receipt
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('action', choices=['store', 'restore'])
+    parser.add_argument('path', type=Path, help='signed ZIP to store or new file to restore')
+    for flag in ('bucket', 'owner', 'region', 'until', 'sha256', 'public-key'):
+        parser.add_argument('--' + flag, required=True)
+    parser.add_argument('--confirm', help='store only, digest from the offline preview')
+    parser.add_argument('--version', help='restore only, exact S3 version ID')
+    args = parser.parse_args(argv)
+    if args.action == 'restore' and (not args.version or args.confirm is not None):
+        parser.error('restore requires --version and forbids --confirm')
+    if args.action == 'store' and args.version is not None:
+        parser.error('store does not take --version')
+    if (not re.fullmatch('[0-9]{12}', args.owner)
+            or not re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', args.bucket)
+            or not re.fullmatch('[a-z0-9-]+', args.region)
+            or not re.fullmatch('[0-9a-f]{64}', args.public_key)
+            or not re.fullmatch('[0-9a-f]{64}', args.sha256)):
+        parser.error('check the AWS account, bucket, region, public key and saved SHA-256')
+    try:
+        until = datetime.strptime(args.until, STAMP).replace(tzinfo=UTC)
+        copy = Copy(args.bucket, args.owner, args.region, until, args.sha256, args.public_key)
+        if args.action == 'store':
+            result = _store(copy, args.path, args.confirm)
+        else:
+            result = _restore(copy, args.path, args.version)
+    except ImportError:
+        print('Install boto3 on the owner computer for AWS access.', file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError):
+        if args.action == 'store' and args.confirm is None:
+            print('Preview failed. Check the ZIP, digest, key, free space and future UTC deadline.',
+                  file=sys.stderr)
+        else:
+            print('Copy unverified. Keep originals. Check inputs, storage, network, credentials and '
+                  'version history before retrying. A paid lock may already exist.', file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

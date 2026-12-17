@@ -335,6 +335,10 @@ The checker reads the ZIP without extracting files. It authenticates the exact Z
 
 **After an interruption**, run `status` and compare the history with your saved checkpoint. If the head is unchanged, retry the same command. Linux discards the unnamed partial file. If the ZIP reached disk before its receipt, the retry verifies the existing package and records it only if it matches. If the head changed, check the latest numbered export receipt and digest before updating your checkpoint. Investigate unexplained differences. If an unrelated file blocks the export, preserve it separately before retrying. Each successful export with a new head creates a separate ZIP. Completed ZIPs remain after vault release and use space until you remove them. Verify your off-device copy first.
 
+### Keep an optional off-device copy
+
+On a trusted computer, [preview write-once retention and recover a signed ZIP](docs/INCIDENT_RETENTION.md). Preview runs offline. Confirming can create a paid Amazon S3 compliance lock that even the account owner cannot shorten. Save the exact version ID outside the Pi. Only a verified restore with matching retention evidence earns `immutable`. Local protection and ordinary cloud uploads carry no such guarantee.
+
 ### Incident record format
 
 Version 2 signs the selection before copying. The ID binds the preview's random prefix, public key, paths and original inventory. Each item retains its source path, size, SHA-256 and filesystem modification time (`mtime_ns`). Camera angle and filename time are unverified hints. Unknown values and the filename time zone are null. The device records request start, completion of source observation and successful preservation separately as `requested_ns`, `observed_ns` and `evidence.preserved_ns`. These are Unix nanoseconds in UTC from the system wall clock. Synchronization and uncertainty are unknown. Clock changes can reverse their order.
