@@ -456,9 +456,9 @@ def _init_db(db_path: str) -> sqlite3.Connection:
         current = 0
 
     if current < _SCHEMA_VERSION:
-        # Backup before any destructive migration (only when an existing DB
-        # is being upgraded, not on first install)
-        if current > 0:
+        # v19 to v20 only adds a defaulted column. Duplicating the database
+        # for this step can exhaust the SD reserve before the worker starts.
+        if current > 0 and (current, _SCHEMA_VERSION) != (19, 20):
             _backup_db(db_path, _SCHEMA_VERSION)
 
         # v16 -> v17 pre-script ALTER TABLE: must run BEFORE

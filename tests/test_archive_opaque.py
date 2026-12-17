@@ -406,7 +406,13 @@ def test_readback_mutation_at_yield_invalidates_progress(archive, monkeypatch):
     assert archive.scan()['enqueued'] == 1
     check = archive_versions.CopySlice.check_budget
 
+    injected = False
+
     def corrupt(policy, *args, **kwargs):
+        nonlocal injected
+        if kwargs['before'] is None:
+            return check(policy, *args, **kwargs)
+        injected = True
         with output.open('r+b') as f:
             f.write(b'!')
         policy.deadline = 0
@@ -416,6 +422,7 @@ def test_readback_mutation_at_yield_invalidates_progress(archive, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(archive_versions.CopySlice, 'check_budget', corrupt)
         assert archive.process(state=state) == 'pending'
+    assert injected
     assert archive.process(state=state) == 'pending'
     assert archive.status()['status'] != 'preserved'
 
@@ -528,7 +535,15 @@ def test_playable_retry_releases_anonymous_space_first(archive, monkeypatch):
     assert partial.closed
 
 
-def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive):
+def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive, monkeypatch):
+    import errno
+    from services import mapping_migrations
+
+    def full_card(src, dst):
+        Path(dst).write_bytes(b'partial')
+        raise OSError(errno.ENOSPC, 'no space for full database backup')
+
+    monkeypatch.setattr(mapping_migrations.shutil, 'copy2', full_card)
     source = archive.write()
     archive.scan()
     with sqlite3.connect(archive.db) as conn:
@@ -538,6 +553,7 @@ def test_upgrade_keeps_queued_jobs_and_adds_restart_guard(archive):
         _init_db(archive.db).close()
         assert archive.status()['source_path'] == str(source)
         assert archive.status()['opaque_seen'] == 0
+        assert not list(Path(archive.db).parent.glob('*.bak.*'))
     assert archive.process(True) == 'preserved'
     assert archive.status()['opaque_seen'] == 1
 
