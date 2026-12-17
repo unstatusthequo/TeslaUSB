@@ -1144,6 +1144,9 @@ class TestNoUSBGadgetCalls:
 
 
 def _make_cloud_db(tmp_path, monkeypatch):
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr("config.CLOUD_PROVIDER_CREDS_PATH", str(credentials))
     settings = tmp_path / "cloud.yaml"
     settings.write_text("cloud_archive: {provider: simulated}")
     monkeypatch.setattr("config.CONFIG_YAML", str(settings))
@@ -1155,7 +1158,7 @@ def _make_cloud_db(tmp_path, monkeypatch):
     return db_path
 
 
-def _record_synced(cloud_db, file_path, status='synced', local=None):
+def _record_synced(cloud_db, file_path, status='synced', local=None, destination_id='test-id'):
     import json
     from services import cloud_archive_service as cloud
     from services.cloud_verification import file_stamp
@@ -1170,7 +1173,7 @@ def _record_synced(cloud_db, file_path, status='synced', local=None):
                 """INSERT INTO cloud_verification(file_path,inventory,target,level,checked_at)
                    VALUES (?,?,?,'hash',?)""",
                 (file_path, json.dumps({clip.name: file_stamp(clip)}),
-                 cloud._target({"_destination_id": "test-id"}), time.time()),
+                 cloud._target({"_destination_id": destination_id}), time.time()),
             )
 
 
@@ -1384,20 +1387,247 @@ class TestRetentionRespectsCloudSync:
             archive_watchdog.stop_watchdog(timeout=5.0)
 
 
-class TestResolveDeleteUnsynced:
-    """Phase 1 item 1.3 — auto-default resolution when YAML key is unset."""
+@pytest.fixture(params=["age", "capacity"])
+def cloud_cleanup(request, tmp_path, db, archive_root, monkeypatch):
+    import config
+    from services import cloud_rclone_service as rclone, crypto_utils
 
-    @pytest.mark.parametrize("policy,connected,allow", [
-        ("null", True, False), ("null", False, True),
-        ("true", True, True), ("false", False, False),
-    ])
-    def test_live_policy(self, tmp_path, monkeypatch, policy, connected, allow):
-        import config
-        path = tmp_path / "config.yaml"
-        path.write_text(f"cloud_archive: {{delete_unsynced: {policy}}}\n")
-        monkeypatch.setattr(config, "CONFIG_YAML", str(path))
-        monkeypatch.setattr(archive_watchdog, "_is_cloud_configured", lambda: connected)
-        assert archive_watchdog._resolve_delete_unsynced() is allow
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: simulated, delete_unsynced: null}")
+    credentials = tmp_path / "credentials"
+    monkeypatch.setattr(config, "CONFIG_YAML", str(settings))
+    monkeypatch.setattr(config, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(rclone, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(config, "CLOUD_ARCHIVE_DB_PATH", str(tmp_path / "cloud.db"))
+    monkeypatch.setattr(crypto_utils, "GADGET_DIR", str(tmp_path))
+    monkeypatch.setattr(crypto_utils, "_get_machine_id", lambda: "simulated")
+    monkeypatch.setattr(crypto_utils, "_get_pi_serial", lambda: "simulated")
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, "_safe_disk_usage", lambda _: _fake_usage(0))
+    clip = Path(_make_archive_mp4(archive_root, "front.mp4", mtime=12345))
+    digest = sha256(clip.read_bytes()).digest()
+
+    def run():
+        if request.param == "age":
+            summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+            deleted = summary["deleted_count"]
+        else:
+            summary = archive_watchdog._run_capacity_prune(archive_root, db)
+            deleted = summary["capacity_deleted_count"]
+        if clip.exists():
+            assert sha256(clip.read_bytes()).digest() == digest
+        return deleted
+
+    return run, settings, credentials, clip
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_credentials_lost_between_age_and_capacity(
+    tmp_path, db, archive_root, monkeypatch, scheduled,
+):
+    import config
+
+    settings = tmp_path / "config.yaml"
+    settings.write_text("cloud_archive: {provider: simulated}")
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr(config, "CONFIG_YAML", str(settings))
+    monkeypatch.setattr(config, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
+    monkeypatch.setattr(config, "CLOUD_ARCHIVE_DB_PATH", str(tmp_path / "missing.db"))
+    clip = Path(_make_archive_mp4(archive_root, "front.mp4", mtime=12345))
+    digest = sha256(clip.read_bytes()).digest()
+    monkeypatch.setattr(archive_watchdog, "_archive_root", archive_root)
+    monkeypatch.setattr(archive_watchdog, "_db_path", db)
+    monkeypatch.setattr(archive_watchdog, "_safe_disk_usage", lambda _: _fake_usage(0))
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    prune_age = archive_watchdog._run_retention_prune
+
+    def lose_credentials(*args):
+        result = prune_age(*args)
+        assert result["kept_unsynced_count"] == 1
+        credentials.unlink()
+        return result
+
+    monkeypatch.setattr(archive_watchdog, "_run_retention_prune", lose_credentials)
+    if scheduled:
+        archive_watchdog._retention_state["next_prune_due_at"] = 0
+        archive_watchdog._maybe_run_retention(archive_root, db)
+    else:
+        archive_watchdog.force_prune_now()
+    assert not credentials.exists()
+    assert archive_watchdog.get_status()["retention"]["last_prune_kept_unsynced"] == 2
+    assert sha256(clip.read_bytes()).digest() == digest
+
+
+def test_missing_credentials_keep_unverified_clip(cloud_cleanup):
+    run, _, credentials, clip = cloud_cleanup
+    credentials.touch()
+    assert run() == 0
+    credentials.unlink()
+    assert run() == 0
+    assert clip.exists()
+
+
+@pytest.mark.parametrize("fault", ["stat", "expired", "unreadable", "invalid"])
+def test_bad_credentials_do_not_disable_protection(cloud_cleanup, monkeypatch, fault):
+    from services import cloud_rclone_service as rclone
+
+    run, _, credentials, clip = cloud_cleanup
+    rclone.save_credentials("simulated", {"access_token": "dummy", "expiry": "2001-01-01T00:00:00Z"})
+    if fault == "stat":
+        stat = os.stat
+
+        def fail_stat(path, *args, **kwargs):
+            if path == str(credentials):
+                raise OSError("temporary failure")
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", fail_stat)
+    elif fault == "unreadable":
+        credentials.chmod(0)
+    elif fault == "invalid":
+        credentials.write_bytes(b"interrupted")
+    assert run() == 0
+    assert clip.exists()
+
+
+@pytest.mark.parametrize("yaml_text", [
+    "", "{}", "cloud_archive: [", "cloud_archive: null", "cloud_archive: {}",
+    "cloud_archive: {provider: null}", "cloud_archive: {provider: ' '}",
+    "cloud_archive: {provider: simulated, delete_unsynced: 'true'}",
+    "cloud_archive: {provider: simulated, delete_unsynced: 1}",
+    "cloud_archive: {provider: simulated, delete_unsynced: on}",
+    "cloud_archive: {provider: simulated, provider: ''}",
+    "cloud_archive: {provider: simulated, delete_unsynced: false, delete_unsynced: true}",
+    "cloud_archive: {<<: {provider: simulated, delete_unsynced: on}}",
+    "cloud_archive: {<<: {provider: simulated}, <<: {provider: ''}}",
+    "cloud_archive: {provider: simulated, <<: {delete_unsynced: false}, <<: {delete_unsynced: true}}",
+    "cloud_archive: {provider: simulated, <<: {delete_unsynced: false, delete_unsynced: true}}",
+])
+def test_uncertain_settings_keep_clip(cloud_cleanup, yaml_text):
+    run, settings, _, clip = cloud_cleanup
+    settings.write_text(yaml_text)
+    assert run() == 0
+    assert clip.exists()
+
+
+@pytest.mark.parametrize("initial,change", [
+    ("provider: ''", "provider: simulated"),
+    ("provider: simulated, delete_unsynced: true", "provider: simulated, delete_unsynced: false"),
+    ("provider: ''", "unreadable"),
+])
+def test_protection_can_start_mid_pass(cloud_cleanup, monkeypatch, initial, change):
+    run, settings, _, clip = cloud_cleanup
+    settings.write_text("cloud_archive: {" + initial + "}")
+    other = Path(_make_archive_mp4(clip.parent, "other.mp4", mtime=12346))
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def change_settings():
+        assert real_yield()
+        monkeypatch.setattr(archive_watchdog, "_yield_retention_lock", real_yield)
+        if change == "unreadable":
+            read = Path.read_bytes
+
+            def fail_read(path):
+                if path == settings:
+                    raise PermissionError()
+                return read(path)
+
+            monkeypatch.setattr(Path, "read_bytes", fail_read)
+        else:
+            settings.write_text("cloud_archive: {" + change + "}")
+        return True
+
+    monkeypatch.setattr(archive_watchdog, "_RETENTION_YIELD_EVERY_N_FILES", 1)
+    monkeypatch.setattr(archive_watchdog, "_yield_retention_lock", change_settings)
+    assert run() == 1
+    assert clip.exists() != other.exists()
+
+
+def test_cloud_opt_out_still_protects_disputed_clip(cloud_cleanup, db):
+    run, settings, _, other = cloud_cleanup
+    relative = "SavedClips/event/front.mp4"
+    disputed = Path(_make_archive_mp4(other.parent, relative, mtime=12345))
+    digest = sha256(disputed.read_bytes()).digest()
+    with sqlite3.connect(db) as conn:
+        conn.execute("""
+            INSERT INTO archive_decisions(revision, relative, action, manifest)
+            VALUES ('pending', ?, 'preserve', '{}')
+        """, (relative,))
+    assert run() == 0
+    settings.write_text("cloud_archive: {provider: simulated, delete_unsynced: true}")
+    assert run() == 1
+    assert not other.exists()
+    assert sha256(disputed.read_bytes()).digest() == digest
+
+
+def test_auto_requires_current_clip_proof_after_reconnect(cloud_cleanup):
+    import config
+    from services import cloud_archive_service as cloud, cloud_rclone_service as rclone
+
+    run, _, credentials, clip = cloud_cleanup
+    rclone.save_credentials("simulated", {"access_token": "dummy"})
+    original = credentials.read_bytes()
+    identity = rclone._load_creds()["_destination_id"]
+    cloud_db = config.CLOUD_ARCHIVE_DB_PATH
+    cloud._init_cloud_tables(cloud_db).close()
+    edited = Path(_make_archive_mp4(clip.parent, "edited.mp4", mtime=12345))
+    partial = Path(_make_archive_mp4(clip.parent, "SentryClips/event/rear.mp4", mtime=12345))
+    for path in (clip, edited, partial):
+        _record_synced(cloud_db, str(path), destination_id=identity)
+    _record_synced(cloud_db, "SentryClips/event", status="pending")
+    edited.write_bytes(b"Y" * 100)
+    os.utime(edited, (12345, 12345))
+    credentials.write_bytes(b"interrupted")
+    assert run() == 0
+    rclone.remove_credentials()
+    assert run() == 0
+    rclone.save_credentials("simulated", {"access_token": "other"})
+    assert run() == 0
+    credentials.write_bytes(original)
+    assert run() == 1
+    assert not clip.exists()
+    assert edited.read_bytes() == b"Y" * 100
+    assert partial.read_bytes() == b"X" * 100
+
+
+def test_auto_credential_loss_during_pass(cloud_cleanup, monkeypatch):
+    import config
+    from services import cloud_archive_service as cloud, cloud_rclone_service as rclone
+
+    run, _, _, clip = cloud_cleanup
+    other = Path(_make_archive_mp4(clip.parent, "other.mp4", mtime=12346))
+    rclone.save_credentials("simulated", {"access_token": "dummy"})
+    identity = rclone._load_creds()["_destination_id"]
+    cloud._init_cloud_tables(config.CLOUD_ARCHIVE_DB_PATH).close()
+    for path in (clip, other):
+        _record_synced(config.CLOUD_ARCHIVE_DB_PATH, str(path), destination_id=identity)
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def disconnect():
+        rclone.remove_credentials()
+        return real_yield()
+
+    monkeypatch.setattr(archive_watchdog, "_RETENTION_YIELD_EVERY_N_FILES", 1)
+    monkeypatch.setattr(archive_watchdog, "_yield_retention_lock", disconnect)
+    assert run() == 1
+    assert run() == 0
+    assert clip.exists() != other.exists()
+
+
+@pytest.mark.parametrize("provider,policy,allow", [
+    ("simulated", "null", False), ("", "null", True),
+    ("simulated", "true", True), ("", "true", True),
+    ("simulated", "false", False), ("", "false", False),
+])
+def test_live_policy(cloud_cleanup, provider, policy, allow):
+    run, settings, _, clip = cloud_cleanup
+    settings.write_text(f"cloud_archive: {{provider: '{provider}', delete_unsynced: {policy}}}")
+    status = archive_watchdog.get_status()["retention"]
+    assert status["delete_unsynced"] is allow
+    assert status["cloud_configured"] is bool(provider)
+    assert run() == int(allow)
+    assert clip.exists() is not allow
 
 
 class TestResolveRetentionDays:

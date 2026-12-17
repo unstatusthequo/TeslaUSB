@@ -458,6 +458,7 @@
                 Controls how long archived dashcam clips are kept on the Pi's SD card and how
                 aggressively the cleanup pass runs. Changes take effect on the next cleanup pass —
                 no service restart needed.
+                <span id="sr-cloud-policy"></span>
             </p>
 
             <div id="sr-warning-banner" hidden
@@ -490,10 +491,8 @@
                                min="0" max="50" value="10"
                                class="settings-form-input">
                         <p style="font-size:0.8rem; color:var(--text-secondary); margin:4px 0 0">
-                            After the time-based pass, if SD-card free space drops below this
-                            percentage, the oldest archived clips are deleted (oldest first) until
-                            free space crosses back above the target. Cloud-pending clips are kept;
-                            disk image files are protected. Set to <strong>0</strong> to disable.
+                            If free space falls below this target, cleanup removes the oldest
+                            eligible clips first. It skips protected files. Set to <strong>0</strong> to disable.
                         </p>
                     </div>
                 </div>
@@ -505,11 +504,9 @@
                                min="0" max="10000" value="0"
                                class="settings-form-input">
                         <p style="font-size:0.8rem; color:var(--text-secondary); margin:4px 0 0">
-                            Hard cap on total archive size. After the time-based pass, if total
-                            <code>.mp4</code> bytes under the archive root exceed this cap, oldest
-                            clips are deleted until total is at or below the cap. Cloud-pending
-                            clips are kept; disk image files are protected. Leave at
-                            <strong>0</strong> to use only time-based retention.
+                            If archived <code>.mp4</code> files exceed this limit, cleanup removes the oldest
+                            eligible clips first. Protected files can keep the archive over the limit.
+                            Set to <strong>0</strong> to disable this limit.
                         </p>
                     </div>
                     <div class="form-group">
@@ -1633,13 +1630,10 @@ if (document.getElementById('fsck-status-container')) {
             main = 'Retention pruned ' + deleted + ' ' + noun + ' ' +
                    when + ', ' + fmtBytes(freed) + ' freed.';
         } else {
-            main = 'Retention ran ' + when +
-                   '; no clips removed (all within retention window).';
+            main = 'Retention ran ' + when + ' and removed no clips.';
         }
         if (kept > 0) {
-            const keptNoun = kept === 1 ? 'clip' : 'clips';
-            main += ' Kept ' + kept + ' ' + keptNoun +
-                    ' past retention awaiting cloud sync.';
+            main += ' Cloud protection blocked ' + kept + (kept === 1 ? ' deletion.' : ' deletions.');
         }
         return main;
     }
@@ -1852,7 +1846,7 @@ if (document.getElementById('fsck-status-container')) {
         parts.push(fmtRelative(lr.at));
         if (lr.deleted_count != null) parts.push('pruned ' + lr.deleted_count + ' clips');
         if (lr.freed_bytes != null) parts.push('freed ' + fmtBytes(lr.freed_bytes));
-        if (lr.kept_unsynced_count) parts.push('kept ' + lr.kept_unsynced_count + ' un-synced');
+        if (lr.kept_unsynced_count) parts.push('blocked by cloud protection: ' + lr.kept_unsynced_count);
         if (lr.error) parts.push('error: ' + lr.error);
         el.textContent = parts.join(' — ');
     }
@@ -1901,6 +1895,11 @@ if (document.getElementById('fsck-status-container')) {
                 $('sr-short-warning').value = cfg.short_retention_warning_days || 7;
                 renderPolicyRows(cfg.policies || {}, resolvedDefault);
                 renderWarning(resolvedDefault, cfg.short_retention_warning_days);
+                $('sr-cloud-policy').textContent = data.delete_unsynced === false
+                    ? 'Age and space cleanup require verified backups.'
+                    : data.delete_unsynced === true
+                        ? 'Age and space cleanup can remove clips without a verified backup.'
+                        : 'Cloud protection status is unavailable.';
                 renderLastRun(data);
                 renderDisk(data);
                 return data;

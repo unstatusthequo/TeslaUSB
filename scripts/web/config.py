@@ -228,23 +228,11 @@ CLEANUP_POLICIES = (
     if isinstance(_cleanup_policies_raw, dict) else {}
 )
 
-# Phase 1 item 1.3 — "retention respects cloud". Controls whether the
-# archive_watchdog retention prune may delete clips that have NOT yet
-# been backed up to the cloud (status='synced' in cloud_synced_files).
-#
-#   None  → auto-default: protect un-uploaded clips when a cloud
-#           provider is configured; age-only deletion otherwise.
-#   False → "Keep clips until backed up to cloud" — past-cutoff clips
-#           that aren't synced yet are KEPT (and counted in the
-#           retention summary's kept_unsynced_count).
-#   True  → age-only deletion: clips past the cutoff are deleted
-#           regardless of cloud-sync status.
-#
-# Resolved on every prune; web UI changes take effect on the next pass
-# without a service restart. See ``services.archive_watchdog._resolve_delete_unsynced``.
+# Startup value only. Age and capacity cleanup use live CloudSettings.
+# Automatic protection follows provider selection through credential failures.
 _delete_unsynced_raw = _cloud.get('delete_unsynced', None)
 CLOUD_ARCHIVE_DELETE_UNSYNCED = (
-    None if _delete_unsynced_raw is None else bool(_delete_unsynced_raw)
+    None if _delete_unsynced_raw is None else _delete_unsynced_raw is True
 )
 
 # Wave 4 PR-F4 (issue #184): the standalone Live Event Sync subsystem

@@ -24,6 +24,7 @@
 
 ### Cloud backups
 
+- [#72](https://github.com/unstatusthequo/TeslaUSB/issues/72) keeps unverified local clips during credential failures and interrupted disconnects. Age and space cleanup follow the selected provider in automatic mode. The [Cloud page](docs/CLOUD_ARCHIVE.md#protect-local-clips) shows the effective setting and lets you finish disconnecting.
 - [#68](https://github.com/unstatusthequo/TeslaUSB/issues/68) decrypts unchanged credentials once per protected age or space cleanup pass. Each clip still needs a matching backup at the current destination. Older credentials without a destination ID require reconnection and verification before protected cleanup can remove clips.
 - [#7](https://github.com/unstatusthequo/TeslaUSB/issues/7) checks remote files before it marks an event backed up. **Cloud > Sync Queue** shows missing and mismatched files and the verification level. Retries send only files that need repair. The first sync after upgrade rechecks older records against available local footage. Explicitly enabling **Keep clips until backed up to cloud** protects unverified clips even while disconnected.
 

@@ -335,8 +335,9 @@ def test_partial_event_never_authorizes_age_or_capacity_deletion(sim, tmp_path, 
         )
     monkeypatch.setattr("services.cloud_rclone_service.PruneCredentials.destination_id",
                         lambda self: "simulated")
-    monkeypatch.setattr(archive_watchdog, "_resolve_delete_unsynced", lambda: False)
-    monkeypatch.setattr(archive_watchdog, "_is_cloud_configured", lambda: True)
+    credentials = tmp_path / "credentials"
+    credentials.touch()
+    monkeypatch.setattr(config, "CLOUD_PROVIDER_CREDS_PATH", str(credentials))
     monkeypatch.setattr(archive_watchdog, "_resolve_cloud_db_path", lambda: sim.db)
     monkeypatch.setattr(archive_watchdog, "_resolve_free_space_target_pct", lambda: 90)
     monkeypatch.setattr(archive_watchdog, "_resolve_max_archive_size_gb", lambda: 0)
