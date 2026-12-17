@@ -2065,6 +2065,24 @@ def get_last_copied_at(db_path: Optional[str] = None) -> Optional[str]:
                 pass
 
 
+def restore_pending_mirrors(conn, row_id=None):
+    return conn.execute("""
+        INSERT INTO pipeline_queue
+            (source_path, stage, priority, attempts, last_error, enqueued_at,
+             payload_json, legacy_id, legacy_table)
+        SELECT source_path, 'archive_pending', priority, attempts, last_error,
+               COALESCE(strftime('%s', enqueued_at) + 0, 0),
+               json_object('expected_size', expected_size, 'expected_mtime', expected_mtime),
+               id, 'archive_queue'
+          FROM archive_queue AS a
+         WHERE status='pending' AND (? IS NULL OR id=?) AND NOT EXISTS (
+             SELECT 1 FROM pipeline_queue AS p
+              WHERE p.source_path=a.source_path AND p.stage='archive_pending'
+                AND p.legacy_table='archive_queue'
+         )
+    """, (row_id, row_id)).rowcount
+
+
 def recover_archive_claims(db_path: str) -> Dict[str, int]:
     """Reconcile both readers before the sole archive worker takes a claim."""
     with _atomic_archive_op(db_path) as conn:
@@ -2107,20 +2125,6 @@ def recover_archive_claims(db_path: str) -> Dict[str, int]:
                AND a.id=p.legacy_id AND a.status='pending'
                AND (p.status!='pending' OR p.claimed_by IS NOT NULL OR p.claimed_at IS NOT NULL)
         """).rowcount
-        restored = conn.execute("""
-            INSERT INTO pipeline_queue
-                (source_path, stage, priority, attempts, last_error, enqueued_at,
-                 payload_json, legacy_id, legacy_table)
-            SELECT source_path, 'archive_pending', priority, attempts, last_error,
-                   COALESCE(strftime('%s', enqueued_at) + 0, 0),
-                   json_object('expected_size', expected_size, 'expected_mtime', expected_mtime),
-                   id, 'archive_queue'
-              FROM archive_queue AS a
-             WHERE status='pending' AND NOT EXISTS (
-                 SELECT 1 FROM pipeline_queue AS p
-                  WHERE p.source_path=a.source_path AND p.stage='archive_pending'
-                    AND p.legacy_table='archive_queue'
-             )
-        """).rowcount
+        restored = restore_pending_mirrors(conn)
     return dict(requeued=requeued, mirrors_completed=completed,
                 mirrors_released=released, mirrors_restored=restored, mirrors_removed=obsolete)

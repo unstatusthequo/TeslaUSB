@@ -46,8 +46,9 @@ def _manifest(conn, review, root):
     paths = tuple(os.path.join(m, 'TeslaCam', relative) for m in mounts)
     if sorted(paths) != list(raw) or not relative or relative.startswith('.'):
         raise Stale
-    jobs = [dict(conn.execute('SELECT * FROM archive_queue WHERE source_path=?',
-                              (path,)).fetchone()) for path in paths]
+    ids = dict(zip(raw, (review['first_id'], review['second_id'])))
+    jobs = [dict(conn.execute('SELECT * FROM archive_queue WHERE id=? AND source_path=?',
+                              (ids[path], path)).fetchone()) for path in paths]
     mirrors = [dict(row) for row in conn.execute("""
         SELECT * FROM pipeline_queue
          WHERE legacy_table='archive_queue' AND stage IN ('archive_pending','archive_done')
@@ -113,8 +114,10 @@ def _case(token, manifest):
         step = ('Both sources are required after a source conflict.' if manifest['hazard']
                 else 'Wait for the pending job’s drive. Check for missing clips.')
     else:
-        recheck = not any(job['status'] == 'preserved' for job in jobs)
-        preserve = files['eligible']
+        continuation = any(job['status'] == 'preserved' for job in jobs)
+        recheck = not continuation
+        versions = available + (files['archive']['status'] == 'available')
+        preserve = files['eligible'] and (versions >= 2 or continuation)
         step = ('Preserve the available versions or leave the jobs pending.' if preserve
                 else 'Leave pending until the missing version is available.')
     return dict(path=manifest['relative'], revision=_revision(token, manifest),
@@ -132,7 +135,13 @@ def report(db_path, archive_root):
             try:
                 cases.append(_case(review['token'], _manifest(conn, review, archive_root)))
             except Stale:
-                continue
+                jobs = [dict(id=review[key], alias='unknown', status='unavailable',
+                             size=None, mtime=None) for key in ('first_id', 'second_id')]
+                cases.append(dict(path='Unrecognized recording location', jobs=jobs,
+                                  reason='The saved paths do not match the current recording mounts.',
+                                  next_step='Check the mount configuration and refresh.',
+                                  can_preserve=False, can_recheck=False, sources=[], partials=[],
+                                  archive=dict(status='unknown', size=None)))
         history = [dict(path=row['relative'], action=row['action'], result=row['result'] or _QUEUED,
                         when=row['requested_at'] + ' UTC', outputs=json.loads(row['outputs']))
                    for row in conn.execute("""
@@ -169,6 +178,8 @@ def _transition(conn, manifest, revision, action):
              WHERE legacy_table='archive_queue' AND legacy_id=? AND source_path=? AND status=?
                AND stage='archive_pending' AND claimed_by IS ? AND claimed_at IS NULL
         """, (after, stage, owner if reserve else None, *identity))
+        if action == 'release' and changed.rowcount and not mirror.rowcount:
+            archive_queue.restore_pending_mirrors(conn, job['id'])
         if action != 'release' and (changed.rowcount != 1 or mirror.rowcount != 1):
             raise Stale
 
@@ -243,7 +254,13 @@ def run_next(db_path, archive_root, checkpoint):
         if valid:
             try:
                 _validate_reservation(conn, archive_root, revision, manifest)
-                if outputs:
+                if request['action'] == 'preserve':
+                    files = manifest['files']
+                    expected = {s['alias'] for s in files['sources'] if s['status'] == 'available'}
+                    if files['archive']['status'] == 'available':
+                        expected.add('archive')
+                    if set(outputs) != {f'.conflicts/{directory}/{name}.clip' for name in expected}:
+                        raise Stale
                     archive_versions.verify_outputs(archive_root, outputs)
             except (Stale, OSError):
                 valid = False

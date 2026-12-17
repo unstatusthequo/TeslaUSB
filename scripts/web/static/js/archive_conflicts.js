@@ -75,7 +75,7 @@
                 preserve.focus();
             });
             confirmation.append(
-                element('div', 'The worker will copy each available version, including the existing archive, ' +
+                element('div', 'The worker will copy the available sources and any existing archive ' +
                     'to separate protected files under ' + item.directory + '/ in the archive. ' +
                     'Originals, partial files and completed jobs stay unchanged. Only jobs with available ' +
                     'sources (' + item.covered.map(id => '#' + id).join(', ') + ') close as preserved. ' +

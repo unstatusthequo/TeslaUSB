@@ -121,7 +121,8 @@ def _inspect(stack, paths, archive_root):
     except OSError:
         view['archive']['status'] = 'unsafe'
         return view, None, files
-    view['eligible'] = (len(files) >= 2 and not view['active_partial']
+    view['eligible'] = (any(s['status'] == 'available' for s in sources)
+                        and not view['active_partial']
                         and all(s['status'] != 'unsafe' for s in sources))
     return view, root, files
 
@@ -234,7 +235,7 @@ def published(archive_root, directory):
 
 
 def verify_outputs(archive_root: str, outputs: dict[str, list[int]]) -> None:
-    if len(outputs) < 2:
+    if not outputs:
         raise OSError('missing conflict copies')
     directory = os.path.dirname(next(iter(outputs)))
     if not re.fullmatch(r'\.conflicts/[0-9a-f]{64}', directory):

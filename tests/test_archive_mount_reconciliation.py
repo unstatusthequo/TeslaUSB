@@ -828,6 +828,8 @@ def test_lost_reservation_does_not_block_another_decision(historical_pair, lost)
         assert conn.execute('SELECT count(*) FROM archive_decisions WHERE result IS NULL').fetchone()[0] == 0
         if lost == 'claimed':
             assert conn.execute('SELECT claimed_by FROM pipeline_queue WHERE legacy_id=1').fetchone()[0] == 'other'
+        else:
+            assert conn.execute('SELECT status FROM pipeline_queue WHERE legacy_id=1').fetchone() == ('pending',)
     archive_queue.recover_archive_claims(pair.db)
     case, = _review(pair)['cases']
     archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
@@ -835,7 +837,8 @@ def test_lost_reservation_does_not_block_another_decision(historical_pair, lost)
     assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
 
 
-def test_unobserved_alias_survives_until_remounted(historical_pair):
+@pytest.mark.parametrize('retained', [True, False])
+def test_unobserved_alias_survives_until_remounted(historical_pair, retained):
     from services import archive_conflicts
 
     pair = historical_pair
@@ -851,6 +854,8 @@ def test_unobserved_alias_survives_until_remounted(historical_pair):
     case, = _review(pair)['cases']
     assert not case['can_preserve']
     first = {p: p.read_bytes() for p in Path(root).rglob('*.clip')}
+    if not retained:
+        pair.dest.unlink()
     replacement = _build_minimal_mp4(b'replaced')
     pair.paths[0].parent.mkdir(parents=True)
     pair.paths[0].write_bytes(replacement)
@@ -899,3 +904,42 @@ def test_reapproval_after_remount_reuses_verified_bytes(historical_pair, monkeyp
     archive_conflicts.run_next(pair.db, root, None)
     assert {p: p.stat().st_ino for p in Path(root).rglob('*.clip')} == copies
     assert _statuses(pair) == [('pending', 0), ('preserved', 0)]
+
+
+def test_changed_mount_config_keeps_review_visible(historical_pair, monkeypatch):
+    from services import archive_conflicts
+
+    pair = historical_pair
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    original, = _review(pair)['cases']
+    monkeypatch.setattr(config, 'MNT_DIR', '/private/moved')
+    report = _review(pair)
+    assert report['count'] == archive_conflicts.count(pair.db) == 1
+    case, = report['cases']
+    assert not case['can_preserve'] and not case['can_recheck']
+    assert {j['id'] for j in case['jobs']} == {1, 2}
+    assert '/private' not in str(report) and str(pair.edit.parent) not in str(report)
+    with pytest.raises(archive_conflicts.Stale):
+        archive_conflicts.submit(pair.db, str(pair.dest.parents[2]), original['revision'], 'preserve')
+
+
+def test_backfill_while_reserved_restores_retry(historical_pair):
+    from services import archive_conflicts, pipeline_queue_service
+
+    pair = historical_pair
+    root = str(pair.dest.parents[2])
+    _existing_archive(pair, _build_minimal_mp4(b'distinct'))
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, root, case['revision'], 'preserve')
+    with sqlite3.connect(pair.db) as conn:
+        conn.execute('DELETE FROM pipeline_queue WHERE legacy_id=1')
+    assert pipeline_queue_service._backfill_archive_queue(pair.db) == 1
+    assert pair.claim() is None
+    archive_conflicts.run_next(pair.db, root, None)
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+    with sqlite3.connect(pair.db) as conn:
+        assert conn.execute("SELECT status, claimed_by FROM pipeline_queue").fetchall() == [
+            ('pending', None), ('pending', None)]
+    assert _review(pair)['cases'][0]['can_preserve']
