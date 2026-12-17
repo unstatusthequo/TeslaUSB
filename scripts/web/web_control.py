@@ -508,6 +508,12 @@ if __name__ == "__main__":
             "failed to schedule pipeline_queue backfill: %s", e,
         )
 
+    try:
+        from services import media_health
+        media_health.start()
+    except Exception as exc:
+        print(f"Warning: storage monitoring unavailable: {exc}")
+
     signal.signal(signal.SIGTERM, _stop_web)
 
     # Try to use Waitress if available, otherwise fall back to Flask dev server

@@ -73,6 +73,18 @@ Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapsho
 - **Drain if idle** assumes no arrivals. **Catch-up during recording** subtracts the observed camera file rate from recent copies per second. **Cannot keep up** assumes every angle enters the archive. Filtering, event bursts and file sizes can change that result. The estimates need at least three completions, the latest within ten minutes. Times below one second or above 24 hours stay unknown.
 - A disk pause protects the archive reserve. A single file can wait if it would cross that floor. High load gives recording priority. The Pi can also slow down under heat, but the worker has no separate thermal pause indicator. Leave these safeguards in place. The archive cleanup age is a policy target. Space pressure and protection for unsynced clips affect actual retention.
 
+### What the storage monitor observes
+
+While the web service runs, it samples the OS and the filesystems behind the configured images once a minute. It groups them by physical disk. A read-only backing mount or a recent read-only remount deserves attention. The read-only browsing view is expected and stays outside this check.
+
+- One block I/O error, two CRC errors or two timeouts in five minutes open separate warnings. Check the storage connection and preserve readable files. Two distinct systemd filesystem checks that explicitly report a modification on the same disk this boot also raise a warning. Read-only checks and offline repairs on another host supply no repair count.
+- The monitor uses [Linux disk counters](https://docs.kernel.org/admin-guide/iostats.html) to estimate the mean time per completed write. Two consecutive intervals of at least ten writes each with means of 100 ms or more raise a warning. Idle periods, counter resets and long gaps give no estimate. Heavy load can increase latency. These thresholds are heuristics and cannot measure remaining life.
+- Low free space uses the archive reserve threshold. A recent undervoltage message points to possible power trouble. Neither proves media failure. Compare any warning with the last available recording state and camera gaps.
+
+The monitor reads up to 128 kernel messages and 32 filesystem check messages from this boot, plus one record per source to detect truncation. Each journal query has a two-second timeout. Busy or unavailable journals can hide symptoms. Unsupported device mappings and missing measurements stay unknown. No benchmark, repair or notification runs.
+
+Local code in the web process can read `services.media_health.snapshot()`. It returns `None` before the first sample or after 150 seconds without a refresh. Version 1 includes `age_seconds`, `mounts`, `devices`, `kernel_window_complete`, `power`, cached `recording` context and open `alerts`. Recording age is relative to the sample. A missing value gives no verdict. Each alert has an opaque `id`, `code`, suggested `action` and `evidence_current`. Disk alerts list the affected `roles`. Polls return the same incident until two clear observations resolve it. Missing evidence keeps it open. Replacement resets the disk's history. A web service restart resets all in-memory trends and IDs.
+
 ### Check a spare card offline
 
 Use a separate offline x86-64 Linux workstation with a native PCI SD reader, disk sequence support and no configured loop devices. Use only an idle, hardware write-locked spare that Linux reports as read-only. Keep the active TeslaUSB card in the Pi. USB readers and gadget hosts are unsupported.

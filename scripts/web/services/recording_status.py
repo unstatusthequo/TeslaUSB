@@ -194,6 +194,23 @@ class RecordingMonitor:
         self.observed = started
         return state
 
+    def cached_health(self):
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            if self.observed is None or self.state in ('sleeping', 'inaccessible'):
+                return None
+            age = int(time.monotonic() - self.observed)
+            if age > STALE_SECONDS:
+                return None
+            states = [row['state'] for row in self.rows]
+            gaps = states.count('gap') if self.state == 'active' else None
+            if gaps == 0 and any(state != 'current' for state in states):
+                gaps = None
+            return dict(state=self.state, age_seconds=age, gaps=gaps)
+        finally:
+            self.lock.release()
+
     def snapshot(self):
         mount = Path(config.RO_MNT_DIR) / 'part1-ro'
         if not self.lock.acquire(blocking=False):

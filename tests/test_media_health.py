@@ -1,0 +1,268 @@
+import json
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+import config
+from services import media_health as media, recording_status
+
+
+def test_cached_recording_context_never_opens_clips(monkeypatch):
+    monitor = recording_status.RecordingMonitor()
+    monkeypatch.setattr(recording_status.time, 'monotonic', lambda: 300)
+    assert monitor.cached_health() is None
+    monitor.observed = 280
+    monitor.state = 'active'
+    monitor.rows = [dict(state='gap', gap_at='private')]
+    assert monitor.cached_health() == dict(state='active', age_seconds=20, gaps=1)
+    monitor.state = 'inaccessible'
+    assert monitor.cached_health() is None
+    monitor.state = 'active'
+    monitor.observed = 1
+    assert monitor.cached_health() is None
+    with monitor.lock:
+        assert monitor.cached_health() is None
+
+
+def event(stamp, message, invocation=None):
+    return dict(__MONOTONIC_TIMESTAMP=str(stamp * 1000000), MESSAGE=message,
+                _SYSTEMD_INVOCATION_ID=invocation, __CURSOR=f'{stamp} {message}')
+
+
+@pytest.fixture
+def device(tmp_path, monkeypatch):
+    disk = tmp_path / 'mmc1' / 'mmc1:aaaa' / 'block' / 'mmcblk0'
+    (disk / 'mmcblk0p2').mkdir(parents=True)
+    (disk / 'device').mkdir()
+    (disk / 'device' / 'cid').write_text('private')
+    (disk / 'diskseq').write_text('5')
+    (disk / 'stat').write_text('0 0 0 0 100 1 200 500 0 0 0')
+    (tmp_path / '179:2').symlink_to(disk / 'mmcblk0p2')
+    monkeypatch.setattr(media, 'SYS_DEV', tmp_path)
+    info = SimpleNamespace(f_flag=0, f_bavail=10**7, f_frsize=4096)
+    monkeypatch.setattr(media, '_filesystem', lambda path: ('179:2', info))
+    kernel = [event(1, 'boot')]
+    repairs = []
+
+    def journal(cmd, **kwargs):
+        assert '-b' in cmd and '-n' in cmd and kwargs['timeout'] <= 2
+        records = kernel if '-k' in cmd else repairs
+        return SimpleNamespace(stdout=b'\n'.join(json.dumps(row).encode() for row in records))
+
+    monkeypatch.setattr(media.subprocess, 'run', journal)
+    monkeypatch.setattr(media.recording_status.monitor, 'cached_health',
+                        lambda: dict(state='active', age_seconds=2, gaps=1))
+    monkeypatch.setattr(config, 'MUSIC_ENABLED', False)
+    return SimpleNamespace(monitor=media.Monitor(), disk=disk, info=info,
+                           kernel=kernel, repairs=repairs)
+
+
+def codes(sample):
+    return {item['code'] for item in sample['alerts']}
+
+
+def test_group_bursts_replay_and_replacement(device):
+    device.kernel.extend([
+        event(91, 'mmc1: Timeout waiting for hardware interrupt.'),
+        event(92, 'mmcblk0: error -110 transferring data'),
+        event(93, 'mmc1: error -84 whilst initialising SD card'),
+        event(94, 'mmcblk0: CRC error'),
+        event(95, 'Buffer I/O error on dev mmcblk0p2, logical block 42'),
+        event(96, 'Under-voltage detected!'),
+    ])
+    first = device.monitor.sample(100)
+    assert len(first['devices']) == 1
+    assert first['recording']['gaps'] == 1
+    assert codes(first) == {'crc', 'timeout', 'io', 'power'}
+    assert all(value not in json.dumps(first) for value in ('private', 'mmcblk0', 'mmc1:', 'logical block'))
+    replay = device.monitor.sample(160)
+    assert [a['id'] for a in first['alerts']] == [a['id'] for a in replay['alerts']]
+    (device.disk / 'diskseq').write_text('6')
+    (device.disk / 'stat').write_text('0 0 0 0 150 1 200 5500 0 0 0')
+    replaced = device.monitor.sample(220)
+    assert codes(replaced) == {'power'}
+    assert replaced['devices'][0]['write_latency_ms'] is None
+    device.kernel.append(event(250, 'blk_update_request: I/O error, dev mmcblk0, sector 1'))
+    again = device.monitor.sample(280)
+    assert codes(again) == {'io', 'power'}
+    assert codes(device.monitor.sample(600)) == {'io', 'power'}
+    assert not codes(device.monitor.sample(660))
+
+
+def test_read_only_space_and_reported_repairs_are_independent(device):
+    device.info.f_flag = os.ST_RDONLY
+    device.info.f_bavail = 0
+    message = '/dev/mmcblk0p2: ***** FILE SYSTEM WAS MODIFIED *****'
+    device.repairs.extend([event(10, message, 'one'), event(11, message, 'one'),
+                           event(12, '/dev/mmcblk0p2: dirty', 'two')])
+    sample = device.monitor.sample(60)
+    assert codes(sample) == {'read_only', 'space'}
+    assert sample['devices'][0]['repairs'] == 1
+    device.repairs.append(event(70, message, 'two'))
+    assert codes(device.monitor.sample(120)) == {'read_only', 'space', 'repairs'}
+
+
+def test_denied_journal_and_missing_counters_do_not_clear_alerts(device, monkeypatch):
+    device.kernel.append(event(50, 'I/O error, dev mmcblk0'))
+    before = device.monitor.sample(60)
+    assert codes(before) == {'io'}
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired('private', 1)
+
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    (device.disk / 'stat').write_text('missing')
+    for now in (120, 180):
+        sample = device.monitor.sample(now)
+        assert sample['devices'][0]['io'] is None
+        assert sample['devices'][0]['write_latency_ms'] is None
+        assert sample['alerts'][0]['id'] == before['alerts'][0]['id']
+        assert not sample['alerts'][0]['evidence_current']
+
+
+def test_unrelated_disk_ambiguous_and_duplicate_messages(device):
+    crc = event(50, 'mmc1: CRC error')
+    device.kernel.extend([crc, crc, event(51, 'mmc10: CRC error'),
+                          event(52, 'I/O error, dev mmcblk01'),
+                          event(53, 'I/O error, dev loop0'), event(54, 'mmcblk0: No space left on device')])
+    sample = device.monitor.sample(60)
+    assert sample['devices'][0]['crc'] == 1
+    assert not codes(sample)
+
+
+def test_truncated_tail_preserves_positive_evidence_and_never_clears_an_alert(device):
+    device.kernel[:] = [event(i, 'other') for i in range(1, 130)]
+    device.kernel.extend([event(130, 'mmc1: CRC error'), event(131, 'mmc1: CRC error')])
+    assert codes(device.monitor.sample(140)) == {'crc'}
+    device.kernel[:] = [event(i, 'other') for i in range(100, 230)]
+    device.kernel.append(event(230, 'mmc1: CRC error'))
+    for now in (240, 300):
+        sample = device.monitor.sample(now)
+        assert codes(sample) == {'crc'}
+        assert sample['devices'][0]['io'] is None
+    assert codes(device.monitor.sample(540)) == {'crc'}
+    assert codes(device.monitor.sample(600)) == set()
+
+
+def test_read_only_remount_is_visible_after_writable_mount_returns(device):
+    device.kernel.append(event(50, 'EXT4-fs (mmcblk0p2): Remounting filesystem read-only'))
+    sample = device.monitor.sample(60)
+    assert codes(sample) == {'read_only'}
+    assert not sample['mounts']['os']['read_only']
+
+
+def test_missing_identity_does_not_close_or_repeat_an_incident(device):
+    device.kernel.append(event(50, 'I/O error, dev mmcblk0'))
+    incident, = device.monitor.sample(60)['alerts']
+    (device.disk / 'diskseq').unlink()
+    (device.disk / 'device' / 'cid').unlink()
+    for now in (120, 180):
+        sample = device.monitor.sample(now)
+        assert sample['devices'][0]['identified'] is False
+        assert sample['alerts'] == [dict(incident, evidence_current=False)]
+    (device.disk / 'diskseq').write_text('5')
+    assert device.monitor.sample(240)['alerts'] == [incident]
+
+
+def test_different_image_disk_and_unknown_mount(device, monkeypatch):
+    root = media.SYS_DEV
+    disk = root / 'nvme0' / 'nvme0n1'
+    disk.mkdir(parents=True)
+    (root / '259:0').symlink_to(disk)
+    (disk / 'diskseq').write_text('7')
+
+    def filesystem(path):
+        if path == config.IMG_LIGHTSHOW_PATH:
+            raise OSError('private')
+        return ('179:2' if path == '/' else '259:0', device.info)
+
+    monkeypatch.setattr(media, '_filesystem', filesystem)
+    device.kernel.extend([event(50, 'I/O error, dev nvme0n1'),
+                          event(51, 'I/O error, dev nvme0n10')])
+    sample = device.monitor.sample(60)
+    assert sample['mounts']['lightshow'] is None
+    alert, = sample['alerts']
+    assert alert['roles'] == ['camera']
+    assert sample['devices'][1]['io'] == 1
+
+
+def test_snapshot_is_a_detached_cache_and_expires(device, monkeypatch):
+    monkeypatch.setattr(media, '_latest', (60, device.monitor.sample(60)))
+    monkeypatch.setattr(media.time, 'monotonic', lambda: 62)
+    media.snapshot()['devices'].clear()
+    assert media.snapshot()['age_seconds'] == 2
+    assert len(media.snapshot()['devices']) == 1
+    monkeypatch.setattr(media.time, 'monotonic', lambda: 211)
+    assert media.snapshot() is None
+
+
+@pytest.mark.skipif(not hasattr(os, 'O_PATH'), reason='requires Linux O_PATH')
+def test_linux_filesystem_observation_on_disposable_file_only(tmp_path):
+    image = tmp_path / 'test.img'
+    image.write_bytes(b'unchanged')
+    before = image.stat()
+    number, fs = media._filesystem(image)
+    assert number == f'{os.major(before.st_dev)}:{os.minor(before.st_dev)}'
+    assert fs.f_frsize > 0
+    assert image.stat().st_mtime_ns == before.st_mtime_ns
+    assert image.read_bytes() == b'unchanged'
+
+
+def test_worker_retries_after_interrupted_collection_and_starts_once(device, monkeypatch):
+    called = []
+    monkeypatch.setattr(media, '_latest', None)
+
+    def start():
+        called.append('start')
+        worker.ident = 7
+
+    worker = SimpleNamespace(ident=None, start=start)
+    monkeypatch.setattr(media, '_worker', worker)
+    media.start()
+    media.start()
+    assert called == ['start']
+
+    times = iter([60, 120, 121])
+    monkeypatch.setattr(media.time, 'monotonic', lambda: next(times))
+    original = media._mounts
+
+    def fail_once():
+        monkeypatch.setattr(media, '_mounts', original)
+        raise InterruptedError()
+
+    def wait(seconds):
+        assert seconds == 60
+        if media.snapshot() is not None:
+            raise StopIteration('sampled')
+        called.append('missing')
+
+    monkeypatch.setattr(media, '_mounts', fail_once)
+    monkeypatch.setattr(media.time, 'sleep', wait)
+    with pytest.raises(StopIteration, match='sampled'):
+        media._run()
+    assert called == ['start', 'missing']
+
+
+def test_replacement_when_image_is_unavailable_drops_the_old_card(device, monkeypatch):
+    device.kernel.append(event(50, 'I/O error, dev mmcblk0'))
+    assert codes(device.monitor.sample(60)) == {'io'}
+
+    def root_only(path):
+        if path != '/':
+            raise OSError()
+        return '179:2', device.info
+
+    monkeypatch.setattr(media, '_filesystem', root_only)
+    (device.disk / 'diskseq').write_text('10')
+    assert not codes(device.monitor.sample(120))
+
+
+def test_latency_uses_the_whole_disk_and_does_not_read_images(device):
+    device.monitor.sample(60)
+    for index in (1, 2):
+        (device.disk / 'stat').write_text(f'0 0 0 0 {100 + 10*index} 1 200 {500 + 1000*index} 0 0 0')
+        sample = device.monitor.sample(60 + index * 60)
+        assert sample['devices'][0]['write_latency_ms'] == 100
+    assert codes(sample) == {'latency'}
