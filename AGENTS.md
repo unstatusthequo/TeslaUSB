@@ -63,6 +63,11 @@ code and test results. Record any remaining risks in the PR.
 
 ## Reserve the shared test Pi
 
+**TeslaUSB Roadmap Management** is the project's **TeslaUSB Management**
+chat. On the project Mac mini, read its thread ID from
+`~/.local/share/teslausb-test-pi/management.thread` for Pi requests,
+releases and other authorized project updates.
+
 TeslaUSB Roadmap Management assigns one session at a time to the shared
 Raspberry Pi Zero 2 W and its USB volumes. This includes read-only probes,
 SSH, background jobs and access from other hosts. A turn covers only work
