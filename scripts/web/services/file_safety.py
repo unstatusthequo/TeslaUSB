@@ -115,7 +115,11 @@ class DeleteResult(NamedTuple):
     bytes_freed: int
 
 
-def safe_delete_archive_video(path: str, *, expected: Optional[os.stat_result] = None) -> DeleteResult:
+def archive_file_identity(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def safe_delete_archive_video(path: str, *, expected: Optional[tuple[int, ...]] = None) -> DeleteResult:
     """The single doorway for deleting an archived video file.
 
     Every code path in TeslaUSB that deletes a clip from the local archive
@@ -163,10 +167,7 @@ def safe_delete_archive_video(path: str, *, expected: Optional[os.stat_result] =
             size = os.path.getsize(path)
         else:
             current = os.lstat(path)
-            if (not stat.S_ISREG(current.st_mode) or not os.path.samestat(expected, current)
-                    or expected.st_size != current.st_size
-                    or expected.st_mtime_ns != current.st_mtime_ns
-                    or expected.st_ctime_ns != current.st_ctime_ns):
+            if not stat.S_ISREG(current.st_mode) or archive_file_identity(current) != expected:
                 return DeleteResult(DeleteOutcome.PROTECTED, 0)
             size = current.st_size
     except FileNotFoundError:

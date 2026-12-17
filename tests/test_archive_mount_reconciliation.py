@@ -1076,3 +1076,51 @@ def test_cleanup_during_interrupted_preservation(historical_pair, monkeypatch):
     assert not pair.dest.exists()
     assert outputs() == copies
     assert [p.read_bytes() for p in pair.paths] == [edit, pair.clip]
+
+
+def test_critical_cleanup_after_preservation_runs_out_of_space(historical_pair, monkeypatch):
+    from services import archive_conflicts, archive_watchdog
+
+    pair = historical_pair
+    root = pair.dest.parents[2]
+    old = _build_minimal_mp4(b'distinct')
+    _existing_archive(pair, old)
+    assert pair.process() == 'pending'
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    disk = SimpleNamespace(total=10**9, free=0, used=10**9)
+    monkeypatch.setattr(archive_worker.shutil, 'disk_usage', lambda _: disk)
+    monkeypatch.setattr(archive_worker, '_resolve_disk_thresholds_mb', lambda: (2, 1))
+    monkeypatch.setattr(archive_worker, '_disk_space_pause_until', 0)
+    monkeypatch.setattr(archive_worker, '_state', archive_worker._state.copy())
+    archive_conflicts.run_next(pair.db, str(root), None)
+    assert 'Insufficient space' in _review(pair)['history'][0]['result']
+    assert _statuses(pair) == [('pending', 0), ('pending', 0)]
+
+    other = root / 'SavedClips/other/front.mp4'
+    other.parent.mkdir()
+    other.write_bytes(pair.clip)
+    monkeypatch.setattr(archive_watchdog, '_archive_root', str(root))
+    monkeypatch.setattr(archive_watchdog, '_db_path', pair.db)
+    monkeypatch.setattr(archive_watchdog, '_retention_state', archive_watchdog._retention_state.copy())
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    monkeypatch.setattr(archive_watchdog, '_resolve_free_space_target_pct', lambda: 10)
+    monkeypatch.setattr(archive_watchdog, '_resolve_max_archive_size_gb', lambda: 0)
+    monkeypatch.setattr(archive_worker, '_maybe_trigger_critical_cleanup',
+                        lambda _: archive_watchdog.force_prune_now())
+    source = pair.paths[1].with_name('next.mp4')
+    source.write_bytes(pair.clip)
+    os.utime(source, (1000, 1000))
+    assert archive_queue.enqueue_for_archive(str(source), priority=0, db_path=pair.db)
+    claim = pair.claim()
+    assert claim['source_path'] == str(source)
+    assert pair.process(claim) == 'pending'
+    assert archive_worker.get_disk_pause_state()['last_free_mb'] == 0
+    assert not other.exists()
+    assert pair.dest.read_bytes() == old
+    assert _statuses(pair) == [('pending', 0)] * 3
+    disk.free, disk.used = disk.total, 0
+    case, = _review(pair)['cases']
+    archive_conflicts.submit(pair.db, str(root), case['revision'], 'preserve')
+    archive_conflicts.run_next(pair.db, str(root), None)
+    assert {p.read_bytes() for p in root.rglob('*.clip')} == {old, pair.clip}

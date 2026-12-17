@@ -638,3 +638,43 @@ def test_stationary_cleanup_keeps_open_review_and_skips_unknown_state(db, archiv
         conn.execute('DROP TABLE archive_reviews')
     assert reclaim()['deleted_count'] == 0
     assert os.path.exists(disputed)
+
+
+def test_stationary_cleanup_cannot_follow_recent_into_recovered(db, archive_root):
+    recovered = _make_archive_mp4(archive_root, '.staging/recovered/front.mp4', mtime=OLD_MTIME)
+    recent = os.path.join(archive_root, 'RecentClips')
+    os.symlink(os.path.dirname(recovered), recent)
+    _index(db, os.path.join(recent, 'front.mp4'))
+    summary = archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+    assert summary['deleted_count'] == 0
+    assert os.path.exists(recovered)
+
+
+@pytest.mark.parametrize('cleanup', ['stationary', 'age'])
+def test_replacement_during_yield_survives_cleanup(db, archive_root, monkeypatch, cleanup):
+    from pathlib import Path
+
+    clips = [Path(_make_archive_mp4(archive_root, f'RecentClips/{name}.mp4', mtime=1000))
+             for name in ('first', 'second')]
+    for clip in clips:
+        _index(db, str(clip))
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def replace_remaining():
+        monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', real_yield)
+        remaining, = [p for p in clips if p.exists()]
+        replacement = remaining.with_suffix('.new')
+        replacement.write_bytes(b'Y' * 100)
+        os.utime(replacement, (1000, 1000))
+        replacement.replace(remaining)
+        return real_yield()
+
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', replace_remaining)
+    if cleanup == 'stationary':
+        result = archive_watchdog.reclaim_stationary_recent_clips(db_path=db, archive_root=archive_root)
+    else:
+        monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+        result = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert result['deleted_count'] == 1
+    assert [p.read_bytes() for p in clips if p.exists()] == [b'Y' * 100]

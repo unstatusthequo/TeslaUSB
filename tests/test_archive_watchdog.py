@@ -1833,7 +1833,9 @@ def _patch_capacity_config(monkeypatch, *, free_pct: int, max_gb: int):
 
 
 def _sized_candidates(files):
-    return ((path, mtime, size, os.lstat(path)) for path, mtime, size in files)
+    from services.file_safety import archive_file_identity
+
+    return ((path, mtime, size, archive_file_identity(os.lstat(path))) for path, mtime, size in files)
 
 
 class TestCapacityPrune:
@@ -2628,3 +2630,46 @@ def test_cleanup_serializes_unlink_with_reservation(db, archive_root, monkeypatc
     assert blocked == [sqlite3.SQLITE_BUSY]
     with sqlite3.connect(db, timeout=0) as conn:
         conn.execute('BEGIN IMMEDIATE')
+
+
+def test_capacity_keeps_candidates_when_database_disappears_at_yield(db, archive_root, monkeypatch):
+    _patch_capacity_config(monkeypatch, free_pct=10, max_gb=0)
+    monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda _: _fake_usage(0))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: True)
+    monkeypatch.setattr(archive_watchdog, '_RETENTION_YIELD_EVERY_N_FILES', 1)
+    first = _make_archive_mp4(archive_root, 'RecentClips/first.mp4', mtime=900)
+    later = _make_archive_mp4(archive_root, 'RecentClips/later.mp4', mtime=1000)
+    real_yield = archive_watchdog._yield_retention_lock
+
+    def lose_db():
+        monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', real_yield)
+        os.rename(db, db + '.offline')
+        return real_yield()
+
+    monkeypatch.setattr(archive_watchdog, '_yield_retention_lock', lose_db)
+    summary = archive_watchdog._run_capacity_prune(archive_root, db)
+    assert summary['capacity_deleted_count'] == 1
+    assert not os.path.exists(first)
+    assert Path(later).read_bytes() == b'X' * 100
+    assert not os.path.exists(db)
+
+
+def test_cloud_verification_cannot_override_waiting_decision(db, archive_root, monkeypatch, tmp_path):
+    credentials = tmp_path / 'credentials'
+    credentials.touch()
+    monkeypatch.setattr('config.CLOUD_PROVIDER_CREDS_PATH', str(credentials))
+    monkeypatch.setattr(archive_watchdog, '_resolve_delete_unsynced', lambda: False)
+    monkeypatch.setattr(archive_watchdog, '_is_synced_to_cloud', lambda *args: True)
+    relative = 'SavedClips/event/front.mp4'
+    path = _make_archive_mp4(archive_root, relative, mtime=1000)
+    other = _make_archive_mp4(archive_root, 'SavedClips/other/front.mp4', mtime=1000)
+    with sqlite3.connect(db) as conn:
+        conn.execute("""
+            INSERT INTO archive_decisions(revision, relative, action, manifest)
+            VALUES ('decision', ?, 'preserve', '{}')
+        """, (relative,))
+    summary = archive_watchdog._run_retention_prune(archive_root, db, 30)
+    assert summary['kept_unsynced_count'] == 0
+    assert summary['deleted_count'] == 1
+    assert not os.path.exists(other)
+    assert Path(path).read_bytes() == b'X' * 100

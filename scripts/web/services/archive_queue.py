@@ -82,7 +82,7 @@ import logging
 import os
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Container, Dict, Iterable, Iterator, List, NamedTuple, Optional
@@ -480,31 +480,48 @@ def get_mount_pair(claim: dict, *, db_path: str) -> Optional[tuple[dict, dict]]:
         conn.close()
 
 
-@contextmanager
-def cleanup_allowed(db_path: str, relative: str) -> Iterator[bool]:
-    """Hold the reservation writer lock from the conflict check through unlink."""
-    uri = Path(db_path).absolute().as_uri() + '?mode=rw'
-    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        # Saved mount roots can change. Match the full TeslaCam path literally.
-        # A source conflict can commit before the worker records its review.
-        protected = conn.execute("""
-            SELECT 1 FROM archive_decisions WHERE result IS NULL AND relative=:relative
-            UNION ALL
-            SELECT 1 FROM archive_reviews r
-             LEFT JOIN archive_queue a ON (a.id,a.source_path)=(r.first_id,r.first_path)
-             LEFT JOIN archive_queue b ON (b.id,b.source_path)=(r.second_id,r.second_path)
-             WHERE substr(r.first_path, -length(:suffix))=:suffix
-               AND (coalesce(a.status,'') NOT IN ('copied','preserved')
-                 OR coalesce(b.status,'') NOT IN ('copied','preserved'))
-            UNION ALL
-            SELECT 1 FROM archive_mount_conflicts c
-             WHERE substr(c.first_path, -length(:suffix))=:suffix
-               AND NOT EXISTS (SELECT 1 FROM archive_reviews r
-                                WHERE (r.first_path,r.second_path)=(c.first_path,c.second_path))
-            LIMIT 1
-        """, dict(relative=relative, suffix='/TeslaCam/' + relative)).fetchone()
-        yield protected is None
+class CleanupGuard:
+    """Reuse a connection for one pass, but never reuse permission to delete."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._conn = None
+
+    def close(self):
+        if self._conn is not None:
+            self._conn.close()
+
+    @contextmanager
+    def allowed(self, relative: str) -> Iterator[bool]:
+        """Hold the reservation writer lock from the conflict check through unlink."""
+        if self._conn is None:
+            self._identity = os.stat(self.db_path)
+            uri = Path(self.db_path).absolute().as_uri() + '?mode=rw'
+            self._conn = sqlite3.connect(uri, uri=True, timeout=0)
+
+        with self._conn:
+            self._conn.execute('BEGIN IMMEDIATE')
+            if not os.path.samestat(self._identity, os.stat(self.db_path)):
+                raise OSError('archive database changed during cleanup')
+            # Saved mount roots can change. Match the full TeslaCam path literally.
+            # A source conflict can commit before the worker records its review.
+            protected = self._conn.execute("""
+                SELECT 1 FROM archive_decisions WHERE result IS NULL AND relative=:relative
+                UNION ALL
+                SELECT 1 FROM archive_reviews r
+                 LEFT JOIN archive_queue a ON (a.id,a.source_path)=(r.first_id,r.first_path)
+                 LEFT JOIN archive_queue b ON (b.id,b.source_path)=(r.second_id,r.second_path)
+                 WHERE substr(r.first_path, -length(:suffix))=:suffix
+                   AND (coalesce(a.status,'') NOT IN ('copied','preserved')
+                     OR coalesce(b.status,'') NOT IN ('copied','preserved'))
+                UNION ALL
+                SELECT 1 FROM archive_mount_conflicts c
+                 WHERE substr(c.first_path, -length(:suffix))=:suffix
+                   AND NOT EXISTS (SELECT 1 FROM archive_reviews r
+                                    WHERE (r.first_path,r.second_path)=(c.first_path,c.second_path))
+                LIMIT 1
+            """, dict(relative=relative, suffix='/TeslaCam/' + relative)).fetchone()
+            yield protected is None
 
 
 def _record_review(conn, pair, reason):
