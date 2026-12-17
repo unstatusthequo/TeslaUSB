@@ -78,6 +78,8 @@ system:
 # Web Application Configuration
 # ============================================================================
 web:
+  nvme_health: false                     # Read native PCIe NVMe SMART reports
+  swissbit_s56u_cid_sha256: ""           # Only for a confirmed Swissbit S-56u. See README.
   secret_key: CHANGE-THIS-TO-A-RANDOM-SECRET-KEY-ON-FIRST-INSTALL # Flask secret key (auto-generated if default)
   max_lock_chime_size: 1048576 # 1 MiB (1024 * 1024 bytes)
   max_lock_chime_duration: 10.0 # 10 seconds (configurable per Tesla model)

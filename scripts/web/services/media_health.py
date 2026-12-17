@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ from services import recording_status
 from services.media_trends import Trends
 
 SYS_DEV = Path('/sys/dev/block')
+_REPORT_HELPER = Path(__file__).with_name('media_report.py')
 WINDOW = 300
 KERNEL_ERRORS = {
     'timeout': re.compile(r'timeout|timed out|error -110\b', re.I),
@@ -152,9 +154,65 @@ def _mount_signal(mounts, roles, code, extra=False):
     return None if None in values else False
 
 
+def _read_report(disk, pin):
+    request = json.dumps([str(disk.path), disk.generation, pin]).encode()
+    try:
+        child = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-S', str(_REPORT_HELPER)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            output, _ = child.communicate(request, timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=0.1)
+            return None
+        finally:
+            child.stdin.close()
+            child.stdout.close()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if child.returncode or _value(disk.path / 'diskseq') != disk.generation:
+        return None
+    if pin is not None:
+        if len(output) == 1 and output[0] <= 100:
+            return dict(source='swissbit_s56u', remaining_percent=output[0])
+    elif len(output) == 2:
+        return dict(source='nvme_smart', percentage_used=output[0], critical_warning=output[1])
+    return None
+
+
+class ManufacturerHealth:
+    def __init__(self):
+        web = config.config['web']
+        self.nvme = web.get('nvme_health') is True
+        pin = web.get('swissbit_s56u_cid_sha256')
+        self.pin = pin if isinstance(pin, str) and re.fullmatch('[0-9a-f]{64}', pin) else None
+        self.enabled = self.nvme or self.pin is not None
+        self.checked = None
+        self.report = None
+
+    def observe(self, disk, now):
+        if not disk:
+            self.report = None
+            return None
+        if disk.path.name.startswith('mmcblk') and self.pin:
+            pin = self.pin
+        elif disk.path.name.startswith('nvme') and self.nvme:
+            pin = None
+        else:
+            return None
+        if self.checked is None or now - self.checked >= 3600:
+            self.checked = now
+            self.report = _read_report(disk, pin)
+        if self.report is not None:
+            return dict(self.report, age_seconds=int(now - self.checked))
+        return None
+
+
 class DeviceHistory:
     def __init__(self, since):
         self.since = since
+        self.manufacturer = ManufacturerHealth()
         self.trends = Trends()
 
     def observe(self, now, disk, roles, mounts, kernel, checks):
@@ -173,6 +231,8 @@ class DeviceHistory:
         result = self.trends.observe(now, _counters(disk) if disk else None, signals)
         device = dict(roles=roles, identified=bool(disk), **counts,
                       write_latency_ms=result['write_latency_ms'])
+        if self.manufacturer.enabled:
+            device['manufacturer_health'] = self.manufacturer.observe(disk, now)
         return device, [dict(alert, roles=roles) for alert in result['alerts']]
 
 
