@@ -18,13 +18,12 @@ def _seal_body(digest):
     return dict(event='incident-package', version=1, sha256=digest)
 
 
-# Only the fixed-size signature envelope itself is outside the signed ZIP bytes.
-COMMENT_SIZE = len(evidence.encode(dict(body=_seal_body('0' * 64), signature='0' * 128)))
+SIGNATURE_ENVELOPE_SIZE = len(evidence.encode(dict(body=_seal_body('0' * 64), signature='0' * 128)))
 
 
 def _hash_prefix(stream):
     size = stream.seek(0, os.SEEK_END)
-    remaining = size - COMMENT_SIZE
+    remaining = size - SIGNATURE_ENVELOPE_SIZE
     if remaining <= 0:
         raise ValueError('truncated package')
     stream.seek(0)
@@ -74,7 +73,7 @@ def _check_inventory(package):
 def verify(stream, public_key):
     before = os.fstat(stream.fileno())
     digest = _hash_prefix(stream)
-    comment = stream.read(COMMENT_SIZE)
+    comment = stream.read(SIGNATURE_ENVELOPE_SIZE)
     if evidence.authenticate(comment, public_key) != _seal_body(digest.hexdigest()):
         raise ValueError('package contents differ from signature')
     digest.update(comment)

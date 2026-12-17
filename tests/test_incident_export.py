@@ -126,7 +126,6 @@ def test_reject_changes(sealed, capsys, mutation):
     assert result.returncode == 1 and not result.stdout
     assert 'verification failed' in result.stderr
 
-    # Even an authenticated container must agree with its inventory.
     if mutation in ('missing', 'added', 'altered', 'duplicate'):
         with path.open('r+b') as stream:
             verify_incident.seal(stream, file_safety.incident_key().read_bytes())
