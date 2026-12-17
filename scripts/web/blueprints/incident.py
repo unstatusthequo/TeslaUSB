@@ -44,6 +44,11 @@ def incident():
             return jsonify(error='Enter a valid incident token.'), 401
         if request.method == 'POST':
             return jsonify(incident_window.preserve()), 202
+        if 'id' in request.args:
+            key = request.args.get('id', type=int)
+            if key is None or not 0 < key < 2**63:
+                return jsonify(error='Invalid request ID.'), 400
+            return jsonify(incident_window.lookup(key))
         return jsonify(incident_window.latest())
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return jsonify(error='Request unavailable. Check the incident settings and free space.'), 503

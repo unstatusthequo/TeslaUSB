@@ -86,6 +86,12 @@ def _report(db, row):
     return result
 
 
+def lookup(request_id):
+    with _database() as db:
+        db.execute('BEGIN')
+        return _report(db, db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone())
+
+
 def latest():
     with _database() as db:
         db.execute('BEGIN')

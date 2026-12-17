@@ -73,10 +73,10 @@ function show(report) {
     item.textContent = `${gap.angle} · ${stamp(gap.start)} to ${stamp(gap.end)}`;
     byId('gaps').append(item);
   }
-  if (pending) timer = setTimeout(() => send('GET'), 5000);
+  if (pending) timer = setTimeout(() => send('GET', report.id), 5000);
 }
 
-async function send(method) {
+async function send(method, id) {
   if (busy) return;
   busy = true;
   clearTimeout(timer);
@@ -84,7 +84,8 @@ async function send(method) {
   byId('preserve').disabled = byId('unlock').disabled = true;
   byId('error').textContent = '';
   try {
-    const response = await fetch('/api/incident', {
+    const url = id ? '/api/incident?id=' + id : '/api/incident';
+    const response = await fetch(url, {
       method, headers: { Authorization: 'Bearer ' + token }, redirect: 'error', credentials: 'omit'
     });
     const data = await response.json();

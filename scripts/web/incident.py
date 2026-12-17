@@ -15,6 +15,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('preserve', help='request the configured incident window now')
+    commands.add_parser('request', help='look up an incident request').add_argument('id', type=int)
     commands.add_parser('latest', help='show the latest preservation request')
     commands.add_parser('web-token', help='enable local incident access and replace any previous token')
     commands.add_parser('init-key', help='create a new incident key without replacing an existing key')
@@ -37,6 +38,8 @@ def main(argv=None):
     try:
         if args.command == 'preserve':
             report = window.preserve()
+        elif args.command == 'request':
+            report = window.lookup(args.id)
         elif args.command == 'latest':
             report = window.latest()
         elif args.command == 'web-token':

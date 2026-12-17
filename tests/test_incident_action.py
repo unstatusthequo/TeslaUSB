@@ -56,3 +56,19 @@ def test_no_ack_on_failed_save(client, monkeypatch):
     monkeypatch.setattr(vault, '_free', lambda: 0)
     assert client.post('/api/incident', headers=headers).status_code == 503
     assert window.latest() is None
+
+
+def test_newer_request_does_not_hide_prior_result(client, monkeypatch, capsys):
+    import json
+    import incident
+
+    headers = {'Authorization': 'Bearer ' + window.web_token()['token']}
+    monkeypatch.setattr('time.time', lambda: 1700000000)
+    first = client.post('/api/incident', headers=headers).json
+    monkeypatch.setattr('time.time', lambda: 1700001000)
+    second = client.post('/api/incident', headers=headers).json
+    assert client.get('/api/incident', headers=headers).json == second
+    assert client.get('/api/incident?id=1', headers=headers).json == first
+    assert client.get('/api/incident?id=invalid', headers=headers).status_code == 400
+    assert incident.main(['request', str(first['id'])]) == 0
+    assert json.loads(capsys.readouterr().out) == first
