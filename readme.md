@@ -220,7 +220,7 @@ Replace `1` with the returned request number. The local web process collects cli
 
 1. Run `sudo python3 scripts/web/incident.py web-token` on a trusted console. Save the token privately. Repeating this command invalidates the previous token. The token allows requests and status checks. It grants no access to video or release commands.
 2. Open `http://127.0.0.1/incident` on the Pi. From another computer, use an SSH tunnel such as `ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local` with your SSH account, hostname and configured web port. Open `http://127.0.0.1:8080/incident` on that computer. The page accepts loopback connections only.
-3. Enter the token and select **Unlock**. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window extends that request. You can close the page after confirmation.
+3. Enter the token and select **Unlock**. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window in the same time zone extends that request and keeps the cameras required by either press. You can close the page after confirmation.
 
 | Result | What it means |
 | --- | --- |
@@ -230,7 +230,9 @@ Replace `1` with the returned request number. The local web process collects cli
 | Partial | Some copies succeeded. Check the missing camera names and times. |
 | Failed | No copy verified. Check the clock, key, recording mounts and vault space. |
 
-The collector reads timestamped Tesla MP4s from the archive and already mounted camera volumes. It tries the archive first and saves one recognized original per camera and filename timestamp. It waits for stable writes and complete container headers. It never changes USB mode or the watchdog. Sources can rotate before copying. A gap cannot distinguish an overwritten clip from one never recorded. Clock drift, repeated daylight-saving hours, short clips and incorrect filename zones can make coverage estimates wrong.
+The collector reads timestamped Tesla MP4s from the archive and already mounted camera volumes. It tries the archive first and saves one recognized original per camera and filename timestamp. It waits for stable writes and complete container headers. It never changes USB mode or the watchdog. If a mode switch holds the recording lock, the collector retries the scan before deciding which clips are missing. Sources can rotate before copying. A gap cannot distinguish an overwritten clip from one never recorded. Clock drift, repeated daylight-saving hours, short clips and incorrect filename zones can make coverage estimates wrong.
+
+After an interrupted copy, the collector can use an archived MP4 with the same filename, size, modification time, SHA-256 and camera metadata. It keeps the original signed selection and ID. The request report lists the last matching archive path tried per ID in `archive_recovery_attempts`. This unsigned record describes an attempt. Check the vault for the result.
 
 Each saved clip has its own signed vault ID. Use [vault status and verification](#verify-a-signed-incident-offline) for each ID before relying on a copy. Request results describe collection time. They do not track later damage or release. The local request database and token digest live in `/var/lib/teslausb-incidents.requests`. The window and its coverage estimate are unsigned. Existing vault size and reserve limits apply to copies.
 

@@ -550,6 +550,7 @@ def test_recover_admitted_original_after_rotation(window, rotated, monkeypatch):
     assert report['ids'] == vault.inventory()['ids'] == [key]
     assert vault.status(key)['selection'] == [original]
     assert original.startswith('present/')
+    assert report['archive_recovery_attempts'] == {key: 'archive/RecentClips/' + destination.name}
     payload, = file_safety.VAULT.glob('*.clip')
     assert payload.read_bytes() == destination.read_bytes()
 
@@ -568,4 +569,5 @@ def test_rotation_refuses_unverified_or_released_source(window, rotated, change)
     assert window.latest()['state'] == 'failed'
     assert not list(file_safety.VAULT.glob('*.clip'))
     assert vault.inventory()['ids'] == [key]
+    assert not window.latest()['archive_recovery_attempts']
     assert destination.exists()

@@ -514,6 +514,53 @@ def protect_clip(name, remember):
         return _run(directory, saved, pins)
 
 
+@contextmanager
+def confirm_protections(keys):
+    """Keep releases out from the signed-history recheck through the request commit."""
+    with _session():
+        current = set()
+        for key in keys:
+            try:
+                history = _read(key)['evidence']
+                if (history and history['preserved_ns'] is not None
+                        and history['events'][-1]['event'] != 'released'):
+                    current.add(key)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        yield current
+
+
+def resume_clip(key, candidates, record_attempt):
+    """Return None only for an interrupted intent before signed admission."""
+    if not _ID.fullmatch(key):
+        raise ValueError('invalid incident ID')
+    with _session() as directory:
+        if not _present(file_safety.VAULT / (key + '.json')):
+            if any(entry.name.startswith(key) for entry in file_safety.VAULT.iterdir()):
+                raise ValueError('missing admission for existing incident')
+            return None
+        data = _read(key)
+        if not data['evidence'] or len(data['items']) != 1:
+            raise ValueError('expected a signed single clip')
+        path, item = next(_payloads(data))
+        if data['evidence']['events'] or _present(path):
+            return _run(directory, data, {})
+        for name in candidates:
+            if (not name.startswith('archive/') or name == item['name']
+                    or Path(name).name != Path(item['name']).name):
+                continue
+            with ExitStack() as lifetime:
+                pins = {}
+                try:
+                    alternate = _inspect(name, pins, lifetime)
+                except (OSError, ValueError):
+                    continue
+                if alternate == dict(item, name=name):
+                    record_attempt(key, name)
+                    return _run(directory, data, {item['name']: pins[name]})
+        return _retry(directory, data)
+
+
 def resume(key):
     with _session() as directory:
         return _retry(directory, _read(key))
