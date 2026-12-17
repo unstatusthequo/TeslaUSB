@@ -142,6 +142,25 @@ class TestSaveCredentialsGeneric:
         monkeypatch.setattr(svc, "CLOUD_PROVIDER_CREDS_PATH", path)
         yield path
 
+    def test_explicit_save_changes_destination_but_refresh_does_not(self, tmp_creds, tmp_path):
+        svc.save_credentials("drive", {"access_token": "synthetic"})
+        original = svc._load_creds()
+        conf = tmp_path / "cloud-drain.conf"
+        conf.write_text('token = {"access_token":"rotated"}\n')
+        svc._capture_refreshed_token(original, str(conf))
+        refreshed = svc._load_creds()
+        assert refreshed["_destination_id"] == original["_destination_id"]
+        assert json.loads(refreshed["token"]) == {"access_token": "rotated"}
+        conf.write_text('token = {"access_token":"rotated twice"}\n')
+        svc._capture_refreshed_token(original, str(conf))
+        assert json.loads(svc._load_creds()["token"]) == {"access_token": "rotated twice"}
+        conf.write_text('token = {"access_token":"stale"}\n')
+        svc.save_credentials_generic("b2", {"account": "simulated"}, obscure_keys=[])
+        next_account = svc._load_creds()
+        assert next_account["_destination_id"] != original["_destination_id"]
+        svc._capture_refreshed_token(original, str(conf))
+        assert svc._load_creds() == next_account
+
     def test_round_trip_form_no_obscure(self, tmp_creds):
         """B2-style: secret stored verbatim (no obscure)."""
         svc.save_credentials_generic(

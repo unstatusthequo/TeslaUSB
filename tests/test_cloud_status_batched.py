@@ -1,29 +1,3 @@
-"""Phase 5.5 — get_sync_status_for_events single-query batching.
-
-Pins the contract of the batched UI status lookup and verifies that
-``get_sync_status_for_events`` issues exactly ONE SQL query against
-``cloud_synced_files`` regardless of how many event names are
-requested (the legacy code issued one ``SELECT … LIKE '%name%' …
-LIMIT 1`` per event — typical UI request: 30 events → 30 queries).
-
-Tests cover:
-
-* empty input returns empty dict (legacy parity)
-* single name returns single-status dict
-* multiple names — each gets its own most-recent-match status
-* substring (LIKE) semantics preserved (exact-name in path)
-* "most recent wins" — when a name matches multiple rows, the row
-  with the most recent ``synced_at`` is the one returned
-* unresolved names land as ``None`` (legacy parity)
-* exact query count: ONE statement against ``cloud_synced_files`` per
-  call regardless of N
-* a row that matches multiple names independently populates each name
-  (not "first name wins for the row")
-* DB error → empty-skeleton dict (best-effort, UI degrades gracefully)
-
-Bonus: the per-row scan stops once every name has been resolved.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -47,6 +21,12 @@ def _seed(conn, rows):
             "VALUES (?, ?, ?)",
             (fp, st, sa),
         )
+        if st == "synced":
+            conn.execute(
+                """INSERT INTO cloud_verification
+                   (file_path, inventory, target, level, checked_at)
+                   VALUES (?, '{"front.mp4":[1]}', ?, 'size', 0)""", (fp, svc._target()),
+            )
     conn.commit()
 
 
@@ -56,12 +36,11 @@ def cloud_db(tmp_path, monkeypatch):
     so ``_init_cloud_tables`` returns this DB on connect.
     """
     db_path = str(tmp_path / "cloud_sync.db")
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    conn.executescript(svc._CLOUD_TABLES_SQL)
+    conn = svc._init_cloud_tables(db_path)
     conn.commit()
     conn.close()
     monkeypatch.setattr(svc, "CLOUD_ARCHIVE_DB_PATH", db_path, raising=True)
+    monkeypatch.setattr(svc, "_load_provider_creds", lambda: {"fake": True})
     return db_path
 
 
@@ -125,39 +104,22 @@ class TestGetSyncStatusBatched:
             "2026-05-12_11-00-00": None,
         }
 
-    def test_most_recent_match_wins(self, cloud_db):
-        # The same event has two cloud rows (e.g. two clips inside the
-        # event dir). The MOST RECENT synced_at must be the returned
-        # status — same semantics as the legacy LIMIT 1 ORDER BY DESC.
-        c = _conn_for(cloud_db)
-        try:
-            _seed(c, [
-                ("SentryClips/2026-05-12_10-00-00/front.mp4", "failed",
-                 "2026-05-12T11:00:00"),
-                ("SentryClips/2026-05-12_10-00-00/back.mp4", "synced",
-                 "2026-05-12T12:00:00"),  # newer
+    def test_child_and_substrings_never_prove_event_completion(self, cloud_db):
+        with _conn_for(cloud_db) as conn:
+            _seed(conn, [
+                ("SentryClips/event/front.mp4", "synced", "2026-05-12"),
+                ("SavedClips/event_longer", "synced", "2026-05-12"),
             ])
-        finally:
-            c.close()
+        assert svc.get_sync_status_for_events(["event"]) == {"event": None}
 
-        out = svc.get_sync_status_for_events(["2026-05-12_10-00-00"])
-        assert out == {"2026-05-12_10-00-00": "synced"}
-
-    def test_substring_match_semantics_preserved(self, cloud_db):
-        # The legacy LIKE '%name%' means a name is matched anywhere in
-        # file_path. Verify that's still true (e.g. matches inside a
-        # nested SentryClips path).
-        c = _conn_for(cloud_db)
-        try:
-            _seed(c, [
-                ("SentryClips/2026-05-12_10-00-00/front-2026-05-12_10-00-15.mp4",
-                 "synced", "2026-05-12T11:00:00"),
+    def test_identical_event_names_require_the_folder(self, cloud_db):
+        with _conn_for(cloud_db) as conn:
+            _seed(conn, [
+                ("SentryClips/event", "synced", "2026-05-12"),
+                ("SavedClips/event", "failed", None),
             ])
-        finally:
-            c.close()
-
-        out = svc.get_sync_status_for_events(["2026-05-12_10-00-00"])
-        assert out == {"2026-05-12_10-00-00": "synced"}
+        expected = {"event": "pending", "SentryClips/event": "synced", "SavedClips/event": "failed"}
+        assert svc.get_sync_status_for_events(list(expected)) == expected
 
     def test_db_error_returns_skeleton(self, cloud_db, monkeypatch):
         # Simulate a SQL error during the batched query — function must
@@ -168,7 +130,7 @@ class TestGetSyncStatusBatched:
                 self.row_factory = real.row_factory
 
             def execute(self, sql, *args, **kwargs):
-                if "cloud_synced_files" in sql and "WHERE file_path LIKE" in sql:
+                if "cloud_synced_files" in sql and "WHERE c.file_path IN" in sql:
                     raise sqlite3.OperationalError("simulated DB busy")
                 return self._real.execute(sql, *args, **kwargs)
 
@@ -211,7 +173,7 @@ class TestSingleQueryInvariant:
         c = _conn_for(cloud_db)
         try:
             _seed(c, [
-                (f"SentryClips/{names[i]}/front.mp4", "synced",
+                (f"SentryClips/{names[i]}", "synced",
                  f"2026-05-12T11:{i:02d}:00")
                 for i in range(5)
             ])
@@ -308,28 +270,10 @@ class TestSingleQueryInvariant:
 
 class TestCrossRowMatching:
 
-    def test_row_matching_two_names_populates_both(self, cloud_db):
-        # An ``ArchivedClips`` filename like
-        # ``2026-05-12_10-00-00-2026-05-12_10-00-15-front.mp4`` could in
-        # theory match two timestamp queries. The function must
-        # populate BOTH names independently — not stop at the first.
-        c = _conn_for(cloud_db)
-        try:
-            _seed(c, [
-                ("ArchivedClips/2026-05-12_10-00-00-2026-05-12_10-00-15-front.mp4",
-                 "synced", "2026-05-12T11:00:00"),
-            ])
-        finally:
-            c.close()
-
-        out = svc.get_sync_status_for_events([
-            "2026-05-12_10-00-00",
-            "2026-05-12_10-00-15",
-        ])
-        assert out == {
-            "2026-05-12_10-00-00": "synced",
-            "2026-05-12_10-00-15": "synced",
-        }
+    def test_flat_clip_does_not_verify_an_event(self, cloud_db):
+        with _conn_for(cloud_db) as conn:
+            _seed(conn, [("ArchivedClips/event-front.mp4", "synced", "2026-05-12")])
+        assert svc.get_sync_status_for_events(["event"]) == {"event": None}
 
 
 # ---------------------------------------------------------------------------
@@ -346,13 +290,13 @@ class TestMaxBatchCap:
         try:
             _seed(c, [
                 # Match a name within first 500 (index 5).
-                ("SentryClips/2026-05-12_10-00-005-event.mp4",
+                ("SentryClips/2026-05-12_10-00-005",
                  "synced", "2026-05-12T11:00:00"),
                 # Match a name within first 500 (index 499).
-                ("SavedClips/2026-05-12_10-00-499-event.mp4",
+                ("SavedClips/2026-05-12_10-00-499",
                  "synced", "2026-05-12T11:00:00"),
                 # Match a name BEYOND the cap (index 700).
-                ("ArchivedClips/2026-05-12_10-00-700-event.mp4",
+                ("SavedClips/2026-05-12_10-00-700",
                  "synced", "2026-05-12T11:00:00"),
             ])
         finally:
@@ -374,7 +318,7 @@ class TestMaxBatchCap:
         c = _conn_for(cloud_db)
         try:
             _seed(c, [
-                ("SentryClips/2026-05-12_10-00-00-event.mp4",
+                ("SentryClips/2026-05-12_10-00-00",
                  "synced", "2026-05-12T11:00:00"),
             ])
         finally:

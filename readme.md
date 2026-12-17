@@ -58,6 +58,8 @@ At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A
 
 **The archive shares the card with the recordings.** Copy important footage to another device. For optional uploads, configure a provider and destination under **Cloud**. Select `ArchivedClips` for the local copies of recent footage. The [cloud guide](docs/CLOUD_ARCHIVE.md) covers rclone providers and folder selection.
 
+Open **Cloud > Sync Queue > Recent backup checks** to see which files still need repair. TeslaUSB checks every event file before it reports a verified backup. [Check the verification level and retry an incomplete event](docs/CLOUD_ARCHIVE.md#check-an-event-backup).
+
 ## Check the previous session
 
 Open **Settings** > **System Health** > **Previous Session**. An interrupted session means TeslaUSB did not confirm a completed shutdown. A failed service can also cause this result. The cause is unknown. Check recent recordings and copy important footage to separate storage. An orderly stop cannot confirm that the car finished writing a clip or that the filesystem is clean.
