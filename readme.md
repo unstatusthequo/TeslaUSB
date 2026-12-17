@@ -149,6 +149,46 @@ To [review unresolved pairs](#review-local-archive-conflicts), open System Healt
 
 For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
 
+## Lock originals in the incident vault
+
+Use an authenticated administrator shell on the Pi, locally or over SSH. No internet connection, cloud account or mode switch is needed. Run these commands from the installation directory. Replace the sample path with an actual event directory.
+
+```sh
+event=archive/SavedClips/2026-01-02_03-04-05
+sudo python3 scripts/web/incident.py plan "$event"
+```
+
+Use `archive/` for the exact path under the local archive, including older flat files. Use `present/` or `edit/` for a path under TeslaCam on the **currently mounted** recording or edit view. For one file, append its filename. For several cameras, pass several paths separated by spaces. An event includes all supported video filenames, `event.json` and `thumb.png` if present. Review the list for missing cameras. The preview cannot discover clips that have already rotated out.
+
+Check the names, SHA-256 hashes, required bytes, available bytes and `fits` before proceeding. Preview reads the originals without saving them. Use its full `id` and repeat the same paths in order.
+
+```sh
+id=PASTE_PREVIEW_ID
+sudo python3 scripts/web/incident.py lock "$id" "$event"
+sudo python3 scripts/web/incident.py status "$id"
+```
+
+**Wait for protected.** The command runs in the foreground. Hashing large files can take minutes. A pending request can still lose access to a rotating source after an interruption. Partial means the files have different states. Check each file. A failed copy can indicate a changed source, a verification error or insufficient space. Empty, fresh or detectably truncated clips need another preview after writing stops. Stable opaque files keep their original bytes even if playback fails.
+
+After an interruption, use `list` to find recorded IDs. Run `status` to recheck the saved hashes. Use `resume` to retry missing copies against the original selection. A changed selection requires a new preview. Existing copies stay in place.
+
+```sh
+sudo python3 scripts/web/incident.py list
+sudo python3 scripts/web/incident.py resume "$id"
+```
+
+The private directory `/var/lib/teslausb-incidents` has a 4 GiB budget, with up to 256 files per request. It uses free space on demand. It leaves the largest of the configured setup reserve (default 5 GiB), archive minimum and critical disk threshold, plus an 8 MiB margin for overhead. Competing writes can reduce available space. No locked copy rotates to admit another. The vault requires Linux with unnamed temporary files and durable directory sync. It stays outside USB images, the local archive, conflict copies and cloud sync. Ordinary sources still rotate.
+
+**Local protection cannot survive every drive failure or administrator action.** A matching hash checks local bytes. It provides no independent backup, immutable storage or proof of capture time. Save a separate copy before release. An administrator can read each original at its reported `payload` filename under the private directory.
+
+**Release permanently deletes the selected vault copies.** Check the ID and contents first. Repeat the ID explicitly. The Pi records the release locally before removal and retains the selection and receipt. If interrupted, repeat the release command to finish. A paired status grant cannot release anything.
+
+```sh
+sudo python3 scripts/web/incident.py release "$id" --confirm "$id"
+```
+
+For the [manifest](https://github.com/unstatusthequo/TeslaUSB/issues/13) and [incident window](https://github.com/unstatusthequo/TeslaUSB/issues/14) integrations, use `services.incident_vault.plan(paths)`, then `lock(preview['id'], paths)`. Persist that ID for `resume(id)` and `status(id)`. The version 1 report includes the request time in Unix nanoseconds, exact relative names, source modification times, byte counts, SHA-256 hashes, local payload names and individual states. Only a fully protected selection is complete. Independent verification remains false.
+
 ## Review local archive conflicts
 
 Open **Settings** > **System Health** > **Archive conflicts** on a phone or computer. The count groups jobs by the complete path within TeslaCam. Two events with a file named `front.mp4` stay separate. Ordinary pending work and an offline drive alone do not raise this count. Use **Failed Jobs** for exhausted retries.

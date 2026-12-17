@@ -10,9 +10,12 @@ Every code path that deletes files MUST call is_protected_file() first.
 import logging
 import os
 from enum import Enum
+from pathlib import Path
 from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
+
+VAULT = Path('/var/lib/teslausb-incidents')
 
 # Lazy-load GADGET_DIR to avoid circular imports at module level
 _gadget_dir = None
@@ -26,33 +29,34 @@ def _get_gadget_dir():
     return _gadget_dir
 
 
-def is_protected_file(path: str) -> bool:
-    """Check whether a file path is protected from deletion.
-
-    Protected files:
-    - Any ``*.img`` file inside GADGET_DIR (the USB disk images)
-
-    Args:
-        path: Absolute or relative path to check.
-
-    Returns:
-        True if the file MUST NOT be deleted/overwritten.
-    """
+def _resolve(path: Path) -> Path:
     try:
-        real = os.path.realpath(path)
-    except (OSError, ValueError):
-        return False
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        return path.resolve()
 
-    # Protect *.img files in the gadget directory
-    if real.lower().endswith(".img"):
-        gadget = _get_gadget_dir()
-        if real.startswith(gadget + os.sep) or real == gadget:
-            logger.warning(
-                "BLOCKED: attempt to delete/overwrite protected IMG file: %s",
-                real,
-            )
+
+def _reserved(path: Path, vault: Path) -> bool:
+    return ".conflicts" in path.parts or path.is_relative_to(vault)
+
+
+def is_protected_file(path: str) -> bool:
+    """Protect incident and conflict trees even with no readable ledger."""
+    try:
+        candidate = Path(path).absolute()
+        vault = _resolve(VAULT)
+        real = _resolve(candidate)
+        if _reserved(candidate, VAULT) or _reserved(real, vault):
             return True
-
+        # unlink removes the directory entry even when the link points outside.
+        if candidate.is_symlink() and _reserved(_resolve(candidate.parent), vault):
+            return True
+        if real.name.lower().endswith(".img") and real.is_relative_to(_get_gadget_dir()):
+            logger.warning("BLOCKED: protected IMG file: %s", real)
+            return True
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("Cannot establish safe deletion for %s: %s", path, exc)
+        return True
     return False
 
 
@@ -69,10 +73,7 @@ def safe_remove(path: str) -> bool:
         OSError: If removal fails for a reason other than file-not-found.
     """
     if is_protected_file(path):
-        logger.error(
-            "REFUSED to delete protected file: %s — IMG files must never be deleted",
-            path,
-        )
+        logger.error("REFUSED to delete protected file: %s", path)
         return False
     try:
         os.remove(path)
@@ -123,8 +124,7 @@ def safe_delete_archive_video(path: str) -> DeleteResult:
     The helper:
 
     * Refuses to delete any file flagged by :func:`is_protected_file`
-      (currently: ``*.img`` files inside ``GADGET_DIR``) — returns
-      ``DeleteOutcome.PROTECTED``.
+      and returns ``DeleteOutcome.PROTECTED``.
     * Reads the file size BEFORE removing so the caller can update its
       bytes-freed accounting.
     * Returns ``DeleteOutcome.MISSING`` for ``FileNotFoundError`` so
@@ -187,20 +187,17 @@ def safe_rmtree(path: str) -> bool:
     """
     import shutil
 
-    if not os.path.isdir(path):
+    if not os.path.isdir(path) or is_protected_file(path):
         return False
 
-    # Scan for protected files before removing anything
-    for dirpath, _dirnames, filenames in os.walk(path):
-        for fname in filenames:
-            full = os.path.join(dirpath, fname)
-            if is_protected_file(full):
-                logger.error(
-                    "REFUSED to rmtree %s — contains protected file: %s",
-                    path,
-                    full,
-                )
+    errors = []
+    for directory, dirs, files in os.walk(path, onerror=errors.append):
+        for name in dirs + files:
+            if is_protected_file(os.path.join(directory, name)):
                 return False
+    if errors:
+        logger.warning("Refusing to remove incompletely scanned tree %s: %s", path, errors[0])
+        return False
 
     shutil.rmtree(path)
     return True
