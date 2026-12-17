@@ -40,7 +40,7 @@ If playback fails, the map viewer checks the selected camera file. It distinguis
 
 **Possibly encrypted** means an opaque file came from `EncryptedClips` or the viewer found a top-level MP4 protection header (`pssh`). A bad header alone proves nothing about encryption. The viewer checks a limited number of container headers. It cannot verify every frame, confirm encryption, or decrypt video. It never asks for keys.
 
-Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original. The automatic SD archive still requires a complete MP4 structure and may reject an opaque file.
+Once the file stops changing, choose **Download original** for that camera or **Download ZIP** for the event. Both preserve the original bytes. If you have a cloud provider connected, you can also choose **Archive to Cloud** for the source event in the clips panel. The upload uses the destination folder configured when the worker starts. Manual archives copy the whole event folder when it contains an MP4 or TS file. For other events and flat sessions, they copy only the selected MP4, TS, MOV, AVI, and MKV files. Check the copy before deleting any original. The automatic SD archive still requires a complete MP4 structure and may reject an opaque file.
 
 ## Download an event
 

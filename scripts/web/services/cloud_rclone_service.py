@@ -980,13 +980,25 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
         return
 
     try:
-        from config import CLOUD_ARCHIVE_REMOTE_PATH, CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
+        from config import CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
+        from services.cloud_verification import cloud_settings
+
+        settings = cloud_settings()
+        provider = PROVIDERS.get(settings.provider)
+        if not provider or not settings.remote_path.strip():
+            raise RuntimeError("No cloud destination configured.")
+        backend = provider["rclone_type"]
+        allowed = _GENERIC_RCLONE_TYPES if backend is None else (backend,)
+        if creds.get("type") not in allowed:
+            raise RuntimeError("Cloud provider mismatch. Please reconnect your provider.")
+        if creds != _load_creds():
+            raise RuntimeError("Cloud connection changed while waiting. Please retry.")
 
         logger.info("Archive starting: %s (%d files, %d bytes, is_event_dir=%s)",
                      rel_path, len(files), total_size, is_event_dir)
 
         conf_path = _write_temp_conf(creds)
-        remote_base = f"{RCLONE_REMOTE_NAME}:{CLOUD_ARCHIVE_REMOTE_PATH}"
+        remote_base = f"{RCLONE_REMOTE_NAME}:{settings.remote_path}"
         max_mbps = CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
 
         # Memory-constrained flags for Pi Zero 2W (512MB RAM)

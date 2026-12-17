@@ -147,9 +147,13 @@ class TestManualUploadCoordination:
     """
 
     @pytest.fixture(autouse=True)
-    def _reset_coordinator_and_status(self):
+    def _reset_coordinator_and_status(self, tmp_path, monkeypatch):
         """Reset task_coordinator + _archive_status between tests."""
         from services import task_coordinator
+        config = tmp_path / "config.yaml"
+        config.write_text("cloud_archive: {provider: onedrive, remote_path: OldFolder}")
+        monkeypatch.setattr("config.CONFIG_YAML", str(config))
+        monkeypatch.setattr(svc, "_load_creds", lambda: {"type": "onedrive"})
         with task_coordinator._lock:
             task_coordinator._current_task = None
             task_coordinator._task_started = 0.0
@@ -228,9 +232,15 @@ class TestManualUploadCoordination:
         # Indexer slot was never released by us — clean up.
         task_coordinator.release_task('indexer')
 
-    def test_worker_acquires_slot_when_idle(self, monkeypatch):
+    @pytest.mark.parametrize("provider, backend", [
+        ("onedrive", "onedrive"), ("google-drive", "drive"), ("generic", "s3"),
+    ])
+    def test_worker_acquires_slot_when_idle(self, tmp_path, monkeypatch, provider, backend):
         """When no other task holds the slot, worker acquires & runs."""
         from services import task_coordinator
+
+        (tmp_path / "config.yaml").write_text(f"cloud_archive: {{provider: {provider}}}")
+        monkeypatch.setattr(svc, "_load_creds", lambda: {"type": backend})
 
         # Make the rclone subprocess calls succeed without actually invoking rclone.
         class _FakeResult:
@@ -255,7 +265,7 @@ class TestManualUploadCoordination:
             rel_path='SentryClips/2026-05-12_06-00',
             files=['front.mp4'],
             total_size=1000,
-            creds={'type': 'onedrive'},
+            creds={'type': backend},
             is_event_dir=True,
         )
 
@@ -295,6 +305,33 @@ class TestManualUploadCoordination:
         # Either the worker captured the error or the finally cleared running.
         assert task_coordinator.is_busy() is False
 
+    @pytest.mark.parametrize("settings, account", [
+        ("cloud_archive: {provider: onedrive, remote_path: []}", "onedrive"),
+        ("cloud_archive: {provider: onedrive, remote_path: ''}", "onedrive"),
+        ("cloud_archive: {}", "onedrive"),
+        ("cloud_archive: {provider: dropbox}", "dropbox"),
+        ("cloud_archive: {provider: dropbox}", "onedrive"),
+        ("cloud_archive: {provider: generic}", "onedrive"),
+    ])
+    def test_worker_stops_if_destination_invalid_or_account_changed(
+            self, tmp_path, monkeypatch, settings, account):
+        from services import task_coordinator
+        from unittest.mock import Mock
+
+        (tmp_path / "config.yaml").write_text(settings)
+        monkeypatch.setattr(svc, "_load_creds", lambda: {"type": account})
+        transport = Mock()
+        monkeypatch.setattr(svc.subprocess, "run", transport)
+        monkeypatch.setattr(svc, "_write_temp_conf", Mock())
+        monkeypatch.setattr(svc, "_remove_temp_conf", lambda: None)
+        svc._archive_worker(str(tmp_path), "RecentClips/event", ["event-front.mov"],
+                            10, {"type": "onedrive"}, False)
+        transport.assert_not_called()
+        svc._write_temp_conf.assert_not_called()
+        assert svc.get_archive_status()["error"]
+        assert not svc.get_archive_status()["completed"]
+        assert not task_coordinator.is_busy()
+
     @pytest.mark.parametrize("folder, suffix", [
         ("SavedClips", "mp4"), ("RecentClips", "mp4"), ("SavedClips", "mov"),
     ])
@@ -321,21 +358,22 @@ class TestManualUploadCoordination:
             (directory / "other").mkdir()
             (directory / "other/old.mp4").write_bytes(b"unrelated")
         transferred = {}
-        destination = f"/{folder}/{event}" if folder == "SavedClips" else f"/{folder}"
+        destination = f"{svc.RCLONE_REMOTE_NAME}:NewFolder/{folder}"
+        if folder == "SavedClips":
+            destination += f"/{event}"
 
         def transport(command, **kwargs):
             if "copy" in command:
-                assert command[-1].endswith(destination)
+                assert command[-1] == destination
                 root = Path(command[-2])
                 files = [p for p in root.rglob("*") if p.is_file()]
                 transferred.update({p.name: p.read_bytes() for p in files})
             if "copyto" in command:
                 source = Path(command[-2])
-                assert command[-1].endswith(f"{destination}/{source.name}")
+                assert command[-1] == f"{destination}/{source.name}"
                 transferred[source.name] = source.read_bytes()
             return CompletedProcess(command, 0, "", "")
 
-        monkeypatch.setattr(svc, "_load_creds", lambda: {"type": "test"})
         monkeypatch.setattr(svc, "_write_temp_conf", lambda _: "unused")
         monkeypatch.setattr(svc, "_remove_temp_conf", lambda: None)
         monkeypatch.setattr(svc, "_capture_refreshed_token", lambda _: None)
@@ -347,6 +385,7 @@ class TestManualUploadCoordination:
         thread.assert_not_called()
         assert svc.archive_event(folder, event, str(tmp_path))[0]
         thread.return_value.start.assert_called_once()
+        (tmp_path / "config.yaml").write_text("cloud_archive: {provider: onedrive, remote_path: NewFolder}")
         worker = thread.call_args.kwargs
         worker["target"](*worker["args"])
         assert svc.get_archive_status()["completed"]
