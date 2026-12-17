@@ -315,6 +315,7 @@ print('private', file=sys.stderr)
 response = (Path(path) / 'response').read_bytes()
 if response == b'timeout':
     time.sleep(30)
+    response = bytes([99, 1])
 if response == b'replace':
     (Path(path) / 'diskseq').write_text('9')
     response = bytes([50])
