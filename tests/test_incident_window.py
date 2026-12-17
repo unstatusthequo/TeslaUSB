@@ -359,3 +359,36 @@ def test_stale_recording_does_not_hide_other_events(window, archive, monkeypatch
     monkeypatch.setattr('time.time', lambda: NOW + 500)
     window.collect()
     assert window.latest()['state'] == 'protected'
+
+
+def test_overdue_request_on_boot_waits_for_media(window, archive, monkeypatch):
+    window.preserve()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    elapsed = [0]
+    monkeypatch.setattr(window.time, 'monotonic', lambda: elapsed[0])
+
+    def mount_after_first_pass(seconds):
+        if not elapsed[0]:
+            assert window.latest()['state'] == 'collecting'
+            clip(archive, -60, 'front')
+            elapsed[0] = 150
+        else:
+            raise SystemExit
+
+    monkeypatch.setattr(window._WAKE, 'wait', mount_after_first_pass)
+    with pytest.raises(SystemExit):
+        window.run()
+    assert window.latest()['state'] == 'protected'
+
+
+def test_busy_vault_is_not_missing_footage(window, archive, monkeypatch):
+    clip(archive, -60, 'front')
+    window.preserve()
+    window.collect()
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    with vault._session():
+        window.collect()
+    assert window.latest()['state'] == 'collecting'
+    window.collect()
+    assert window.latest()['state'] == 'protected'
+    assert len(vault.inventory()['ids']) == 1

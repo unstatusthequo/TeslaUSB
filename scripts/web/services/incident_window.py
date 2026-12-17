@@ -21,6 +21,7 @@ from services.archive_queue import recording_mounts
 _WAKE = threading.Event()
 _ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 _SEGMENT = 60
+_GRACE = 120
 
 
 @contextmanager
@@ -212,20 +213,22 @@ def _protect(db, request, slot, prior, names, final):
     for name in names:
         try:
             return vault.protect_clip(name, remember)['state'] == 'protected'
+        except BlockingIOError:
+            raise
         except (ValueError, OSError):
             if bound:
                 raise
     return False
 
 
-def _collect(db, row):
+def _collect(db, row, ready):
     request = row['id']
     db.execute("UPDATE requests SET state='collecting' WHERE id=? AND state='received'", (request,))
     clips = {(c['stamp'], c['angle']): c for c in db.execute(
         'SELECT * FROM clips WHERE request=?', (request,))}
     settle = max(config.ARCHIVE_QUEUE_STABLE_WRITE_AGE_SECONDS,
                  config.ARCHIVE_QUEUE_RECENT_CLIPS_STABLE_WRITE_AGE_SECONDS)
-    final = time.time() >= row['end'] + _SEGMENT + settle + 120
+    final = ready and time.time() >= row['end'] + _SEGMENT + settle + _GRACE
     found = _candidates(row)
     slots = clips.keys() | found.keys()
     expected = set(row['angles'].split(','))
@@ -237,6 +240,9 @@ def _collect(db, row):
         prior = clips.get(slot)
         try:
             protected = _protect(db, request, slot, prior, found.get(slot, []), final)
+        except BlockingIOError:
+            # Another vault operation can prevent verification of intact copies.
+            return
         except (OSError, ValueError, KeyError, TypeError):
             protected = False
         if protected:
@@ -260,21 +266,23 @@ def _collect(db, row):
                (state, json.dumps(missing), problem, request, row['taps']))
 
 
-def collect():
+def collect(*, ready=True):
     if not file_safety.incident_requests().exists():
         return
     with _database() as db, ExitStack() as stack:
         directory = files._directory(stack, file_safety.incident_requests())
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for row in db.execute("SELECT * FROM requests WHERE state IN ('received','collecting')").fetchall():
-            _collect(db, row)
+            _collect(db, row, ready)
 
 
 def run():
+    # An overdue request can outlive a reboot and race recording mounts.
+    finish_after = time.monotonic() + _GRACE
     while True:
         _WAKE.clear()
         try:
-            collect()
+            collect(ready=time.monotonic() >= finish_after)
         except _ERRORS:
             logging.exception('Incident collection interrupted, will retry')
         _WAKE.wait(15)
