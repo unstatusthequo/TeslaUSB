@@ -65,6 +65,8 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(cloud))
     monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
     monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path / 'mount'))
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+    assert not alert_sources.collect(AlertQueue(tmp_path / 'alerts.db', clock=clock))
     with closing(sqlite3.connect(request)) as db, db:
         db.executescript("""
             CREATE TABLE requests(id INTEGER, state TEXT, problem TEXT, start INTEGER);
@@ -91,6 +93,7 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     assert not alert_sources.collect(queue)
+    assert [e.source for e in alert_sources._archive() if e.kind == 'sentry'] == ['park']
     with closing(sqlite3.connect(local)) as db, db:
         db.execute("INSERT INTO archive_queue VALUES('/SentryClips/new/file.mp4','dead_letter','2020-01-01')")
     with closing(sqlite3.connect(cloud)) as db, db:
@@ -129,6 +132,8 @@ def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypa
     monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'absent'))
     monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
     monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+    monkeypatch.setattr('os.path.ismount', lambda p: False)
+    assert not alert_sources.collect(AlertQueue(tmp_path / 'alerts.db', clock=clock))
     monkeypatch.setattr('os.path.ismount', lambda p: p == tmp_path / 'part1-ro')
     directory = tmp_path / 'part1-ro/TeslaCam/SentryClips'
     (directory / 'park').mkdir(parents=True)
@@ -438,7 +443,7 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
     with closing(sqlite3.connect(history)) as db, db:
         db.execute('CREATE TABLE archive_queue(source_path TEXT, status TEXT, enqueued_at TEXT)')
         db.executemany("INSERT INTO archive_queue VALUES(?,'copied','2021-01-01')",
-                       [(f'/SentryClips/park/{i}.mp4',) for i in range(3000)])
+                       [(f'/SentryClips/park{i}/front.mp4',) for i in range(3000)])
         db.execute("INSERT INTO archive_queue VALUES('/SentryClips/last/file.mp4','copied',NULL)")
 
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
@@ -453,7 +458,7 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
 
     monkeypatch.setattr(queue, 'record_many', concurrent)
     assert not alert_sources.collect(queue)
-    assert len(batches) > 1 and max(batches) <= 256
+    assert sum(batches) == 3001 and max(batches) <= 256
     sub, messages = capture()
     assert queue.deliver(sub) == 0
     with closing(sqlite3.connect(history)) as db, db:

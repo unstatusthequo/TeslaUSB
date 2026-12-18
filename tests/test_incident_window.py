@@ -44,6 +44,7 @@ def test_preserve(archive, monkeypatch, capsys):
     assert received['state'] == 'received'
     from services import incident_window as window
     assert window.latest() == received
+    assert list(window.request_states()) == [(received['id'], NOW - 60, 'received')]
     assert (received['start'], received['end']) == (NOW - 60, NOW + 60)
     for angle in ANGLES:
         for offset in (-120, -60, 0, 60):

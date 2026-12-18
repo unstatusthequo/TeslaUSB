@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 from services import network_policy
-from services.recorded_position import _coordinates, _inside, _number, _MAX_ZONE_RADIUS_M
+from services.recorded_position import shareable_position, validated_zones
 
 
 _STATES = {
@@ -94,13 +94,8 @@ class Subscription:
         if position is None:
             return None
         lat, lon = position
-        if not _coordinates(lat, lon) or (lat == 0 and lon == 0):
+        if not shareable_position(lat, lon, validated_zones(private_zones)):
             return None
-        for x, y, radius in private_zones:
-            if not _coordinates(x, y) or not _number(radius, 1, _MAX_ZONE_RADIUS_M):
-                raise ValueError('Invalid privacy zone')
-            if _inside(lat, lon, (x, y, radius)):
-                return None
         resources = {}
         if location is True:
             resources['location'] = (lat, lon)

@@ -1,40 +1,16 @@
 """Poll existing observations without attaching alert work to any producer."""
 
-from contextlib import closing
 from itertools import islice
 import os
 from pathlib import Path
 import sqlite3
 
 import config
-from services import file_safety, incident_vault, recording_status
+from services import archive_queue, cloud_archive_service, incident_window, recording_status
 from services.private_alerts import Event
 
 
 _BATCH = 256
-
-
-def _read(path, table, columns):
-    path = Path(path)
-    if not path.exists():
-        return
-    if path.is_symlink():
-        raise OSError('Unexpected database link')
-    uri = path.as_uri() + '?mode=ro'
-    cursor = 0
-    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
-        last = db.execute(f'SELECT max(rowid) FROM {table}').fetchone()[0]
-    while last and cursor < last:
-        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
-            rows = db.execute(f"""
-                SELECT rowid, {columns} FROM {table}
-                WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
-            """, (cursor, last, _BATCH)).fetchall()
-        if not rows:
-            break
-        cursor = rows[-1][0]
-        for row in rows:
-            yield row[1:]
 
 
 def _recording():
@@ -52,25 +28,22 @@ def _recording():
 
 
 def _incidents():
-    root = file_safety.incident_requests()
-    if root.exists():
-        incident_vault._check_root(root)
-        for key, start, state in _read(root / 'requests.db', 'requests', 'id, start, state'):
-            if type(key) is not int or type(start) is not int:
-                continue
-            try:
-                event = Event('incident', f'{key}:{start}', state)
-            except ValueError:
-                continue
-            yield event
+    for key, start, state in incident_window.request_states():
+        if type(key) is not int or type(start) is not int:
+            continue
+        try:
+            yield Event('incident', f'{key}:{start}', state)
+        except ValueError:
+            continue
 
 
 def _sentry():
     mount = Path(config.RO_MNT_DIR) / 'part1-ro'
     directory = mount / 'TeslaCam' / 'SentryClips'
-    if (not os.path.ismount(mount) or directory.parent.is_symlink()
-            or directory.is_symlink() or not directory.is_dir()):
-        return
+    if not os.path.ismount(mount):
+        raise FileNotFoundError(mount)
+    if directory.parent.is_symlink() or directory.is_symlink():
+        raise OSError('Unexpected Sentry directory link')
     with os.scandir(directory) as entries:
         for item in entries:
             if item.is_dir(follow_symlinks=False):
@@ -86,23 +59,21 @@ def _archive_key(path):
 
 
 def _archive():
-    rows = _read(config.MAPPING_DB_PATH, 'archive_queue',
-                 "source_path, status, CAST(strftime('%s', enqueued_at) AS INTEGER)")
-    for path, state, when in rows:
+    previous = None
+    for path, state, when in archive_queue.alert_observations(config.MAPPING_DB_PATH):
         if not isinstance(path, str) or not Path(path).name:
             continue
-        if state != 'dead_letter' and '/SentryClips/' not in path:
-            continue
         key = _archive_key(path)
-        if key.startswith('SentryClips/'):
+        if key.startswith('SentryClips/') and key != previous:
+            previous = key
             yield Event('sentry', key.split('/')[1], 'detected', when)
         if state == 'dead_letter':
             yield Event('archive', key, 'failed')
 
 
 def _cloud():
-    for path, state in _read(config.CLOUD_ARCHIVE_DB_PATH, 'cloud_synced_files', 'file_path, status'):
-        if state == 'dead_letter' and isinstance(path, str) and Path(path).name:
+    for path in cloud_archive_service.dead_letter_paths(config.CLOUD_ARCHIVE_DB_PATH):
+        if isinstance(path, str) and Path(path).name:
             yield Event('cloud', _archive_key(path), 'failed')
 
 
@@ -116,6 +87,9 @@ def collect(queue):
         while True:
             try:
                 events = list(islice(source, _BATCH))
+            except FileNotFoundError:
+                # Optional sources may appear later. Leave their first poll pending.
+                break
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 unavailable.append(name)
                 break

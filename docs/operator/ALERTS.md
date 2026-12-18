@@ -1,6 +1,6 @@
 # Receive private alerts
 
-Alerts start off. Use one trusted receiver for one owner. The foreground command polls every 30 seconds after each batch. It installs no listener, service or startup task. Leaving the command stopped can miss short-lived events. On the first successful poll of each source, the worker records existing events without sending them. Open incident requests and confirmed recording gaps still alert. A missing database or unmounted directory can look empty, so start with sources available.
+Alerts start off. Use one trusted receiver for one owner. The foreground command polls every 30 seconds after each batch. It installs no listener, service or startup task. Leaving the command stopped can miss short-lived events. On the first successful poll of each source, the worker records existing events without sending them. Open incident requests and confirmed recording gaps still alert. If a database or the Sentry directory is missing, the worker waits for that source before recording its starting state. Events already present when it returns count as history on that first poll.
 
 ## Set up the receiver
 

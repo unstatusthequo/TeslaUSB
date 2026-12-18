@@ -72,6 +72,17 @@ _KNOWN_CLOUD_ROOTS = ("ArchivedClips", "RecentClips", "SentryClips",
 _EVENT_FOLDER_NAMES = ("SentryClips", "SavedClips")
 
 
+def dead_letter_paths(db_path):
+    """Yield terminal failures without starting a worker or migrating the database."""
+    from services.sqlite_observations import read_pages
+
+    for path, in read_pages(db_path, 'SELECT max(rowid) FROM cloud_synced_files', """
+        SELECT rowid, file_path FROM cloud_synced_files
+        WHERE rowid > ? AND rowid <= ? AND status='dead_letter' ORDER BY rowid LIMIT ?
+    """):
+        yield path
+
+
 def canonical_cloud_path(file_path: str) -> str:
     """Normalize a cloud-sync ``file_path`` to canonical relative form.
 

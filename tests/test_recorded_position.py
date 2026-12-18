@@ -31,6 +31,14 @@ def pair(owner, scope='location'):
     return handle, {'Authorization': f'Bearer {token}'}
 
 
+def test_sharing_rejects_invalid_zone_and_hidden_fix():
+    from services.recorded_position import shareable_position, validated_zones
+
+    with pytest.raises(ValueError):
+        validated_zones([(10, 20, 0)])
+    assert not shareable_position(10, 20, validated_zones([(10, 20, 50)]))
+
+
 def test_position_has_separate_permission_and_is_off_by_default():
     owner = StatusService(wall_clock=Mock(return_value=NOW.timestamp()))
     client = Client(owner.app)
