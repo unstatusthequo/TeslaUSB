@@ -85,10 +85,12 @@ def _cloud():
 
 def collect(queue):
     """Return unavailable source names. A source failure leaves other alerts usable."""
+    # Both Sentry sources must see the same baselines regardless of poll order.
+    ready = queue.baselines()
     unavailable = []
     for name, read in [('recording', _recording), ('incident', _incidents),
                        ('sentry', _sentry), ('archive', _archive), ('cloud', _cloud)]:
-        baseline = queue.needs_baseline(name)
+        baseline = name not in ready
         source = read()
         while True:
             try:
@@ -104,5 +106,5 @@ def collect(queue):
                 if baseline:
                     queue.finish_baseline(name)
                 break
-            queue.record_many(events, baseline=baseline, source=name)
+            queue.record_many(events, source=name, ready=ready)
     return unavailable

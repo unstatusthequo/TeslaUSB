@@ -4,7 +4,7 @@
 
 ### Private alerts
 
-- [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [optional owner alerts](docs/operator/ALERTS.md) for Sentry events, incident requests, recording gaps and archive failures. The mount and archive track history separately. A late source cannot silence a new Sentry detection from the other source. New incident windows can alert even if they close before the first poll. It queues text alerts across restarts and respects quiet hours and metered limits. A trusted Python client can request separate, revocable access to event details.
+- [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [private alerts](docs/operator/ALERTS.md) for Sentry, incident requests, camera gaps and archive failures. The drive and archive share initial Sentry history. A late mount still allows new archive detections. Alerts survive restarts and respect quiet hours and metered limits.
 
 ### Offline trip search
 

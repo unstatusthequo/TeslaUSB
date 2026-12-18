@@ -1,14 +1,18 @@
 # Receive private alerts
 
-Alerts start off. Use one trusted receiver for one owner. The foreground command polls every 30 seconds after each batch. It installs no listener, service or startup task. Leaving the command stopped can miss short-lived events. On the first successful poll of each source, the worker records existing events without sending them. Open requests, incident windows starting at or after the alert database was initialized, and confirmed recording gaps still alert. A window can start before the tap. A terminal request with an earlier start counts as history on the first poll. A missing database or unmounted drive delays that first poll. A mounted drive without a Sentry folder counts as empty. The mount and archive remember their starting folders separately. A new detection from either can alert once under the same ID. If a database or drive disappears after a successful poll, the terminal reports the source as unavailable.
+Alerts default to off. The foreground command polls 30 seconds after each batch. It installs no service. Events can disappear between polls.
+
+Each source skips existing events on its first successful scan. Open requests, incident windows starting at or after queue creation and confirmed camera gaps still alert. A window can start before the tap. Missing sources start later. A mounted drive without a Sentry folder counts as empty. The terminal reports sources that disappear.
+
+The drive and archive both skip Sentry folders seen on the first poll that reaches either source. If one starts later, its first scan can include new events. The active source can still alert on them unless the late scan dates them more than 14 hours before queue creation. This margin allows for local drive times. Incorrect clocks or recent archive timestamps can misclassify late history.
 
 ## Set up the receiver
 
-Use a private HTTPS endpoint that accepts JSON via POST. Restrict access to the sender on your private network. The command checks the server certificate, sends no login credentials and follows no redirects. Keep secrets out of the URL. A generic message webhook that posts every request can produce duplicates.
+Use one private HTTPS receiver per owner. Restrict access to your network. The command verifies certificates, sends no credentials and ignores redirects. Keep secrets out of the URL.
 
-The receiver must save the `Idempotency-Key` and the owner's notification together before returning a 2xx response. On a repeated key, acknowledge the previous notification without posting another. A lost reply or a power cut after acceptance can cause a retry with the same ID and a different delay flag or state.
+Save the POST notification and its `Idempotency-Key` together before returning 2xx. Acknowledge repeated keys without posting again. After a lost reply or power cut, the same ID can carry a different state or delay flag.
 
-A typical body looks like this.
+A typical notification looks like this.
 
 ```json
 {"id":"95fbb0963adf320dcce23b2da2bd1fd3","kind":"incident","state":"collecting","delayed":false}
@@ -41,7 +45,7 @@ Treat the state as an observation. An incident can change while the alert waits.
 
 The worker attempts at most eight alerts per pass. A deferred alert, a retry or a wait of at least one minute sets `delayed`. Delay starts at first observation, or earlier when a Sentry directory or enqueue timestamp is available. A bad clock can affect delays and quiet hours. Failures back off from 30 seconds to one hour. After a clock rollback, waits longer than one hour become due on the next pass. HTTP 401 or 403 stops delivery until you restore access and restart.
 
-Keep `/var/lib/teslausb-alerts/alerts.db` private and with the same installation and recipient. It stores the ID salt, observed states and retry history. Losing this database starts a new baseline and loses pending alerts. Active issues can alert again. Changing the destination can send pending alerts to the new recipient. The worker stops on a storage error or at 4,096 pages. With 4 KiB pages, a test held about 150,000 historical Sentry entries. Pending alerts also need index space. Check the terminal and available space. Recording and incident collection run independently.
+Keep `/var/lib/teslausb-alerts/alerts.db` private and tied to one installation and recipient. Losing it resets history and drops pending alerts. Changing recipients can expose queued alerts. Storage errors or the 4,096-page limit stop the worker. Check the terminal and available space. Recording and incident collection continue.
 
 ## Authorize extra details in a trusted Python client
 

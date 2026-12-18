@@ -200,15 +200,26 @@ class AlertQueue:
     def record(self, event):
         return self.record_many([event])[0]
 
-    def needs_baseline(self, source):
+    def baselines(self):
         with closing(self._connect()) as db:
-            return not db.execute('SELECT 1 FROM baselines WHERE source=?', (source,)).fetchone()
+            return {row[0] for row in db.execute('SELECT source FROM baselines')}
 
     def finish_baseline(self, source):
         with closing(self._connect()) as db, db:
             db.execute('INSERT OR IGNORE INTO baselines VALUES (?)', (source,))
 
-    def record_many(self, events, *, baseline=False, source=None):
+    def _historical_sentry(self, db, source, ready, event, key):
+        if source in ready:
+            return db.execute("SELECT 1 FROM sentry_history WHERE source IN (?, 'both') AND id=?",
+                              (source, key)).fetchone() is not None
+        # A late scan can include a live event. Allow for local time on FAT volumes.
+        old = event.observed_at is not None and event.observed_at < self.started - 14 * 3600
+        scope = 'both' if old or ready.isdisjoint(('sentry', 'archive')) else source
+        db.execute('INSERT OR IGNORE INTO sentry_history VALUES (?,?)', (scope, key))
+        return True
+
+    def record_many(self, events, *, source=None, ready=frozenset()):
+        baseline = source is not None and source not in ready
         now = int(self.clock())
         keys = []
         with closing(self._connect()) as db, db:
@@ -216,13 +227,9 @@ class AlertQueue:
                 identity = f'{event.kind}:{event.source}'.encode()
                 key = hmac.new(self._salt, identity, hashlib.sha256).hexdigest()[:32]
                 keys.append(key)
-                if event.kind == 'sentry' and source:
-                    if baseline:
-                        db.execute('INSERT OR IGNORE INTO sentry_history VALUES (?,?)', (source, key))
-                        continue
-                    if db.execute('SELECT 1 FROM sentry_history WHERE source=? AND id=?',
-                                  (source, key)).fetchone():
-                        continue
+                if (event.kind == 'sentry' and source
+                        and self._historical_sentry(db, source, ready, event, key)):
+                    continue
                 due = None if baseline and not event.current_at(self.started) else now
                 first = now
                 if event.kind == 'sentry' and event.observed_at is not None:
