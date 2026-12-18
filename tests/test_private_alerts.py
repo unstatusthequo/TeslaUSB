@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -566,3 +566,35 @@ def test_late_incident_database(tmp_path, clock, sources):
         alert_sources.collect(queue)
         queue.deliver(sub)
     assert [(m['kind'], m['state']) for m in messages] == [('incident', 'failed')]
+
+
+@pytest.mark.parametrize('reopen', [False, True])
+@pytest.mark.parametrize('failure', ['stat', 'is_dir'])
+def test_interrupted_drive_scan(tmp_path, clock, monkeypatch, sources, reopen, failure):
+    monkeypatch.setattr('os.path.ismount', lambda p: True)
+    archive = []
+    monkeypatch.setattr(alert_sources, '_archive', lambda: iter(archive))
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    sub, messages = capture()
+
+    def poll():
+        q = AlertQueue(queue.path, clock=clock) if reopen else queue
+        alert_sources.collect(q)
+        return q.deliver(sub)
+
+    entry = Mock()
+    entry.name = 'old'
+    getattr(entry, failure).side_effect = FileNotFoundError
+    with monkeypatch.context() as patch:
+        patch.setattr('os.scandir', lambda p: nullcontext(iter([entry])))
+        assert poll() == 0
+    old = Event('sentry', 'old', 'detected', clock() - 7200)
+    new = Event('sentry', 'new', 'detected', clock() + 20)
+    clock.return_value += 30
+    monkeypatch.setattr(alert_sources, '_sentry', lambda: iter([old, new]))
+    recovered = poll()
+    archive.extend([old, new])
+    assert poll() == 0
+    assert poll() == 0
+    assert recovered == 1 and not messages[0]['delayed']
+    assert messages[0]['id'] == queue.record(new)
