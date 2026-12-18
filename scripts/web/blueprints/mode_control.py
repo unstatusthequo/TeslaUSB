@@ -40,7 +40,7 @@ def stop_mount_watch():
     _stopping.set()
 
 
-def watch_for_mount(start=None):
+def watch_for_mount(on_attached):
     """Retry attachment after boot or a mode switch. Only boot starts workers."""
     _waiting_for_mount.set()
 
@@ -53,8 +53,8 @@ def watch_for_mount(start=None):
                 if not path or not attach_watcher(path):
                     continue
                 _waiting_for_mount.clear()
-                if start is not None and not _stopping.is_set():
-                    start(path)
+                if not _stopping.is_set():
+                    on_attached(path)
                 return
 
     threading.Thread(target=wait, name="teslacam-mount", daemon=True).start()
@@ -180,37 +180,32 @@ def _pause_worker_for_mode_switch() -> bool:
     return True
 
 
+def _catch_up_after_switch(teslacam):
+    """Index archive arrivals missed while the watcher was detached."""
+    from config import MAPPING_ENABLED, MAPPING_DB_PATH
+    if not MAPPING_ENABLED:
+        return
+
+    from services import indexing_worker
+    from services.mapping_service import boot_catchup_scan
+    if teslacam:
+        try:
+            summary = boot_catchup_scan(MAPPING_DB_PATH, teslacam)
+            logger.info(
+                "Post-mode-switch catch-up: scanned=%d, enqueued=%d",
+                summary['scanned'], summary['enqueued'],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Catch-up after mode switch failed: %s", e)
+    indexing_worker.ensure_worker_started()
+
+
 def _resume_worker_after_mode_switch() -> None:
-    """Resume the indexing + archive workers (and trigger a catch-up scan).
-
-    The catch-up scan handles the case where a clip arrived while the
-    workers were paused or while we were swapping mount namespaces — the
-    file-watcher's inotify subscription is invalidated by the unmount,
-    so the watcher alone can't be trusted to notice everything.
-
-    Also lazy-starts both workers if they never started at boot (e.g.
-    the TeslaCam mount wasn't ready when ``web_control.startup`` ran
-    but the user has now switched into present mode).
-    """
+    """Resume both workers now. A pending attachment owns its catch-up scan."""
     try:
         from services import indexing_worker
-        from services.mapping_service import boot_catchup_scan
-        from services.video_service import get_teslacam_path
-        from config import MAPPING_ENABLED, MAPPING_DB_PATH
-        if MAPPING_ENABLED and not _waiting_for_mount.is_set():
-            tc = get_teslacam_path()
-            if tc:
-                try:
-                    summary = boot_catchup_scan(MAPPING_DB_PATH, tc)
-                    logger.info(
-                        "Post-mode-switch catch-up: scanned=%d, enqueued=%d",
-                        summary['scanned'], summary['enqueued'],
-                    )
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("Catch-up after mode switch failed: %s", e)
-            # Lazy-start the worker if a late-arriving mount means the
-            # boot-time start_worker was a no-op.
-            indexing_worker.ensure_worker_started()
+        if not _waiting_for_mount.is_set():
+            _catch_up_after_switch(startup_teslacam_path())
         indexing_worker.resume_worker()
     except Exception as e:  # noqa: BLE001
         logger.warning("Failed to resume indexing worker: %s", e)
@@ -235,7 +230,7 @@ def _restart_watcher_after_mode_switch() -> None:
     if _waiting_for_mount.is_set():
         return
     if not attach_watcher(startup_teslacam_path()):
-        watch_for_mount()
+        watch_for_mount(_catch_up_after_switch)
 
 
 def attach_watcher(teslacam):
