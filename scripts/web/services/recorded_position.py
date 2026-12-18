@@ -70,6 +70,8 @@ class RecordedPosition:
         self._paused = False
         self._ignore_through = datetime.min.replace(tzinfo=timezone.utc)
         self._last_wall = self._ignore_through
+        self._history_floor = self._ignore_through
+        self._history_time = None
         self._fix = None
         self._timer = None
 
@@ -78,6 +80,7 @@ class RecordedPosition:
         if now < self._last_wall:
             self._clear()
             self._ignore_through = max(self._ignore_through, self._last_wall)
+            self._history_floor = max(self._history_floor, self._last_wall)
         self._last_wall = now
         return now
 
@@ -136,6 +139,21 @@ class RecordedPosition:
         self._clear()
         now = self._check_clock()
         self._ignore_through = max(self._ignore_through, now)
+        self._history_floor = max(self._history_floor, now)
+
+    def _history_policy(self, tick):
+        """Read under the owner's lock. Publishing a newer fix does not purge the diary."""
+        if self._paused or self._retention is None:
+            raise PermissionError
+        now = self._check_clock()
+        if self._history_time is not None:
+            previous, then = self._history_time
+            now_for_age = max(now, previous + timedelta(seconds=tick - then))
+        else:
+            now_for_age = now
+        self._history_time = now_for_age, tick
+        cutoff = max(self._history_floor, now_for_age - timedelta(seconds=self._retention))
+        return cutoff, now, self._zones
 
     def publish(self, clip: Optional[SeiSidecar]):
         with self._lock:
