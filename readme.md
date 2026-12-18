@@ -34,6 +34,10 @@ The check reads MP4 headers for the four most recently modified files per camera
 
 The panel compares up to four timestamps from the last five minutes by file modification time. A fresh directory read can still show cached files. The panel marks a nonempty view stale if the newest file is over 150 seconds old, more than five seconds in the future, or the latest camera timestamp stays unchanged for 150 seconds. The car may be idle, or the Pi and car clocks may differ. FAT timestamps can also reflect a different time zone. If a gap persists, check the original clips before they rotate out.
 
+## Receive private alerts
+
+[Run the optional alert command](docs/operator/ALERTS.md) to send Sentry detections, incident status, confirmed camera gaps and terminal archive failures to your own HTTPS receiver. Alerts are off by default. The command sends an opaque ID, the observed state, the type of event and a delay flag. Delivery runs separately from recording and preservation. Keep checking the original clips and incident status when an alert needs attention.
+
 ## Read status from a local client
 
 Developers can use `services.status_service.StatusService` in one trusted Python process. It opens no port and adds no routes to the administration app. There is no remote pairing, background sampler or automatic refresh.

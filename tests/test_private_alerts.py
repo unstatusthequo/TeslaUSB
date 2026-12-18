@@ -1,0 +1,451 @@
+import json
+import sqlite3
+from contextlib import closing
+from unittest.mock import Mock
+
+import pytest
+
+from services import network_policy as network
+from services.private_alerts import AlertQueue, Event, Subscription
+
+
+@pytest.fixture
+def clock(monkeypatch, tmp_path):
+    monkeypatch.setattr(network, 'LEDGER', tmp_path / 'usage.sqlite')
+    monkeypatch.setattr(network, 'current', lambda: network.Link('unmetered'))
+    return Mock(return_value=1704067200)
+
+
+def test_restart_after_lost_ack(tmp_path, clock):
+    accepted = {}
+    attempts = []
+
+    def endpoint(key, body):
+        attempts.append(key)
+        accepted.setdefault(key, json.loads(body))
+        if len(attempts) == 1:
+            raise TimeoutError('lost reply')
+        return 204
+
+    for _ in range(3):
+        queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+        key = queue.record(Event('sentry', 'private-folder', 'detected'))
+        queue.deliver(Subscription(endpoint))
+        clock.return_value += 120
+
+    assert attempts == [key, key]
+    assert accepted == {key: dict(id=key, kind='sentry', state='detected', delayed=False)}
+    assert b'private-folder' not in (tmp_path / 'alerts.db').read_bytes()
+
+
+def capture():
+    messages = []
+
+    def send(key, body):
+        data = json.loads(body)
+        assert key == data['id']
+        messages.append(data)
+        return 200
+
+    return Subscription(send), messages
+
+
+def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
+    import config
+    from services import alert_sources, file_safety, incident_vault, recording_status
+
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
+    root = file_safety.incident_requests()
+    root.mkdir(mode=0o700)
+    request = root / 'requests.db'
+    local = tmp_path / 'mapping.db'
+    cloud = tmp_path / 'cloud.db'
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(local))
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(cloud))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path / 'mount'))
+    with closing(sqlite3.connect(request)) as db, db:
+        db.executescript("""
+            CREATE TABLE requests(id INTEGER, state TEXT, problem TEXT);
+            INSERT INTO requests VALUES(1,'collecting','sensitive');
+            INSERT INTO requests VALUES(2,'failed','sensitive');
+        """)
+    with closing(sqlite3.connect(local)) as db:
+        db.executescript("""
+            CREATE TABLE archive_queue(source_path TEXT, status TEXT, enqueued_at TEXT);
+            INSERT INTO archive_queue VALUES('/part1-ro/TeslaCam/SentryClips/park/front.mp4','pending','2020-01-01');
+            INSERT INTO archive_queue VALUES('/part1/TeslaCam/SentryClips/park/back.mp4','dead_letter','2020-01-01');
+            INSERT INTO archive_queue VALUES('/part1/TeslaCam/SentryClips/park/left.mp4','dead_letter','2020-01-01');
+            INSERT INTO archive_queue VALUES('/part1/TeslaCam/RecentClips/file.mp4','pending','2020-01-01');
+        """)
+    with closing(sqlite3.connect(cloud)) as db:
+        db.executescript("""
+            CREATE TABLE cloud_synced_files(file_path TEXT, status TEXT);
+            INSERT INTO cloud_synced_files VALUES('SentryClips/park','dead_letter');
+            INSERT INTO cloud_synced_files VALUES('SavedClips/trip','failed');
+        """)
+    snapshot = dict(state='active', observation_age_seconds=10,
+                    angles=[dict(state='gap', gap_at='private-time')] * 2)
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: snapshot)
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    sub, messages = capture()
+    assert not alert_sources.collect(queue)
+    with closing(sqlite3.connect(request)) as db, db:
+        db.execute("UPDATE requests SET state='partial' WHERE id=1")
+    assert not alert_sources.collect(queue)
+    assert queue.deliver(sub) == 6
+    assert sorted((m['kind'], m['state']) for m in messages) == [
+        ('archive', 'failed'), ('cloud', 'failed'), ('incident', 'failed'),
+        ('incident', 'partial'), ('recording', 'gap'), ('sentry', 'detected')]
+    assert next(m for m in messages if m['kind'] == 'sentry')['delayed']
+    assert all(word not in json.dumps(messages) for word in ('park', 'private', 'sensitive'))
+    assert not alert_sources.collect(queue)
+    assert queue.deliver(sub) == 0
+
+
+@pytest.mark.parametrize('state,age', [('sleeping', 0), ('stale', 0), ('inaccessible', 0),
+                                       ('active', 151), ('active', None)])
+def test_no_unconfirmed_gaps(state, age, monkeypatch):
+    from services import alert_sources, recording_status
+
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: dict(
+        state=state, observation_age_seconds=age,
+        angles=[dict(state='gap', gap_at='old'), dict(state='pending', gap_at=None)]))
+    assert list(alert_sources._recording()) == []
+
+
+def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypatch):
+    import config
+    from services import alert_sources, file_safety, recording_status
+
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'broken'))
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'absent'))
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+    monkeypatch.setattr('os.path.ismount', lambda p: p == tmp_path / 'part1-ro')
+    directory = tmp_path / 'part1-ro/TeslaCam/SentryClips'
+    (directory / 'park').mkdir(parents=True)
+    (directory / 'link').symlink_to(directory / 'park')
+    (tmp_path / 'broken').write_bytes(b'invalid')
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    sub, messages = capture()
+    assert alert_sources.collect(queue) == ['archive']
+    assert queue.deliver(sub) == 1
+    assert messages[0]['kind'] == 'sentry'
+    assert (tmp_path / 'broken').read_bytes() == b'invalid'
+    assert not (tmp_path / 'absent').exists()
+
+
+def test_burst_offline_quiet_then_budget(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    sub, messages = capture()
+    keys = queue.record_many([Event('incident', str(i), 'received') for i in range(19)])
+    for kind in ('offline', 'restricted'):
+        monkeypatch.setattr(network, 'current', lambda: network.Link(kind))
+        assert queue.deliver(sub) == 0
+    link = network.Link('metered', 'test', 150)
+    monkeypatch.setattr(network, 'current', lambda: link)
+    assert queue.deliver(Subscription(sub.send, quiet=(22, 6))) == 0
+    assert not network.LEDGER.exists()
+    clock.return_value += 6 * 3600
+    assert queue.deliver(Subscription(sub.send, quiet=(22, 6))) == 1
+    assert queue.deliver(sub) == 0
+    assert len(messages) == 1
+    assert 0 < network.status()['upload_bytes_remaining'] < 60
+    link = network.Link('unmetered')
+    assert [queue.deliver(sub) for _ in range(4)] == [8, 8, 2, 0]
+    assert [m['id'] for m in messages] == keys
+    assert all(m['delayed'] for m in messages)
+
+
+def test_network_change_at_reservation(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    queue.record(Event('incident', '1', 'protected'))
+    sub, messages = capture()
+    monkeypatch.setattr(network, 'current', Mock(side_effect=[
+        network.Link('unmetered'), network.Link('restricted')]))
+    assert queue.deliver(sub) == 0
+    assert not messages
+
+
+@pytest.mark.parametrize('code', [301, 401, 403, 429, 500])
+def test_failure_is_not_success_and_spends_budget(code, tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    key = queue.record(Event('archive', 'file', 'failed'))
+    monkeypatch.setattr(network, 'current', lambda: network.Link('metered', 'test', 1024))
+    send = Mock(return_value=code)
+    sub = Subscription(send)
+    assert queue.deliver(sub) == queue.deliver(sub) == 0
+    assert sub.active == (code not in (401, 403))
+    send.assert_called_once()
+    assert network.status()['upload_bytes_remaining'] == 1024 - len(send.call_args.args[1])
+    clock.return_value += 30
+    replacement, messages = capture()
+    assert queue.deliver(replacement) == 1
+    assert messages == [dict(id=key, kind='archive', state='failed', delayed=True)]
+
+
+@pytest.mark.parametrize('location,thumbnail', [(True, None), (False, b'image'), (True, b'image')])
+def test_private_links_and_revocation(tmp_path, clock, location, thumbnail):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    key = queue.record(Event('sentry', 'park', 'detected'))
+    sub, messages = capture()
+    grant = dict(position=(10, 20), private_zones=[(35, 40, 200)], ttl_seconds=60)
+    token = sub.share(key, **grant, location=location, thumbnail=thumbnail, footage=b'video')
+    assert queue.deliver(sub) == 1
+    links = messages[0]['links']
+    assert ('location' in links) == location
+    assert ('thumbnail' in links) == bool(thumbnail)
+    assert all(word not in json.dumps(messages) for word in ('video', 'image', token, 'park'))
+    for field, link in links.items():
+        assert sub.resolve(link, token) == dict(location=(10, 20), thumbnail=thumbnail, footage=b'video')[field]
+        assert sub.resolve(link, 'wrong') is None
+        assert sub.resolve(link + '?token=' + token, token) is None
+    other = sub.share('other', **grant, footage=b'other')
+    assert sub.resolve(links['footage'], other) is None
+    sub.revoke(key)
+    assert sub.resolve(links['footage'], token) is None
+
+
+@pytest.mark.parametrize('position', [(10, 20), (0, 0), (float('nan'), 0), (91, 10)])
+def test_hidden_position_withholds_all_details(position):
+    sub = Subscription(Mock())
+    grant = dict(private_zones=[(10, 20, 200)], ttl_seconds=60, location=True,
+                 thumbnail=b'image', footage=b'video')
+    token = sub.share('event', position=(1, 1), **grant)
+    link = sub.links('event')['thumbnail']
+    assert sub.share('event', position=position, **grant) is None
+    assert sub.links('event') == {}
+    assert sub.resolve(link, token) is None
+
+
+def test_expiry_and_revocation_during_admission(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    key = queue.record(Event('sentry', 'park', 'detected'))
+    send = Mock(return_value=200)
+    sub = Subscription(send, clock=clock)
+    token = sub.share(key, position=(1, 1), private_zones=[], ttl_seconds=1, footage=b'video')
+    link = sub.links(key)['footage']
+    clock.return_value += 1
+    assert sub.resolve(link, token) is None
+    monkeypatch.setattr(network, 'reserve_upload', lambda *_: sub.revoke())
+    assert queue.deliver(sub) == 0
+    send.assert_not_called()
+
+
+def test_https_request_to_fake_receiver(monkeypatch):
+    from services.private_alerts import webhook
+
+    connection = Mock()
+    connection.return_value.getresponse.return_value.status = 302
+    monkeypatch.setattr('http.client.HTTPSConnection', connection)
+    for bad in ('http://example.invalid', 'https://user@example.invalid',
+                'https://example.invalid/?secret=1'):
+        with pytest.raises(ValueError):
+            webhook(bad)
+    assert webhook('https://example.invalid/inbox')('key', b'{}') == 302
+    connection.assert_called_once_with('example.invalid', None, timeout=5)
+    connection.return_value.request.assert_called_once_with(
+        'POST', '/inbox', b'{}', {'Content-Type': 'application/json', 'Idempotency-Key': 'key'})
+    connection.return_value.close.assert_called_once()
+
+
+def test_foreground_command(tmp_path, monkeypatch, capsys, clock):
+    import alerts
+
+    settings = tmp_path / 'settings.json'
+    storage = tmp_path / 'state'
+    monkeypatch.setattr(alerts, 'SETTINGS', settings)
+    monkeypatch.setattr(alerts, 'STORAGE', storage)
+    monkeypatch.setattr(alerts, 'collect', lambda q: q.record(Event('incident', '1', 'received')) and [])
+    sender = Mock(return_value=403)
+    monkeypatch.setattr(alerts, 'webhook', lambda url: sender)
+    assert alerts.main() == 0
+    assert not storage.exists()
+    settings.write_text(json.dumps(dict(enabled=True, endpoint='https://example.invalid')))
+    settings.chmod(0o644)
+    assert alerts.main() == 1
+    sender.assert_not_called()
+    settings.chmod(0o600)
+    assert alerts.main() == 1
+    assert sender.call_count == 1
+    assert 'example.invalid' not in str(capsys.readouterr())
+
+
+def test_late_quiet_hours_and_competing_worker(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    queue.record(Event('recording', 'stamp', 'gap'))
+    clock.return_value += 3599
+    send = Mock(return_value=204)
+    sub = Subscription(send, quiet=(1, 3))
+
+    def advance(*args):
+        with pytest.raises(BlockingIOError):
+            queue.deliver(sub)
+        clock.return_value += 1
+
+    monkeypatch.setattr(network, 'reserve_upload', advance)
+    assert queue.deliver(sub) == 0
+    send.assert_not_called()
+
+
+def test_outbox_rejects_link_to_source(tmp_path, clock):
+    path = tmp_path / 'alerts.db'
+    source = tmp_path / 'source.db'
+    with closing(sqlite3.connect(source)) as db:
+        db.execute('CREATE TABLE requests (id INTEGER)')
+    before = source.read_bytes()
+    path.symlink_to(source)
+    with pytest.raises(OSError):
+        AlertQueue(path, clock=clock)
+    assert source.read_bytes() == before
+
+
+def test_interrupt_between_acceptance_and_local_commit(tmp_path, clock):
+    path = tmp_path / 'alerts.db'
+    queue = AlertQueue(path, clock=clock)
+    key = queue.record(Event('incident', '1', 'collecting'))
+    with pytest.raises(KeyboardInterrupt):
+        queue.deliver(Subscription(Mock(side_effect=KeyboardInterrupt)))
+    clock.return_value += 30
+    sub, messages = capture()
+    assert AlertQueue(path, clock=clock).deliver(sub) == 1
+    assert messages == [dict(id=key, kind='incident', state='collecting', delayed=True)]
+
+
+def test_untrusted_payload_never_reaches_receiver(tmp_path, clock):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    with pytest.raises(ValueError):
+        queue.record(Event('incident', 'request', 'private exception'))
+    sub, messages = capture()
+    assert queue.deliver(sub) == 0
+    assert not messages
+
+
+def test_recipient_change_during_delivery(tmp_path, monkeypatch, clock):
+    import alerts
+
+    settings = tmp_path / 'settings.json'
+    settings.write_text(json.dumps(dict(enabled=True, endpoint='https://example.invalid')))
+    settings.chmod(0o600)
+    monkeypatch.setattr(alerts, 'SETTINGS', settings)
+    monkeypatch.setattr(alerts, 'STORAGE', tmp_path / 'state')
+
+    def collect(queue):
+        queue.record(Event('sentry', 'park', 'detected'))
+        settings.write_text('{"enabled":false}')
+        return []
+
+    monkeypatch.setattr(alerts, 'collect', collect)
+    send = Mock()
+    monkeypatch.setattr(alerts, 'webhook', lambda url: send)
+    assert alerts.main() == 1
+    send.assert_not_called()
+
+
+def test_source_writes_can_finish_during_send(tmp_path, clock, monkeypatch):
+    from services import alert_sources, file_safety, incident_vault
+
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
+    root = file_safety.incident_requests()
+    root.mkdir(mode=0o700)
+    path = root / 'requests.db'
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE requests(id INTEGER PRIMARY KEY, state TEXT);
+            INSERT INTO requests VALUES(1,'received');
+        """)
+
+    def send(key, body):
+        with closing(sqlite3.connect(path, timeout=0)) as db, db:
+            db.execute("UPDATE requests SET state='collecting'")
+        return 500
+
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    queue.record_many(alert_sources._incidents())
+    assert queue.deliver(Subscription(send)) == 0
+    assert list(alert_sources._incidents()) == [Event('incident', '1', 'collecting')]
+
+
+def test_outbox_does_not_adopt_another_database(tmp_path, clock):
+    path = tmp_path / 'source.db'
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('CREATE TABLE requests (id INTEGER)')
+    path.chmod(0o600)
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        AlertQueue(path, clock=clock)
+    assert path.read_bytes() == before
+
+
+def test_outbox_full_aborts_before_network(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    queue.record(Event('incident', '1', 'partial'))
+    original = queue._connect
+
+    def constrained():
+        db = original()
+        db.execute('PRAGMA max_page_count=1')
+        return db
+
+    monkeypatch.setattr(queue, '_connect', constrained)
+    with pytest.raises(sqlite3.OperationalError, match='full'):
+        queue.record_many(Event('sentry', str(i), 'detected') for i in range(500))
+    sub, messages = capture()
+    restored = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    assert restored.deliver(sub) == 1
+    assert messages[0]['state'] == 'partial'
+
+
+def test_grants_release_expired_media_without_link_access(tmp_path, clock):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    owner = Subscription(Mock(), clock=clock)
+    grant = dict(position=(1, 2), private_zones=[], ttl_seconds=1)
+    for i in range(100):
+        assert owner.share(str(i), **grant, footage=b'video')
+        assert len(owner._grants) == 1
+        clock.return_value += 1
+    assert queue.deliver(owner) == 0
+    assert not owner._grants
+    medium = b'x' * (5 * 1024**2)
+    assert owner.share('a', **grant, footage=medium)
+    assert owner.share('b', **grant, footage=medium) is None
+    assert owner.share('a', **grant, thumbnail=medium, footage=medium) is None
+    assert owner.links('a') == owner.links('b') == {}
+
+
+def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monkeypatch):
+    import config
+    from services import alert_sources, file_safety, recording_status
+
+    history = tmp_path / 'history.db'
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(history))
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'none'))
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute('CREATE TABLE archive_queue(source_path TEXT, status TEXT, enqueued_at TEXT)')
+        db.executemany("INSERT INTO archive_queue VALUES(?,'copied','2021-01-01')",
+                       [(f'/SentryClips/park/{i}.mp4',) for i in range(3000)])
+        db.execute("INSERT INTO archive_queue VALUES('/SentryClips/last/file.mp4','copied',NULL)")
+
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    record = queue.record_many
+    batches = []
+
+    def concurrent(events):
+        batches.append(len(events))
+        with closing(sqlite3.connect(history, timeout=0)) as db, db:
+            db.execute("INSERT INTO archive_queue VALUES('/RecentClips/new.mp4','pending',NULL)")
+        return record(events)
+
+    monkeypatch.setattr(queue, 'record_many', concurrent)
+    assert not alert_sources.collect(queue)
+    assert len(batches) > 1 and max(batches) <= 256
+    sub, messages = capture()
+    assert queue.deliver(sub) == 2
+    assert [m['kind'] for m in messages] == ['sentry', 'sentry']
