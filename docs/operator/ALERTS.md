@@ -25,7 +25,7 @@ Treat the state as an observation. An incident can change while the alert waits.
 
 ## Start and stop delivery
 
-1. Configure [trusted Wi-Fi and metered limits](HOTSPOT.md). Unknown links, offline periods and insufficient upload allowance leave alerts queued. Each metered attempt reserves the JSON body size, including failed attempts. Protocol overhead costs extra.
+1. Configure [trusted Wi-Fi and metered limits](HOTSPOT.md). Unknown links, offline periods and insufficient upload allowance leave alerts queued. Each metered attempt reserves the JSON body size, including failed attempts. If the incident changes during reservation, the worker discards the stale alert and keeps the charge. Protocol overhead costs extra.
 2. Create `/etc/teslausb/alerts.json` as root with mode `0600`. Replace the reserved example address with your receiver. Omit `quiet_utc` for delivery at all hours. The example pauses at 22 UTC and resumes at 06 UTC. Use two distinct whole hours from 0 through 23.
 
    ```json

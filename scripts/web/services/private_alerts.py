@@ -212,11 +212,13 @@ class AlertQueue:
                 keys.append(key)
         return keys
 
-    def _attempt(self, db, subscription, row):
+    def _attempt(self, db, subscription, key):
         now = int(self.clock())
         if not subscription.active or subscription.muted(now):
             return None
-        key = row['id']
+        row = db.execute('SELECT * FROM alerts WHERE id=? AND due<=?', (key, now)).fetchone()
+        if row is None:
+            return False
         data = dict(id=key, kind=row['kind'], state=row['state'],
                     delayed=bool(row['delayed'] or now - row['first_seen'] >= 60))
         links = subscription.links(key)
@@ -230,8 +232,12 @@ class AlertQueue:
             return None
         retry = min(3600, 30 << min(row['attempts'], 7))
         with db:
-            db.execute("""UPDATE alerts SET delayed=1, attempts=attempts+1, due=?
-                          WHERE id=?""", (now + retry, key))
+            claimed = db.execute("""
+                UPDATE alerts SET delayed=1, attempts=attempts+1, due=?
+                WHERE id=? AND due<=? AND state=?
+            """, (now + retry, key, now, row['state']))
+            if not claimed.rowcount:
+                return False
         if (not subscription.active or subscription.muted(self.clock())
                 or links != subscription.links(key)):
             return None
@@ -255,12 +261,12 @@ class AlertQueue:
             raise ValueError('Expected a batch of 1 to 100 alerts')
         with self.path.open('rb') as lock, closing(self._connect()) as db:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rows = db.execute("""
-                SELECT * FROM alerts WHERE due <= ? ORDER BY due, rowid LIMIT ?
+            keys = db.execute("""
+                SELECT id FROM alerts WHERE due <= ? ORDER BY due, rowid LIMIT ?
             """, (int(self.clock()), limit)).fetchall()
             sent = 0
-            for row in rows:
-                accepted = self._attempt(db, subscription, row)
+            for key, in keys:
+                accepted = self._attempt(db, subscription, key)
                 if accepted is None:
                     break
                 sent += accepted

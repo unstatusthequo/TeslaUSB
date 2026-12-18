@@ -449,3 +449,34 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
     sub, messages = capture()
     assert queue.deliver(sub) == 2
     assert [m['kind'] for m in messages] == ['sentry', 'sentry']
+
+
+def test_later_alert_uses_latest_state_after_earlier_send(tmp_path, clock):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    first = queue.record(Event('sentry', 'first', 'detected'))
+    later = queue.record(Event('incident', 'later', 'received'))
+    messages = []
+
+    def send(key, body):
+        messages.append(json.loads(body))
+        if key == first:
+            assert queue.record(Event('incident', 'later', 'protected')) == later
+        return 204
+
+    receiver = Subscription(send)
+    assert queue.deliver(receiver) == 2
+    assert [(m['id'], m['state']) for m in messages] == [(first, 'detected'), (later, 'protected')]
+    assert queue.deliver(receiver) == 0
+
+
+def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, monkeypatch):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    key = queue.record(Event('incident', 'later', 'collecting'))
+    sub, messages = capture()
+    with monkeypatch.context() as patch:
+        patch.setattr(network, 'reserve_upload',
+                      lambda *_: queue.record(Event('incident', 'later', 'partial')))
+        assert queue.deliver(sub) == 0
+    assert not messages
+    assert queue.deliver(sub) == 1
+    assert messages == [dict(id=key, kind='incident', state='partial', delayed=True)]
