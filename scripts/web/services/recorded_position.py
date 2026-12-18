@@ -40,6 +40,21 @@ def _inside(lat, lon, zone):
     return distance <= meters + _ZONE_ROUNDING_MARGIN_M
 
 
+def validated_zones(zones):
+    result = []
+    for lat, lon, radius in zones:
+        if not _coordinates(lat, lon) or not _number(radius, 1, _MAX_ZONE_RADIUS_M):
+            raise ValueError('Invalid private zone')
+        result.append((lat, lon, radius))
+    return tuple(result)
+
+
+def shareable_position(lat, lon, zones):
+    """Check a fix against validated private zones before disclosing it."""
+    return (_coordinates(lat, lon) and (lat, lon) != (0, 0)
+            and not any(_inside(lat, lon, zone) for zone in zones))
+
+
 def _latest(clip):
     start = clip.mvhd_creation_time_utc
     if not isinstance(start, datetime) or start.utcoffset() != timedelta(0):
@@ -102,12 +117,7 @@ class RecordedPosition:
             self._zones = ()
             if type(retention_seconds) is not int or not 1 <= retention_seconds <= 86400:
                 raise ValueError('Retention must be 1 to 86400 seconds')
-            zones = []
-            for lat, lon, radius in private_zones:
-                if not _coordinates(lat, lon) or not _number(radius, 1, _MAX_ZONE_RADIUS_M):
-                    raise ValueError('Invalid private zone')
-                zones.append((lat, lon, radius))
-            self._zones = tuple(zones)
+            self._zones = validated_zones(private_zones)
             if self._paused:
                 self._discard_history()
             self._retention = retention_seconds
@@ -178,8 +188,7 @@ class RecordedPosition:
             self._clear()
             self._ignore_through = recorded
             remaining = self._retention - (observed - recorded).total_seconds()
-            if (remaining <= 0 or not _coordinates(lat, lon) or (lat == 0 and lon == 0)
-                    or any(_inside(lat, lon, zone) for zone in self._zones)):
+            if remaining <= 0 or not shareable_position(lat, lon, self._zones):
                 return
             self._timer = threading.Timer(remaining, self._expire)
             self._timer.daemon = True

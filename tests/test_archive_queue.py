@@ -629,6 +629,17 @@ class TestEnqueueManyAtomicity:
 # Status counts
 # ---------------------------------------------------------------------------
 
+def test_alert_observations(db):
+    paths = ['/SentryClips/event/front.mp4', '/RecentClips/idle.mp4', '/RecentClips/lost.mp4']
+    enqueue_many_for_archive(paths, db_path=db)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE archive_queue SET status='dead_letter' WHERE source_path=?", (paths[2],))
+    conn.commit()
+    conn.close()
+    assert [(p, s) for p, s, _ in archive_queue.alert_observations(db)] == [
+        (paths[0], 'pending'), (paths[2], 'dead_letter')]
+
+
 class TestGetQueueStatus:
     def test_empty_returns_zero_for_every_known_status(self, db):
         counts = get_queue_status(db_path=db)

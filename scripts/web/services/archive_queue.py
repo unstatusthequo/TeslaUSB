@@ -1205,6 +1205,18 @@ def delete_source_gone(*, older_than_hours: Optional[int] = None,
                 pass
 
 
+def alert_observations(db_path):
+    """Yield Sentry observations and terminal failures without initializing the queue."""
+    from services.sqlite_observations import read_pages
+
+    yield from read_pages(db_path, 'SELECT max(rowid) FROM archive_queue', """
+        SELECT rowid, source_path, status, CAST(strftime('%s', enqueued_at) AS INTEGER)
+        FROM archive_queue WHERE rowid > ? AND rowid <= ?
+        AND (status='dead_letter' OR instr(source_path, '/SentryClips/') > 0)
+        ORDER BY rowid LIMIT ?
+    """)
+
+
 def get_queue_status(db_path: Optional[str] = None) -> Dict[str, int]:
     """Return per-status counts for the queue.
 
