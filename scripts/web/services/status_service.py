@@ -94,10 +94,11 @@ def _position_response(data, environ):
 
 
 class StatusService:
-    def __init__(self, clock=time.monotonic, *, wall_clock=time.time):
+    def __init__(self, clock=time.monotonic, *, wall_clock=time.time, trip_source=None):
         self._clock = clock
         self._lock = threading.Lock()
         self.position = RecordedPosition(self._lock, clock, wall_clock)
+        self._trip_source = trip_source
         self._grants = {}
         self._snapshot = None
 
@@ -120,6 +121,27 @@ class StatusService:
         with self._lock:
             self._grants = {key: grant for key, grant in self._grants.items()
                             if grant.grant_id != grant_id}
+
+    def _trip_access(self, location, media, vehicle):
+        with self._lock:
+            if self._trip_source is None or self._trip_source.vehicle != vehicle:
+                raise PermissionError
+            tick = self._clock()
+            for token, scope in ((location, 'location'), (media, 'media')):
+                if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{64}', token):
+                    raise PermissionError
+                grant = self._grants.get(hashlib.sha256(token.encode('ascii')).digest())
+                if grant is None or grant.scope != scope or tick >= grant.expires_at:
+                    raise PermissionError
+            return self.position._history_policy(tick)
+
+    def search_trips(self, location, media, *, vehicle, day=None, zone='UTC', bounds=None, event=None):
+        policy = self._trip_access(location, media, vehicle)
+        sessions = self._trip_source._search(policy, day, zone, bounds, event)
+        cutoff, _, zones = self._trip_access(location, media, vehicle)
+        if zones != policy[2] or any(session.start <= cutoff for session in sessions):
+            raise PermissionError
+        return sessions
 
     def publish(self, recording, forecast):
         data = _project(recording, forecast)
