@@ -26,6 +26,10 @@ def test_join_timeout_keeps_worker_until_exit(tmp_path, monkeypatch):
         assert not watcher.stop_watcher(timeout=0.01)
         assert not watcher.start_watcher(paths)
         assert watcher._watcher_stop.is_set()
+        # A mount retry must not hold the mode lock for a second join.
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "join", lambda **kw: pytest.fail("joined twice"))
+            assert not watcher.restart_watcher(paths)
     finally:
         release.set()
         worker.join(2)

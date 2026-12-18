@@ -14,7 +14,10 @@ def test_dashboard_waits_for_attempt_without_requiring_success():
     assert unit['Unit']['ConditionPathExists'] == '!/run/teslausb-safe-mode'
 
 
-@pytest.mark.parametrize('arrival', ['boot', 'retry', 'automatic', 'unreadable', 'transient', 'watch-failed'])
+@pytest.mark.parametrize('arrival', [
+    'boot', 'boot-refused', 'boot-partial', 'retry', 'automatic',
+    'unreadable', 'transient', 'watch-failed',
+])
 def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from blueprints import mode_control
@@ -29,7 +32,7 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
     events = []
     cloud = threading.Event()
     mounted = threading.Event()
-    if arrival == 'boot':
+    if arrival.startswith('boot'):
         mounted.set()
 
     def observe(name):
@@ -67,13 +70,19 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
     callbacks = []
     attempts_watch = []
     archive = tmp_path / 'archive'
-    if arrival == 'watch-failed':
+    if arrival in ('watch-failed', 'boot-partial'):
         archive.mkdir()
         monkeypatch.setattr(config, 'ARCHIVE_ENABLED', True)
         monkeypatch.setattr(config, 'ARCHIVE_DIR', str(archive))
 
     def attach(paths):
         attempts_watch.append(list(paths))
+        if len(attempts_watch) == 1:
+            if arrival == 'boot-refused':
+                return False
+            if arrival == 'boot-partial':
+                watched[:] = [str(archive)]
+                return True
         if arrival == 'watch-failed' and len(attempts_watch) == 2:
             watched.clear()
             return False
@@ -142,6 +151,8 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
         assert cloud.wait(6), events
         expected = [str(tmp_path)] + ([str(archive)] if archive.exists() else [])
         assert watched == expected
+        if arrival in ('boot-refused', 'boot-partial'):
+            assert attempts_watch == [expected, expected]
         if arrival == 'watch-failed':
             assert attempts_watch == [[str(archive)], expected, [str(archive)], expected, expected, expected]
         assert len(callbacks) == 4
