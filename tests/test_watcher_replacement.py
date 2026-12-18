@@ -66,6 +66,7 @@ def test_idle_inotify_stops_without_a_filesystem_event(tmp_path, monkeypatch):
 def test_mode_switch_retries_after_slow_worker_exits(tmp_path, monkeypatch):
     import config
     from blueprints import mode_control as mode
+    from services import archive_worker, indexing_worker, mapping_service
 
     archive = tmp_path / "ArchivedClips"
     media = tmp_path / "TeslaCam"
@@ -76,6 +77,18 @@ def test_mode_switch_retries_after_slow_worker_exits(tmp_path, monkeypatch):
     monkeypatch.setattr(mode, "startup_teslacam_path", lambda: str(media))
     monkeypatch.setattr(mode, "_waiting_for_mount", threading.Event())
     monkeypatch.setattr(mode, "_stopping", threading.Event())
+
+    scans = []
+
+    def catch_up(db, path):
+        scans.append(path)
+        return {"scanned": 1, "enqueued": 1}
+
+    monkeypatch.setattr(config, "MAPPING_ENABLED", True)
+    monkeypatch.setattr(mapping_service, "boot_catchup_scan", catch_up)
+    for service in (archive_worker, indexing_worker):
+        monkeypatch.setattr(service, "ensure_worker_started", lambda: True)
+        monkeypatch.setattr(service, "resume_worker", lambda: None)
 
     entered = threading.Event()
     release = threading.Event()
@@ -99,11 +112,14 @@ def test_mode_switch_retries_after_slow_worker_exits(tmp_path, monkeypatch):
             patch.setattr(watcher, "stop_watcher", lambda: stop(timeout=0.01))
             with mode._mode_lock:
                 mode._restart_watcher_after_mode_switch()
+                mode._resume_worker_after_mode_switch()
+                assert not scans
         release.set()
         assert attached.wait(4)
         with mode._mode_lock:
             assert not mode._waiting_for_mount.is_set()
             assert watcher.get_watcher_status()["running"]
+            assert scans == [str(media)]
     finally:
         release.set()
         mode.stop_mount_watch()
