@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from services import network_policy as network
+from services import alert_sources, network_policy as network, recording_status
 from services.private_alerts import AlertQueue, Event, Subscription
 
 
@@ -50,23 +50,51 @@ def capture():
     return Subscription(send), messages
 
 
-@pytest.mark.parametrize('mount_first', [True, False])
-def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch, mount_first):
+@pytest.fixture
+def sources(tmp_path, monkeypatch):
     import config
-    from services import alert_sources, file_safety, incident_vault, recording_status
+    from services import file_safety, incident_vault
 
     monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
     monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'mapping.db'))
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'cloud.db'))
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path / 'mount'))
     root = file_safety.incident_requests()
     root.mkdir(mode=0o700)
-    request = root / 'requests.db'
+    return root
+
+
+@pytest.mark.parametrize('first,second', [('_sentry', '_archive'), ('_archive', '_sentry')])
+@pytest.mark.parametrize('late,age,expected', [
+    (False, 0, 0), (True, 86400, 0), (True, 14 * 3600 + 1, 0), (True, 14 * 3600, 1), (True, 0, 1)])
+def test_sentry_catchup(tmp_path, clock, monkeypatch, sources, first, second, late, age, expected):
+    path = tmp_path / 'alerts.db'
+    sub, _ = capture()
+    event = Event('sentry', 'park', 'detected', clock() - age)
+    monkeypatch.setattr(alert_sources, second, lambda: iter(()))
+
+    def poll():
+        queue = AlertQueue(path, clock=clock)
+        assert not alert_sources.collect(queue)
+        return queue.deliver(sub)
+
+    if late:
+        assert poll() == 0
+    monkeypatch.setattr(alert_sources, first, lambda: iter([event]))
+    assert poll() == 0
+    monkeypatch.setattr(alert_sources, second, lambda: iter([event]))
+    assert poll() == expected
+    assert poll() == 0
+
+
+@pytest.mark.parametrize('mount_first', [True, False])
+def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch, mount_first, sources):
+    request = sources / 'requests.db'
     local = tmp_path / 'mapping.db'
     cloud = tmp_path / 'cloud.db'
-    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(local))
-    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(cloud))
-    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
-    monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path / 'mount'))
-    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
     assert not alert_sources.collect(AlertQueue(tmp_path / 'alerts.db', clock=clock))
     with closing(sqlite3.connect(request)) as db, db:
         db.executescript("""
@@ -125,8 +153,6 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch, mount_fi
 @pytest.mark.parametrize('state,age', [('sleeping', 0), ('stale', 0), ('inaccessible', 0),
                                        ('active', 151), ('active', None)])
 def test_no_unconfirmed_gaps(state, age, monkeypatch):
-    from services import alert_sources, recording_status
-
     monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: dict(
         state=state, observation_age_seconds=age,
         angles=[dict(state='gap', gap_at='old'), dict(state='pending', gap_at=None)]))
@@ -134,24 +160,16 @@ def test_no_unconfirmed_gaps(state, age, monkeypatch):
 
 
 @pytest.mark.parametrize('fresh', [True, False])
-def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypatch, fresh):
-    import config
-    from services import alert_sources, file_safety, recording_status
-
-    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
-    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'broken'))
-    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'absent'))
-    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
-    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypatch, fresh, sources):
     monkeypatch.setattr('os.path.ismount', lambda p: False)
     assert not alert_sources.collect(AlertQueue(tmp_path / 'alerts.db', clock=clock))
-    monkeypatch.setattr('os.path.ismount', lambda p: p == tmp_path / 'part1-ro')
-    directory = tmp_path / 'part1-ro/TeslaCam/SentryClips'
+    monkeypatch.setattr('os.path.ismount', lambda p: p == tmp_path / 'mount/part1-ro')
+    directory = tmp_path / 'mount/part1-ro/TeslaCam/SentryClips'
     directory.parent.mkdir(parents=True)
     if not fresh:
         (directory / 'park').mkdir(parents=True)
         (directory / 'link').symlink_to(directory / 'park')
-    (tmp_path / 'broken').write_bytes(b'invalid')
+    (tmp_path / 'mapping.db').write_bytes(b'invalid')
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     assert alert_sources.collect(queue) == ['archive']
@@ -163,8 +181,8 @@ def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypa
     monkeypatch.setattr('os.path.ismount', lambda p: False)
     assert alert_sources.collect(queue) == ['sentry', 'archive']
     assert queue.deliver(sub) == 0
-    assert (tmp_path / 'broken').read_bytes() == b'invalid'
-    assert not (tmp_path / 'absent').exists()
+    assert (tmp_path / 'mapping.db').read_bytes() == b'invalid'
+    assert not (tmp_path / 'cloud.db').exists()
 
 
 def test_burst_offline_quiet_then_budget(tmp_path, clock, monkeypatch):
@@ -377,14 +395,8 @@ def test_recipient_change_during_delivery(tmp_path, monkeypatch, clock):
     send.assert_not_called()
 
 
-def test_source_writes_can_finish_during_send(tmp_path, clock, monkeypatch):
-    from services import alert_sources, file_safety, incident_vault
-
-    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
-    monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
-    root = file_safety.incident_requests()
-    root.mkdir(mode=0o700)
-    path = root / 'requests.db'
+def test_source_writes_can_finish_during_send(tmp_path, clock, sources):
+    path = sources / 'requests.db'
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""
             CREATE TABLE requests(id INTEGER PRIMARY KEY, state TEXT, start INTEGER);
@@ -449,16 +461,8 @@ def test_grants_release_expired_media_without_link_access(tmp_path, clock):
     assert owner.links('a') == owner.links('b') == {}
 
 
-def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monkeypatch):
-    import config
-    from services import alert_sources, file_safety, recording_status
-
-    history = tmp_path / 'history.db'
-    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(history))
-    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'none'))
-    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path))
-    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
-    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
+def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monkeypatch, sources):
+    history = tmp_path / 'mapping.db'
     with closing(sqlite3.connect(history)) as db, db:
         db.execute('CREATE TABLE archive_queue(source_path TEXT, status TEXT, enqueued_at TEXT)')
         db.executemany("INSERT INTO archive_queue VALUES(?,'copied','2021-01-01')",
@@ -519,31 +523,12 @@ def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, 
     assert messages == [dict(id=key, kind='incident', state='partial', delayed=True)]
 
 
-@pytest.fixture
-def incident_root(tmp_path, monkeypatch):
-    import config
-    from services import file_safety, incident_vault, recording_status
-
-    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
-    monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
-    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
-    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'absent'))
-    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'none'))
-    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
-    root = file_safety.incident_requests()
-    root.mkdir(mode=0o700)
-    return root
-
-
-def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch, incident_root):
-    from services import alert_sources, recording_status
-
-    root = incident_root
+def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch, sources):
     monkeypatch.setattr(recording_status.monitor, 'snapshot',
                         lambda: dict(state='active', observation_age_seconds=1))
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
-    with closing(sqlite3.connect(root / 'requests.db', isolation_level=None)) as db:
+    with closing(sqlite3.connect(sources / 'requests.db', isolation_level=None)) as db:
         db.executescript("""
             CREATE TABLE requests(id INTEGER PRIMARY KEY, start INTEGER, state TEXT);
             INSERT INTO requests VALUES(1, 10, 'cancelled');
@@ -567,13 +552,10 @@ def test_clock_rollback(tmp_path, clock):
     assert messages[0]['id'] == key and messages[0]['delayed']
 
 
-def test_late_incident_database(tmp_path, clock, incident_root):
-    from services import alert_sources
-
-    root = incident_root
+def test_late_incident_database(tmp_path, clock, sources):
     path = tmp_path / 'alerts.db'
     alert_sources.collect(AlertQueue(path, clock=clock))
-    with closing(sqlite3.connect(root / 'requests.db')) as db, db:
+    with closing(sqlite3.connect(sources / 'requests.db')) as db, db:
         db.execute('CREATE TABLE requests(id INTEGER PRIMARY KEY, start INTEGER, state TEXT)')
         db.executemany("INSERT INTO requests(start,state) VALUES(?, 'failed')",
                        [(clock() - 86400,), (clock() + 25,)])
