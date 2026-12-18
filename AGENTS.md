@@ -126,14 +126,24 @@ checkpoints or credentials.
    Never infer permission from a percentage, timeout or missing lock.
    Allow normal compaction when a safe transfer is unavailable.
 
-## Track hardware validation after merge
+## Hand off completed code directly to QA
 
-Send authorized post-merge test handoffs to the existing **TeslaUSB
-Post-merge Hardware QA** chat. Its ID is in
+When coding is done, send the test plan directly to the existing
+**TeslaUSB Post-merge Hardware QA** chat, including for draft PRs.
+Read its current ID from
 `~/.local/share/teslausb-test-pi/hardware-qa.thread` on the Mac mini.
-That chat maintains `deferred-qa.md` in the same directory. Link the PR,
-merged commit, evidence and remaining checks. Separate software results
-from physical validation. Reuse prior tests and avoid duplicate runs.
+Include the PR link, exact head, expected behavior, tests to run, existing
+results and remaining gaps. Send changed revisions back to QA. Reuse
+results for the same tree and environment. Keep software verification
+moving while hardware checks remain open.
+
+QA sends failures directly to the issue owner for correction and retest.
+After the relevant checks pass, QA rechecks the PR head and posts one
+**Verified** comment for that revision. Include the tested SHA, checks,
+results and limits. Use **Verified — software only** when physical
+validation remains open. Record outstanding tests in `deferred-qa.md`.
+Update the same comment when further checks pass. Never certify a failed
+or untested scope. Verification does not authorize merging.
 
 Hardware QA may run isolated synthetic Pi tests only after a Management
 grant and matching reservation. Respect any narrower limits on a test.
@@ -236,8 +246,9 @@ These conventions do not grant permission to publish, merge, or delete.
 
 ## Close out each issue
 
-End every issue chat with a concise summary ready to paste into the main
-**TeslaUSB Management** chat. Include it without waiting for a request.
+Send **TeslaUSB Management** a concise completion notice using the live
+`management.thread` route. Skip progress reports and intermediate sign-offs.
+Keep required resource reservations, releases and safety stops separate.
 
 - Link the issue and PR. State what changed and whether the issue is closed.
 - Link the merge commit and confirm it landed on `main`, or state what
