@@ -13,18 +13,22 @@ import json
 import logging
 import os
 import posixpath
-import shutil
 import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import closing
+from uuid import uuid4
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from services.sqlite_snapshot import snapshot
 from services.cloud_verification import (
     Comparison, ListingUnavailable, Remote, Source, SourceChanged, VerificationError,
     cloud_settings, selection,
 )
+
+from services import network_policy
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +329,7 @@ _sync_lock = threading.Lock()  # legacy: kept for status-read snapshots
 _sync_cancel = threading.Event()  # legacy: aliased to _worker_stop below
 _sync_rclone_proc: Optional[subprocess.Popen] = None
 _startup_recovery_done = False
+_startup_recovery_lock = threading.Lock()
 
 _sync_status: Dict = {
     "running": False,
@@ -356,53 +361,12 @@ _RCLONE_CONF_PATH = os.path.join(_RCLONE_TMPFS_DIR, "rclone.conf")
 # Database Helpers
 # ---------------------------------------------------------------------------
 
-def _check_db_integrity(db_path: str) -> bool:
-    """Run PRAGMA integrity_check on a database file.
-
-    Returns True if the database is healthy, False if corrupt or unreadable.
-    """
-    if not os.path.exists(db_path):
-        return True  # Non-existent DB is fine — will be created fresh
-    try:
-        conn = sqlite3.connect(db_path, timeout=5)
-        result = conn.execute("PRAGMA integrity_check").fetchone()
-        conn.close()
-        return result is not None and result[0] == "ok"
-    except Exception as exc:
-        logger.warning("Integrity check failed for %s: %s", db_path, exc)
-        return False
-
-
-def _handle_corrupt_db(db_path: str) -> None:
-    """Rename a corrupt database aside and log a warning.
-
-    The caller will recreate a fresh database from the schema. The cloud
-    provider is the source of truth for what has been uploaded, so losing
-    the local tracking DB only means files will be re-scanned (fast) and
-    rclone ``--checksum`` will skip files already present on the remote.
-    """
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    corrupt_path = f"{db_path}.corrupt.{ts}"
-    try:
-        os.rename(db_path, corrupt_path)
-        logger.warning(
-            "Corrupt cloud sync database renamed to %s — will rebuild from scratch",
-            corrupt_path,
-        )
-    except OSError as exc:
-        logger.error("Failed to rename corrupt DB %s: %s — deleting instead", db_path, exc)
-        try:
-            os.remove(db_path)
-        except OSError:
-            pass
-    # Also clean up any leftover WAL/SHM files
-    for suffix in ("-wal", "-shm"):
-        wal_path = db_path + suffix
-        if os.path.exists(wal_path):
-            try:
-                os.remove(wal_path)
-            except OSError:
-                pass
+def _check_db_integrity(db_path: str) -> None:
+    """Leave the database and sidecars in place on any failure."""
+    if os.path.exists(db_path):
+        with closing(sqlite3.connect(db_path, timeout=5)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("Cloud tracking database failed integrity check")
 
 
 # ---------------------------------------------------------------------------
@@ -452,30 +416,11 @@ def _migrate_canonicalize_paths_v2(
     if not os.path.exists(db_path):
         # In-memory or about-to-be-created DB: nothing to migrate.
         return (0, 0)
-    # Snapshot first.  shutil.copy2 preserves mtime so the operator
-    # can see when the migration ran. Don't copy-2 over an existing
-    # backup file (a re-attempted migration after a partial crash);
-    # the FIRST snapshot is the source of truth.
-    backup_path = f"{db_path}.bak.v2-canonical-paths"
-    if not os.path.exists(backup_path):
-        try:
-            shutil.copy2(db_path, backup_path)
-            # Best-effort: also copy WAL/SHM if they exist, so the
-            # backup is a coherent snapshot.
-            for suffix in ("-wal", "-shm"):
-                src = db_path + suffix
-                if os.path.exists(src):
-                    shutil.copy2(src, backup_path + suffix)
-            logger.info(
-                "Cloud archive v2 migration: snapshotted DB to %s",
-                backup_path,
-            )
-        except OSError as e:
-            logger.warning(
-                "Cloud archive v2 migration: backup to %s failed (%s); "
-                "proceeding without snapshot",
-                backup_path, e,
-            )
+    if conn.execute("SELECT 1 FROM cloud_synced_files LIMIT 1").fetchone():
+        backup_path = f"{db_path}.bak.v2-canonical-paths"
+        if os.path.lexists(backup_path):
+            backup_path += "." + uuid4().hex
+        snapshot(db_path, backup_path)
 
     rewrites = 0
     merges = 0
@@ -602,10 +547,10 @@ def _migrate_drop_live_event_queue_v4(
       4. Drop the table itself (autoindex from UNIQUE drops with it).
 
     The caller (``_init_cloud_tables``) wraps this in a
-    ``try / except → conn.rollback() → migration_ok=False``
+    rollback on failure
     envelope. On any exception here the version bump is skipped and
     the migration retries on next service start. Crucially, the call
-    site is gated on ``migration_ok`` being True from prior versions
+    site requires all earlier migrations to have succeeded
     so a v2 failure does not allow v4 work to land in a fresh
     implicit transaction that downstream commits would persist
     (review-pr finding #3).
@@ -1928,19 +1873,24 @@ def _release_cloud_pipeline_claims(
 
 
 def _init_cloud_tables(db_path: str) -> sqlite3.Connection:
-    """Open the cloud sync database and ensure all tables exist.
-
-    Runs an integrity check on first access.  If the database is corrupt it
-    is renamed aside and rebuilt from scratch — the cloud provider is the
-    source of truth for uploaded files, so the only cost is a re-scan.
-    """
+    """Return a usable connection only after startup recovery commits."""
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
-
-    # Corruption recovery: detect and quarantine corrupt databases
-    if not _check_db_integrity(db_path):
-        _handle_corrupt_db(db_path)
-
+    _check_db_integrity(db_path)
     conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        _ensure_cloud_schema(conn, db_path)
+        global _startup_recovery_done
+        with _startup_recovery_lock:
+            if not _startup_recovery_done:
+                _recover_cloud_state(conn, startup=True)
+                _startup_recovery_done = True
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _ensure_cloud_schema(conn, db_path):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
@@ -1962,156 +1912,70 @@ def _init_cloud_tables(db_path: str) -> sqlite3.Connection:
     if current < _CLOUD_SCHEMA_VERSION:
         conn.executescript(_CLOUD_TABLES_SQL)
 
-        # Phase 2.7 (v2) — canonicalize all cloud_synced_files.file_path
-        # values. Mixed forms (relative POSIX from the bulk worker,
-        # absolute from queue_event_for_sync, plus rare corrupt rows
-        # like trailing-slash) made dedup unreliable across writers.
-        # The migration is idempotent: rows already in canonical form
-        # are skipped, and rows that collapse to the same canonical
-        # path are merged keeping the higher-priority status (a synced
-        # row beats a pending one).
-        #
-        # Atomicity: the migration's UPDATEs/DELETEs and the version
-        # bump that follows MUST commit together. If the migration
-        # raises, we ``conn.rollback()`` to undo any partial rewrites
-        # and SKIP the version bump entirely so the migration retries
-        # on the next process start. The previous behaviour (log and
-        # fall through) left the DB with one rewritten row + the rest
-        # legacy + version=2 — the migration would never run again and
-        # the dedup contract would be silently broken.
-        migration_ok = True
-        if current < 2:
-            try:
-                _migrate_canonicalize_paths_v2(conn, db_path)
-            except Exception as e:
-                migration_ok = False
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                logger.error(
-                    "Cloud archive v2 migration failed (%s); rolled "
-                    "back partial rewrites and leaving schema at v%d. "
-                    "Migration will retry on next service start. New "
-                    "writes will still be canonical.",
-                    e, current,
-                )
-
-        # v3 (#132): ``previous_last_error`` column for multi-cycle
-        # failure history. The ALTER is **independent** of the v2 path
-        # canonicalization — ``_mark_upload_failure`` writes this column
-        # on every failure, so it MUST exist even when v2 keeps failing
-        # on a corrupt-row install. Run unconditionally; ALTER is
-        # idempotent (duplicate-column OperationalError is caught).
-        # The version bump below is still gated on ``migration_ok`` so
-        # we don't claim full v3 status while v2 work is incomplete.
-        if current < 3:
-            try:
-                conn.execute(
-                    "ALTER TABLE cloud_synced_files "
-                    "ADD COLUMN previous_last_error TEXT"
-                )
-            except sqlite3.OperationalError:
-                pass
-
-        # v4 (#202): drop the orphaned ``live_event_queue`` table left
-        # behind when the standalone Live Event Sync subsystem was
-        # deleted in Wave 4 PR-F4 (issue #184). Gated on
-        # ``migration_ok`` (review-pr finding #3): if v2 failed and
-        # rolled back, we must NOT do v4 work in a fresh implicit
-        # transaction that downstream commits would persist while the
-        # version bump is correctly skipped. The inner try/except
-        # below is the per-version retry envelope.
-        if current < 4 and migration_ok:
-            try:
-                _migrate_drop_live_event_queue_v4(conn, db_path)
-            except Exception as e:  # noqa: BLE001
-                migration_ok = False
-                try:
-                    conn.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
-                logger.error(
-                    "Cloud archive v4 migration failed (%s); rolled "
-                    "back partial work and leaving schema at v%d. "
-                    "Migration will retry on next service start.",
-                    e, current,
-                )
-
-        # v5 (#218 follow-up): adds the ``cloud_archive_meta`` key/value
-        # table and the ``idx_cloud_synced_synced_at`` index. Both are
-        # created idempotently by the ``executescript(_CLOUD_TABLES_SQL)``
-        # call at the top of this block, so no separate migration
-        # function is needed. The table backs the dashboard "Reset
-        # Stats" button (stats_baseline_at row) WITHOUT touching the
-        # dedup-critical cloud_synced_files rows that prevent
-        # already-synced clips from being re-uploaded. The new index
-        # makes the baseline-filtered SUM(file_size) / COUNT(*) queries
-        # in ``get_sync_stats`` cheap even after years of sync history.
-
-        if migration_ok:
-            # Older reconciliations trusted directory and file names alone.
-            conn.execute(
-                """UPDATE cloud_synced_files SET status='pending', synced_at=NULL
-                   WHERE status='synced' AND (
-                       file_path GLOB 'SentryClips/*' OR file_path GLOB 'SavedClips/*'
-                       OR file_path GLOB 'ArchivedClips/*')
-                   AND NOT EXISTS (SELECT 1 FROM cloud_verification v
-                                   WHERE v.file_path=cloud_synced_files.file_path)"""
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO module_versions (module, version, updated_at) "
-                "VALUES (?, ?, ?)",
-                (_CLOUD_MODULE, _CLOUD_SCHEMA_VERSION,
-                 datetime.now(timezone.utc).isoformat()),
-            )
-            conn.commit()
-            logger.info(
-                "Cloud archive tables initialized (v%d) in %s",
-                _CLOUD_SCHEMA_VERSION, db_path,
-            )
-
-    # On first DB access after process start, recover any sessions or
-    # uploads left in a transient state by a crash or service restart.
-    global _startup_recovery_done
-    if not _startup_recovery_done:
-        _startup_recovery_done = True
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT version FROM module_versions WHERE module=?", (_CLOUD_MODULE,)
+        ).fetchone()
+        current = row[0] if row else 0
+        if current >= _CLOUD_SCHEMA_VERSION:
+            conn.rollback()
+            return
+        # Failure reporting uses this additive column even on older schemas.
+        if current < 3 and "previous_last_error" not in {
+            col[1] for col in conn.execute("PRAGMA table_info(cloud_synced_files)")
+        }:
+            conn.execute("ALTER TABLE cloud_synced_files ADD COLUMN previous_last_error TEXT")
+        conn.execute("SAVEPOINT cloud_upgrade")
         try:
-            n_sessions = conn.execute(
-                "UPDATE cloud_sync_sessions SET status = 'interrupted', "
-                "ended_at = ?, error_msg = 'Process restarted' "
-                "WHERE status = 'running'",
-                (datetime.now(timezone.utc).isoformat(),)
-            ).rowcount
-            # Wave 4 PR-B: capture interrupted-upload paths BEFORE
-            # the UPDATE so pipeline_queue can be reset to 'pending'
-            # too (it holds 'in_progress' from the original claim
-            # dual-write).
-            interrupted_paths = [
-                r["file_path"] for r in conn.execute(
-                    "SELECT file_path FROM cloud_synced_files "
-                    "WHERE status = 'uploading'"
-                ).fetchall()
-            ]
-            n_uploads = conn.execute(
-                "UPDATE cloud_synced_files SET status = 'pending', "
-                "retry_count = retry_count WHERE status = 'uploading'"
-            ).rowcount
-            if n_sessions or n_uploads:
-                conn.commit()
-                logger.info(
-                    "Startup recovery: %d stale sessions, %d interrupted uploads reset",
-                    n_sessions, n_uploads,
-                )
-                for fp in interrupted_paths:
-                    _dual_write_pipeline_cloud_synced_state(
-                        fp,
-                        status='pending',
-                    )
-        except Exception as e:
-            logger.warning("Startup recovery failed: %s", e)
+            if current < 2:
+                _migrate_canonicalize_paths_v2(conn, db_path)
+            if current < 4:
+                _migrate_drop_live_event_queue_v4(conn, db_path)
+        except Exception as exc:
+            conn.execute("ROLLBACK TO cloud_upgrade")
+            conn.commit()
+            logger.error("Cloud migration failed, retaining v%d for retry: %s", current, exc)
+            return
 
-    return conn
+        # Older reconciliations trusted directory and file names alone.
+        conn.execute(
+            """UPDATE cloud_synced_files SET status='pending', synced_at=NULL
+               WHERE status='synced' AND (
+                   file_path GLOB 'SentryClips/*' OR file_path GLOB 'SavedClips/*'
+                   OR file_path GLOB 'ArchivedClips/*')
+               AND NOT EXISTS (SELECT 1 FROM cloud_verification v
+                               WHERE v.file_path=cloud_synced_files.file_path)"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO module_versions (module, version, updated_at) "
+            "VALUES (?, ?, ?)",
+            (_CLOUD_MODULE, _CLOUD_SCHEMA_VERSION,
+             datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        logger.info(
+            "Cloud archive tables initialized (v%d) in %s",
+            _CLOUD_SCHEMA_VERSION, db_path,
+        )
+
+
+def _recover_cloud_state(conn, *, startup=False):
+    from services import pipeline_queue_service as pipeline
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if startup:
+            conn.execute(
+                "UPDATE cloud_sync_sessions SET status='interrupted', "
+                "ended_at=?, error_msg='Process restarted' WHERE status='running'",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+        count = conn.execute(
+            "UPDATE cloud_synced_files SET status='pending' WHERE status='uploading'"
+        ).rowcount
+    # A previous boot may have stopped after the cloud commit, before the mirror.
+    pipeline.refresh_cloud_checks((), conn)
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -2630,7 +2494,7 @@ def _folder_of_event_rel(rel_path: str) -> str:
 
 
 def _discover_events(
-    teslacam_path: str,
+    teslacam_path: Optional[str],
     conn: Optional[sqlite3.Connection] = None,
     target=None,
 ) -> List[Tuple[str, str, int]]:
@@ -2675,7 +2539,7 @@ def _discover_events(
         # ArchivedClips lives on the SD card (ARCHIVE_DIR), not under
         # ``teslacam_path``. Handle it in the dedicated block below so
         # we walk the right directory tree.
-        if folder == "ArchivedClips":
+        if folder == "ArchivedClips" or teslacam_path is None:
             continue
 
         folder_path = os.path.join(teslacam_path, folder)
@@ -3036,28 +2900,14 @@ def _reconcile_with_remote(conn, remote, candidates, target):
     return sources, remote.batch(sources) if sources else None
 
 
-def _is_wifi_connected() -> bool:
-    """Check if connected to WiFi (not AP mode only)."""
+def _upload_allowed() -> bool:
     try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.strip().split("\n"):
-            parts = line.split(":")
-            if (
-                len(parts) >= 3
-                and parts[0] == "wlan0"
-                and parts[1] == "wifi"
-                and parts[2] == "connected"
-            ):
-                return True
-    except Exception:
-        pass
-    return False
+        network_policy.require_upload()
+        return True
+    except network_policy.Paused:
+        return False
 
 
-# ---------------------------------------------------------------------------
 # Memory limits for the Pi Zero 2 W
 RCLONE_MEM_FLAGS: List[str] = [
     "--buffer-size", "0",
@@ -3070,13 +2920,17 @@ def _copy_files(source, names, remote, *, replace):
     global _sync_rclone_proc
     # A filtered listing can miss an existing case alias. Look up the
     # destination directly for creates and never replace it on that path.
+    size = sum(source.files[n][0] for n in names)
+    link = network_policy.reserve_upload(size, remote.link)
+    limits = (["--max-transfer", f"{size}B", "--cutoff-mode", "hard",
+               "--retries", "1", "--low-level-retries", "1"] if link.kind == "metered" else [])
     mode = ["--ignore-times"] if replace else ["--no-traverse", "--ignore-existing"]
     try:
         proc = subprocess.Popen(
             [
                 "nice", "-n", "19",
                 "ionice", "-c", "3",
-                "rclone", "copy", *remote.flags,
+                "rclone", "copy", *remote.flags, *limits,
                 "--bwlimit", f"{CLOUD_ARCHIVE_MAX_UPLOAD_MBPS}M",
                 "--files-from-raw", "-", *mode,
                 "--stats", "0",
@@ -3091,11 +2945,9 @@ def _copy_files(source, names, remote, *, replace):
         )
         _sync_rclone_proc = proc
         try:
-            proc.communicate(selection(names), timeout=3600)
+            network_policy.communicate(proc, link, 3600, selection(names))
             return proc.returncode
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
             return -1
     finally:
         _sync_rclone_proc = None
@@ -3130,8 +2982,8 @@ def _sync_one(conn, source, remote, batch, remaining, cancel):
                 for names, replace in ((result.missing, False), (result.mismatched, True)):
                     if names and not code and not cancel.is_set():
                         source.check()
-                        reserved += sum(source.files[n][0] for n in names)
                         code = _copy_files(source, names, remote, replace=replace)
+                        reserved += sum(source.files[n][0] for n in names)
                 if not cancel.is_set():
                     result = remote.compare(source)
                     if code or not result.verified:
@@ -3141,7 +2993,7 @@ def _sync_one(conn, source, remote, batch, remaining, cancel):
         source.check()
     except SourceChanged:
         deferred = "Waiting for stable source"
-    except ListingUnavailable as exc:
+    except (ListingUnavailable, network_policy.Paused) as exc:
         deferred = str(exc)
     except (VerificationError, OSError) as exc:
         error = str(exc) if isinstance(exc, VerificationError) else "Unable to check source or transfer"
@@ -3185,7 +3037,7 @@ def _publish_check(conn, source, remote, result, error, deferred):
 write_rclone_conf = _write_rclone_conf
 remove_rclone_conf = _remove_rclone_conf
 load_provider_creds = _load_provider_creds
-is_wifi_connected = _is_wifi_connected
+is_wifi_connected = _upload_allowed
 
 
 # ---------------------------------------------------------------------------
@@ -3193,7 +3045,7 @@ is_wifi_connected = _is_wifi_connected
 # ---------------------------------------------------------------------------
 
 def _drain_once(
-    teslacam_path: str,
+    teslacam_path: Optional[str],
     db_path: str,
     trigger: str,
 ) -> bool:
@@ -3214,10 +3066,6 @@ def _drain_once(
 
     from services.task_coordinator import acquire_task, release_task
     if not acquire_task('cloud_sync'):
-        _sync_status.update({
-            "running": False,
-            "progress": "Skipped: another task is running",
-        })
         return False
 
     _sync_status.update({
@@ -3246,6 +3094,7 @@ def _drain_once(
     unprocessed_pipeline_claims: List[str] = []
 
     try:
+        network_policy.require_upload()
         conn = _init_cloud_tables(db_path)
         # Startup recovery (stale sessions/uploads) is handled by
         # _init_cloud_tables() on first call after process start.
@@ -3266,7 +3115,8 @@ def _drain_once(
         # Refresh RO mount to see Tesla's latest writes
         try:
             from services.mapping_service import _refresh_ro_mount
-            _refresh_ro_mount(teslacam_path)
+            if teslacam_path is not None:
+                _refresh_ro_mount(teslacam_path)
         except Exception:
             pass
 
@@ -3343,6 +3193,7 @@ def _drain_once(
             raise RuntimeError("Cloud provider credentials unavailable")
 
         # Write rclone conf and refresh token once up front
+        link = network_policy.require_upload()
         conf_path = _write_rclone_conf(settings.provider, creds, "cloud-drain.conf")
 
         # Phase 5.7: a single ``rclone about`` call serves BOTH
@@ -3392,7 +3243,7 @@ def _drain_once(
         except Exception as e:
             logger.warning("Could not check cloud storage: %s", e)
 
-        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS)
+        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS, link)
         for start in range(0, len(to_sync), _CLOUD_PIPELINE_READER_BATCH_SIZE):
             if cancel_event.is_set():
                 break
@@ -3449,6 +3300,10 @@ def _drain_once(
         )
         drain_did_work = (files_synced > 0)
 
+    except network_policy.Paused as exc:
+        _sync_status.update(running=False, progress=str(exc), error=None)
+        session_status = "interrupted"
+        drain_did_work = False
     except Exception as e:
         logger.error("Cloud sync failed: %s", e)
         _sync_status.update({
@@ -3545,6 +3400,22 @@ def _run_sync(  # noqa: D401 — wraps _drain_once for legacy callers
 # Public API — Phase 3b continuous worker
 # ---------------------------------------------------------------------------
 
+def _drain_root(initial_path: str) -> Optional[str]:
+    """Follow managed TeslaCam mounts across switches. Keep custom roots fixed."""
+    from services.archive_queue import recording_mounts
+
+    roots = {os.path.join(mount, 'TeslaCam'): mount for mount in recording_mounts()}
+    if os.path.normpath(initial_path) not in roots:
+        return initial_path
+    from services.video_service import get_teslacam_path
+    try:
+        active = get_teslacam_path()
+    except (OSError, UnicodeError):
+        return None
+    mount = roots.get(os.path.normpath(active)) if active else None
+    return active if mount and os.path.ismount(mount) else None
+
+
 def _worker_loop(teslacam_path: str, db_path: str) -> None:
     """Long-lived worker that drains the cloud sync queue on demand.
 
@@ -3619,8 +3490,8 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
             # Skip if WiFi is down — we'll wake again on the next
             # NM dispatcher event when WiFi comes back. The idle
             # timeout also catches "WiFi came back silently".
-            if not _is_wifi_connected():
-                logger.debug("Cloud archive worker: WiFi down, idling")
+            if not _upload_allowed():
+                logger.debug("Cloud archive worker: uploads paused")
                 continue
 
             # Skip if a single-file archive is running (shared rclone
@@ -3640,10 +3511,13 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
                 pass
 
             try:
+                root = _drain_root(teslacam_path)
+                if root is None and "ArchivedClips" not in _read_sync_folders_setting():
+                    continue
                 _sync_status["drain_count"] = (
                     _sync_status.get("drain_count", 0) + 1
                 )
-                _drain_once(teslacam_path, db_path, "auto")
+                _drain_once(root, db_path, "auto")
                 # NOTE: deliberately do NOT self-rewake here. Producers
                 # (file watcher, NM dispatcher, mode switch, manual UI)
                 # already call wake() when new work arrives — those
@@ -4133,42 +4007,8 @@ def recover_interrupted_uploads(db_path: str) -> int:
 
     Returns the number of rows reset.
     """
-    conn = _init_cloud_tables(db_path)
-    affected_paths: List[str] = []
-    try:
-        # Wave 4 PR-B: capture paths BEFORE the UPDATE so the
-        # corresponding pipeline_queue rows can be reset to 'pending'
-        # too. ``BEGIN IMMEDIATE`` acquires the reserved write lock
-        # before the SELECT so no concurrent writer can flip a row
-        # into ``'uploading'`` between the SELECT and the UPDATE
-        # (which would otherwise leave the new row's pipeline_queue
-        # mirror stale).
-        conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute(
-            "SELECT file_path FROM cloud_synced_files "
-            "WHERE status = 'uploading'"
-        ).fetchall()
-        cur = conn.execute(
-            "UPDATE cloud_synced_files SET status = 'pending', "
-            "retry_count = retry_count WHERE status = 'uploading'"
-        )
-        affected = cur.rowcount
-        conn.commit()
-        if affected:
-            logger.info("Recovered %d interrupted cloud uploads", affected)
-            affected_paths.extend(r["file_path"] for r in rows)
-        return affected
-    finally:
-        conn.close()
-        for fp in affected_paths:
-            _dual_write_pipeline_cloud_synced_state(
-                fp, status='pending',
-            )
-
-
-# ---------------------------------------------------------------------------
-# Sync Status & Queue Management
-# ---------------------------------------------------------------------------
+    with closing(_init_cloud_tables(db_path)) as conn:
+        return _recover_cloud_state(conn)
 
 
 _CHECK_SQL = """

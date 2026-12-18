@@ -207,7 +207,11 @@ def test_cli(archive, capsys):
     assert incident.main(['release', key, '--confirm', key]) == 0
 
 
-def test_cleanup_after_admission(archive, monkeypatch):
+def test_cleanup_after_admission(archive, monkeypatch, tmp_path):
+    from services.mapping_service import _init_db
+
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'geodata.db'))
+    _init_db(config.MAPPING_DB_PATH).close()
     key = vault.plan([EVENT])['id']
     record = vault._record
 

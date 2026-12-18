@@ -55,7 +55,7 @@ def archive_root(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _reset_module_state():
+def _reset_module_state(synchronized_clock):
     """Stop watchdog + worker + reset coordinator state between tests."""
     archive_watchdog.stop_watchdog(timeout=5.0)
     archive_worker.stop_worker(timeout=5.0)

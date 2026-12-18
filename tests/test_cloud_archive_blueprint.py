@@ -70,7 +70,7 @@ def base_form():
 
 
 @pytest.fixture
-def cloud_page(tmp_path, monkeypatch):
+def cloud_page(tmp_path, monkeypatch, synchronized_clock):
     import config
     from flask import Flask
     from jinja2 import ChoiceLoader, DictLoader
@@ -304,13 +304,18 @@ def test_disconnect_interrupted_before_provider_clear(cloud_page, tmp_path, monk
     digest = sha256(clip.read_bytes()).digest()
     os.utime(clip, (1000, 1000))
 
+    replace = os.replace
+
     def no_space(source, dest):
-        assert dest == str(settings)
+        if Path(dest) == settings.with_suffix('.yaml.previous'):
+            return replace(source, dest)
+        assert Path(dest) == settings
         raise OSError(errno.ENOSPC, "disk full")
 
     with monkeypatch.context() as interrupted:
         interrupted.setattr(os, "replace", no_space)
         assert client.post("/cloud/api/disconnect").status_code == 500
+    assert settings.with_suffix('.yaml.previous').read_bytes() == settings.read_bytes()
     assert not credentials.exists()
     html = client.get("/cloud/").get_data(as_text=True)
     assert "Finish disconnect" in html
@@ -325,6 +330,10 @@ from services import archive_watchdog as watchdog
 from services.mapping_service import _init_db
 
 config.CONFIG_YAML, config.CLOUD_PROVIDER_CREDS_PATH, config.CLOUD_ARCHIVE_DB_PATH = sys.argv[1:4]
+from helpers import session
+from pathlib import Path
+session.SYNCED = Path(config.CONFIG_YAML).parent / "synchronized"
+assert session.SYNCED.exists()
 watchdog._archive_root, watchdog._db_path = sys.argv[4:]
 _init_db(watchdog._db_path).close()
 watchdog._resolve_free_space_target_pct = lambda: 10

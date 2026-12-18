@@ -134,6 +134,9 @@
     </div>
 
     {% include "recording_status.html" %}
+    {% if request.remote_addr in ('127.0.0.1', '::1') %}
+    <a class="btn btn-primary" href="/incident">Preserve incident</a>
+    {% endif %}
     {% include "storage_health.html" %}
     {% include "storage_forecast.html" %}
 
@@ -369,7 +372,7 @@
                 </div>
                 <div style="margin-bottom:8px">
                     <label for="newWifiPassword" style="display:block;font-size:0.85em;font-weight:500;color:var(--text-primary);margin-bottom:4px">Password</label>
-                    <input type="password" id="newWifiPassword" minlength="8" maxlength="63" placeholder="Password (empty for open)"
+                    <input type="password" id="newWifiPassword" minlength="8" maxlength="63" placeholder="Password (8 to 63 characters)"
                            class="settings-form-input" style="max-width:300px">
                 </div>
                 <button class="edit-btn" onclick="addWifiNetwork()" id="addWifiBtn" style="padding:4px 10px;font-size:0.85em">Connect</button>
@@ -523,9 +526,9 @@
                 <details style="margin-bottom:14px; border:1px solid var(--border-color); border-radius:8px; padding:10px 14px">
                     <summary style="cursor:pointer; font-weight:600">Per-folder overrides (advanced)</summary>
                     <p style="font-size:0.8rem; color:var(--text-secondary); margin:8px 0 12px">
-                        Override retention for individual Tesla folders. Leave a row disabled to inherit the default.
-                        ArchivedClips lives on the Pi's SD card; the others (SentryClips, SavedClips, RecentClips,
-                        EncryptedClips) are inside the USB image that Tesla writes to.
+                        ArchivedClips uses the SD card's default retention unless you enable an override.
+                        For USB folders, disabling an override stops automatic cleanup. To change a USB rule,
+                        review and save it in Auto-Cleanup Settings. An override alone cannot enable boot cleanup.
                     </p>
                     <div id="sr-policy-rows" style="display:flex; flex-direction:column; gap:10px">
                         <!-- rows rendered by JS from /api/cleanup/status -->
@@ -1142,6 +1145,7 @@ function addWifiNetwork() {
     const ssid = document.getElementById('newWifiSSID').value.trim();
     const password = document.getElementById('newWifiPassword').value;
     if (!ssid) { alert('Please enter an SSID'); return; }
+    if (password.length < 8) { alert('Enter a Wi-Fi password of at least 8 characters'); return; }
     const btn = document.getElementById('addWifiBtn');
     btn.disabled = true; btn.textContent = 'Connecting...';
 
@@ -1878,6 +1882,9 @@ if (document.getElementById('fsck-status-container')) {
             .then(function (data) {
                 if (!data || !data.success) return null;
                 var cfg = data.config || {};
+                if (data.resolved_retention_days === 0) {
+                    setError('Archive age cleanup is paused. Review the ArchivedClips switch and days before saving. Space limits still apply.');
+                }
                 // ``default_retention_days === 0`` in config.yaml means
                 // "inherit from legacy fallback chain". Show the resolved
                 // value the watchdog will actually use ONLY in that case;
@@ -1886,7 +1893,7 @@ if (document.getElementById('fsck-status-container')) {
                 // resolved value back over the customization.
                 var resolvedDefault = (cfg.default_retention_days > 0)
                     ? cfg.default_retention_days
-                    : ((data.resolved_retention_days != null)
+                    : ((data.resolved_retention_days > 0)
                         ? data.resolved_retention_days
                         : 30);
                 $('sr-default-retention').value = resolvedDefault;

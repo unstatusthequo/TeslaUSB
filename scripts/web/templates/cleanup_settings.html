@@ -103,14 +103,10 @@
     <div class="cleanup-card help-card">
         <h3>How Auto-Cleanup Works</h3>
         <ul>
-            <li><strong>Manual Cleanup:</strong> Use "Preview Cleanup" to see what will be deleted, then choose to execute. This works regardless of the "Run cleanup on boot" setting.</li>
-            <li><strong>Automatic Cleanup:</strong> When "Run cleanup on boot" is enabled for a folder, the system will automatically delete matching files during the boot sequence, before presenting the USB drive to Tesla.</li>
-            <li><strong>RecentClips:</strong> Normal dashcam footage - safe to auto-delete after a period</li>
-            <li><strong>SavedClips:</strong> Videos you manually saved - disabled by default to protect important clips</li>
-            <li><strong>SentryClips:</strong> Security event recordings - disabled by default for safety</li>
-            <li><strong>EncryptedClips:</strong> Cybertruck encrypted footage - disabled by default</li>
-            <li><strong>Protected videos:</strong> Videos from the past hour are never deleted (might still be recording)</li>
-            <li><strong>Boot sequence:</strong> On startup, the system mounts drives read-write, runs cleanup for enabled folders, then unmounts and presents the USB gadget to Tesla</li>
+            <li>Use <strong>Preview Cleanup</strong> to check manual cleanup. It can include folders with boot cleanup off.</li>
+            <li>For automatic cleanup, select <strong>Run cleanup on boot</strong> and at least one rule for the folder. Save the settings again after upgrading from an older YAML override.</li>
+            <li>Age rules require a synchronized clock. Size and count limits can still apply. Cleanup skips clips from the past hour.</li>
+            <li>Leave automatic cleanup off for saved clips and security recordings you want to keep. Boot cleanup skips images already shared with the car. This is the normal startup sequence. Use Edit mode for manual cleanup.</li>
         </ul>
     </div>
 </div>

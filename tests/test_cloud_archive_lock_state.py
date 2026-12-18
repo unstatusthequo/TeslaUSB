@@ -36,16 +36,18 @@ import threading
 import pytest
 
 from services import cloud_archive_service as svc
+from services import network_policy
 from services import task_coordinator as tc
 
 
 @pytest.fixture(autouse=True)
-def _reset_coordinator():
+def _reset_coordinator(monkeypatch):
     """Each test starts with a clean coordinator state.
 
     Without this fixture, leakage from one test (e.g., a leaked
     cloud_sync hold) would mask the very bug we're testing.
     """
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("unmetered"))
     with tc._lock:
         tc._current_task = None
         tc._task_started = 0.0
@@ -261,3 +263,14 @@ class TestExceptionPathReleasesOnce:
         # The error was captured in _sync_status.
         assert svc._sync_status.get('error') is not None
 
+
+
+def test_denied_concurrent_drain_preserves_active_status(monkeypatch):
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("offline"))
+    monkeypatch.setattr(svc, "_sync_status", dict(running=True, progress="copying"))
+    assert tc.acquire_task("cloud_sync")
+    try:
+        assert not svc._drain_once("unused", "unused", "test")
+        assert svc._sync_status == dict(running=True, progress="copying")
+    finally:
+        tc.release_task("cloud_sync")

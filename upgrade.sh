@@ -11,6 +11,8 @@ ARCHIVE_BASE_URL="https://github.com/mphacker/TeslaUSB/archive/refs/heads"
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCH="main"
 BACKUP_DIR=""
+POLICY="$INSTALL_DIR/scripts/web/services/network_policy.py"
+python3 "$POLICY"
 
 # Cleanup function for error handling
 cleanup_on_error() {
@@ -72,10 +74,11 @@ if [ -d "$INSTALL_DIR/.git" ]; then
 
     # Fetch latest changes
     echo "Fetching latest changes from GitHub..."
-    git fetch origin
+    python3 "$POLICY" download git fetch origin
 
     # Reset any local changes to tracked files (including chmod changes)
     echo "Resetting local changes to tracked files..."
+    python3 "$POLICY"
     git reset --hard origin/$BRANCH
 
     # Clean up any untracked files (optional - commented out for safety)
@@ -105,7 +108,7 @@ else
 
     ARCHIVE_DOWNLOAD_URL="${ARCHIVE_BASE_URL}/${BRANCH}.tar.gz"
     echo "Downloading archive: $ARCHIVE_DOWNLOAD_URL"
-    curl -fsSL "$ARCHIVE_DOWNLOAD_URL" -o "$ARCHIVE_FILE" || { echo "Failed to download repository archive"; exit 1; }
+    python3 "$POLICY" download curl -fsSL "$ARCHIVE_DOWNLOAD_URL" -o "$ARCHIVE_FILE" || { echo "Failed to download repository archive"; exit 1; }
 
     echo "Extracting archive..."
     tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR" --strip-components=1 || { echo "Failed to extract repository archive"; exit 1; }

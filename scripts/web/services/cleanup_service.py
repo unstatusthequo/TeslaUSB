@@ -5,8 +5,8 @@ Manages retention of videos that live INSIDE the USB drive image
 ``EncryptedClips/`` on the part1 filesystem that the gadget exposes
 to Tesla). These deletions happen via the partition mount path
 (present mode: USB RO mount + ``quick_edit_part2`` is NOT used here;
-edit mode: RW mount). Per-folder policies are tracked in
-``cleanup_config.json``.
+edit mode: RW mount). USB cleanup requires explicit rules in config.yaml.
+Legacy JSON is only an input to migration.
 
 **Scope boundary (Phase 3a / #98):** This service NEVER touches the
 SD-card ``ArchivedClips/`` folder. Retention of archived clips on the
@@ -18,14 +18,23 @@ sacred" invariant. Any new "delete archived clips" code path belongs
 in ``archive_watchdog``, never here.
 """
 
-import os
+import fcntl
 import json
 import logging
+import os
+import subprocess
+import time
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 
 from config import VIDEO_EXTENSIONS
+from helpers import session
+from helpers.camera_mount import CameraMount, verify_camera_mount
+from helpers.config_updater import config_transaction, publish_config, sync_directory, verify_published
+from helpers.config_yaml import load_config_yaml
+from services.file_safety import archive_file_identity, safe_delete_archive_video, DeleteOutcome
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -67,68 +76,124 @@ DEFAULT_POLICY_TEMPLATES = {
 }
 
 
+_USB_FOLDERS = ('SentryClips', 'SavedClips', 'RecentClips', 'EncryptedClips')
+
+
+def _unique_settings(pairs):
+    settings = dict(pairs)
+    if len(settings) != len(pairs):
+        raise ValueError("Duplicate legacy cleanup setting")
+    return settings
+
+
+def _clock_verified():
+    return session.SYNCED.exists() or session.status()['time_confidence'] == 'synchronized'
+
+
+def _usb_rule(policy):
+    """Normalize partial legacy rows without inventing a deletion trigger."""
+    if not isinstance(policy, dict) or not isinstance(policy.get('enabled'), bool):
+        return None
+    rule = {'enabled': policy['enabled']}
+    for key, field, default, limit in (
+        ('age_based', 'days', 30, 3650),
+        ('size_based', 'max_gb', 50, 1000),
+        ('count_based', 'max_videos', 500, 10000),
+    ):
+        value = policy.get(key, {})
+        if not isinstance(value, dict) or not isinstance(value.get('enabled', False), bool):
+            return None
+        enabled = value.get('enabled', False)
+        amount = value.get(field, None if enabled else default)
+        if type(amount) is not int or not 1 <= amount <= limit:
+            return None
+        rule[key] = {'enabled': enabled, field: amount}
+    return rule
+
+
+def _verify_cleanup(path, cfg):
+    verify_published(path, cfg)
+    result = subprocess.run(
+        ['yq', '-r', '.cleanup', path], capture_output=True, timeout=10, check=True,
+    )
+    observed = json.loads(result.stdout)
+    if json.dumps(observed, sort_keys=True) != json.dumps(cfg.get('cleanup'), sort_keys=True):
+        raise ValueError("Cleanup settings disagree between YAML readers")
+
+
 class CleanupService:
-    """Service for managing video cleanup operations"""
+    """Use the same published USB rules for boot and manual cleanup."""
 
     def __init__(self, gadget_dir: str, config_file: str = 'cleanup_config.json'):
-        """
-        Initialize cleanup service
-
-        Args:
-            gadget_dir: Path to TeslaUSB installation directory
-            config_file: Name of config file for cleanup policies
-        """
         self.gadget_dir = Path(gadget_dir)
-        self.config_path = self.gadget_dir / config_file
-        self.policies = self._load_policies()
+        self.config_path = self.gadget_dir / 'config.yaml'
+        self.legacy_path = self.gadget_dir / config_file
+        with config_transaction(self.config_path):
+            self.policies = self._load_policies()
 
     def _get_default_policy_for_folder(self, folder_name: str) -> Dict:
-        """
-        Get default policy for a folder based on its name or use template
-
-        Args:
-            folder_name: Name of the folder
-
-        Returns:
-            Default policy dictionary for this folder
-        """
-        # Return template if it exists, otherwise use _default template
-        return DEFAULT_POLICY_TEMPLATES.get(folder_name, DEFAULT_POLICY_TEMPLATES['_default']).copy()
+        return deepcopy(DEFAULT_POLICY_TEMPLATES.get(folder_name, DEFAULT_POLICY_TEMPLATES['_default']))
 
     def _load_policies(self) -> Dict:
-        """Load cleanup policies from config file or return defaults"""
-        if self.config_path.exists():
-            try:
-                with open(self.config_path, 'r') as f:
-                    policies = json.load(f)
-                logger.info(f"Loaded cleanup policies from {self.config_path}")
-                return policies
-            except Exception as e:
-                logger.error(f"Error loading cleanup policies: {e}")
-                # Return empty dict - will be populated from detected folders
-                return {}
+        # A surviving legacy name can mean publication or retirement was interrupted.
+        try:
+            self.legacy_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            logger.warning("Cannot verify cleanup migration: %s", error)
+            return {}
         else:
-            logger.info("No config file found, will use defaults for detected folders")
+            return {}
+        try:
+            cfg = load_config_yaml(self.config_path.read_bytes())
+            cleanup = cfg.get('cleanup') or {}
+            rules = cleanup.get('usb_rules') or {}
+            if not rules:
+                return {}
+            _verify_cleanup(self.config_path, cfg)
+            policies = {}
+            for folder, raw in rules.items():
+                if folder not in _USB_FOLDERS:
+                    continue
+                policy = _usb_rule(raw)
+                override = (cleanup.get('policies') or {}).get(folder)
+                if not policy or not isinstance(override, dict):
+                    continue
+                days = override.get('retention_days')
+                if type(days) is not int or days != policy['age_based']['days']:
+                    continue
+                policy['enabled'] = policy['enabled'] and override.get('enabled') is True
+                policies[folder] = policy
+            return policies
+        except Exception as error:
+            logger.warning("Skipping USB cleanup, cannot verify policies: %s", error)
             return {}
 
     def save_policies(self, policies: Dict) -> bool:
-        """
-        Save cleanup policies to config file
-
-        Args:
-            policies: Dictionary of cleanup policies
-
-        Returns:
-            True if saved successfully, False otherwise
-        """
         try:
-            with open(self.config_path, 'w') as f:
-                json.dump(policies, f, indent=2)
-            self.policies = policies
-            logger.info(f"Saved cleanup policies to {self.config_path}")
+            with config_transaction(self.config_path):
+                cfg = load_config_yaml(self.config_path.read_bytes())
+                cleanup = cfg.setdefault('cleanup', {})
+                overrides = dict(cleanup.get('policies') or {})
+                rules = {}
+                for folder, raw in policies.items():
+                    if folder not in _USB_FOLDERS:
+                        continue
+                    rule = _usb_rule(raw)
+                    if not rule:
+                        raise ValueError(f"Invalid USB cleanup rule for {folder}")
+                    rules[folder] = rule
+                    overrides[folder] = {
+                        'enabled': rule['enabled'], 'retention_days': rule['age_based']['days'],
+                    }
+                cleanup.update(policies=overrides, usb_rules=rules)
+                publish_config(self.config_path, cfg)
+                _verify_cleanup(self.config_path, cfg)
+                self.policies = rules
             return True
-        except Exception as e:
-            logger.error(f"Error saving cleanup policies: {e}")
+        except Exception as error:
+            logger.error("Cannot save USB cleanup rules: %s", error)
             return False
 
     def detect_teslacam_folders(self, partition_path: Path) -> List[str]:
@@ -151,12 +216,12 @@ class CleanupService:
         if teslacam_path.exists():
             try:
                 for item in teslacam_path.iterdir():
-                    if item.is_dir() and not item.name.startswith('.'):
+                    if item.is_dir() and item.name in _USB_FOLDERS:
                         found.add(item.name)
             except Exception as e:
                 logger.error(f"Error detecting TeslaCam folders: {e}")
 
-        all_folders = standard | found
+        all_folders = standard | found | self.policies.keys()
         logger.info(f"TeslaCam folders (detected: {found}, standard: {standard})")
         return sorted(all_folders)
 
@@ -240,17 +305,18 @@ class CleanupService:
         """
         videos = []
 
-        if not folder_path.exists():
+        if folder_path.is_symlink() or folder_path.parent.is_symlink() or not folder_path.exists():
             logger.warning(f"Folder does not exist: {folder_path}")
             return videos
 
         for item in folder_path.rglob('*'):
-            if item.is_file() and self._is_video_file(item):
+            if not item.is_symlink() and item.is_file() and self._is_video_file(item):
                 try:
                     stat = item.stat()
                     videos.append({
                         'path': str(item),
                         'size': stat.st_size,
+                        'identity': archive_file_identity(stat),
                         'date': datetime.fromtimestamp(stat.st_mtime),
                         'folder': folder_name
                     })
@@ -273,6 +339,8 @@ class CleanupService:
         Returns:
             Dictionary with cleanup plan details
         """
+        clock_offset = time.time() - time.monotonic()
+        verified = _clock_verified()
         candidates = []
         breakdown_by_folder = {}
 
@@ -293,11 +361,13 @@ class CleanupService:
 
             # Apply age-based filtering
             age_config = policy.get('age_based', {})
-            if age_config.get('enabled', False):
+            if verified and age_config.get('enabled', False):
                 days = age_config.get('days', 30)
                 cutoff_date = datetime.now() - timedelta(days=days)
                 age_filtered = [v for v in videos if v['date'] < cutoff_date]
                 logger.info(f"{folder_name}: {len(age_filtered)} videos older than {days} days")
+                for video in age_filtered:
+                    video['age_only'] = True
                 folder_candidates.extend(age_filtered)
 
             # Apply size-based filtering
@@ -320,6 +390,8 @@ class CleanupService:
                         current_size -= video['size']
 
                     logger.info(f"{folder_name}: {len(to_delete)} videos exceed size limit")
+                    for video in to_delete:
+                        video['age_only'] = False
                     folder_candidates.extend(to_delete)
 
             # Apply count-based filtering
@@ -333,6 +405,8 @@ class CleanupService:
                     to_delete = sorted_videos[:-max_videos]  # Keep only max_videos newest
 
                     logger.info(f"{folder_name}: {len(to_delete)} videos exceed count limit")
+                    for video in to_delete:
+                        video['age_only'] = False
                     folder_candidates.extend(to_delete)
 
             # Remove duplicates (video might match multiple criteria)
@@ -376,6 +450,8 @@ class CleanupService:
 
         return {
             'files': candidates,
+            'policies': deepcopy(self.policies),
+            'clock_offset': clock_offset,
             'total_count': len(candidates),
             'total_size': total_size,
             'total_size_gb': round(total_size / 1024**3, 2),
@@ -414,33 +490,57 @@ class CleanupService:
             'freed_gb': freed_gb
         }
 
-    def execute_cleanup(self, cleanup_plan: Dict, dry_run: bool = False) -> Dict:
+    def execute_cleanup(self, cleanup_plan: Dict, dry_run: bool = False, *,
+                        boot_mount: Optional[CameraMount] = None) -> Dict:
         """
         Execute the cleanup plan by deleting files
 
         Args:
             cleanup_plan: Output from calculate_cleanup_plan()
             dry_run: If True, don't actually delete files
+            boot_mount: Verified mount used for the automatic scan
 
         Returns:
             Dictionary with execution results
         """
+        if dry_run or not cleanup_plan['files']:
+            return self._execute_files(cleanup_plan, dry_run)
+        with config_transaction(self.config_path):
+            if self._load_policies() != cleanup_plan['policies']:
+                return self._execute_files({'files': []}, False, 'Cleanup settings changed or could not be verified')
+            # Take settings first. Never wait for a USB mode change while holding them.
+            fd = os.open(self.gadget_dir, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return self._execute_files({'files': []}, False, 'USB mode busy')
+                if boot_mount is not None and verify_camera_mount(self.config_path) != boot_mount:
+                    raise ValueError('Camera mount changed during cleanup')
+                return self._execute_files(cleanup_plan, False)
+            finally:
+                os.close(fd)
+
+    def _execute_files(self, cleanup_plan, dry_run, error=None):
         deleted_count = 0
         deleted_size = 0
-        errors = []
+        errors = [error] if error else []
         deleted_files = []
 
         for video in cleanup_plan['files']:
             try:
                 if not dry_run:
-                    from services.file_safety import (
-                        safe_delete_archive_video, DeleteOutcome,
-                    )
-                    result = safe_delete_archive_video(video['path'])
+                    if abs(time.time() - time.monotonic() - cleanup_plan['clock_offset']) > 5:
+                        errors.append("Clock changed during USB cleanup")
+                        break
+                    if video['age_only']:
+                        days = cleanup_plan['policies'][video['folder']]['age_based']['days']
+                        if not _clock_verified() or video['date'] >= datetime.now() - timedelta(days=days):
+                            errors.append("Cannot confirm clip age")
+                            continue
+                    result = safe_delete_archive_video(video['path'], expected=video['identity'])
                     if result.outcome is DeleteOutcome.PROTECTED:
-                        # Helper already logged the BLOCKED warning;
-                        # surface the user-facing reason.
-                        errors.append(f"BLOCKED: {video['path']} is a protected file")
+                        errors.append(f"BLOCKED: {video['path']} is protected or changed")
                         continue
                     if result.outcome is DeleteOutcome.MISSING:
                         errors.append(f"Skipped (missing): {video['path']}")
@@ -448,7 +548,6 @@ class CleanupService:
                     if result.outcome is DeleteOutcome.ERROR:
                         errors.append(f"Skipped (unwritable): {video['path']}")
                         continue
-                    # outcome is DELETED
                     logger.info(f"Deleted: {video['path']}")
                 else:
                     logger.info(f"[DRY RUN] Would delete: {video['path']}")
@@ -489,48 +588,21 @@ class CleanupService:
             'timestamp': datetime.now().isoformat()
         }
 
-        # Purge geodata.db entries for deleted files
-        if not dry_run and deleted_files:
-            try:
-                from config import MAPPING_ENABLED, MAPPING_DB_PATH
-                if MAPPING_ENABLED:
-                    from services.mapping_service import purge_deleted_videos
-                    paths = [f['path'] for f in deleted_files]
-                    purge_deleted_videos(MAPPING_DB_PATH, deleted_paths=paths)
-            except Exception as e:
-                logger.warning("Failed to purge geodata for cleaned-up videos: %s", e)
+    def boot_cleanup_enabled(self):
+        for policy in self.policies.values():
+            if not policy['enabled']:
+                continue
+            if policy['size_based']['enabled'] or policy['count_based']['enabled']:
+                return True
+            if policy['age_based']['enabled'] and _clock_verified():
+                return True
+        return False
 
-    def run_automatic_cleanup(self, partition_path: Path, dry_run: bool = False) -> Dict:
-        """
-        Run automatic cleanup on boot - only processes folders where enabled=True
+    def run_automatic_cleanup(self) -> Dict:
+        mount = verify_camera_mount(self.config_path)
+        plan = self.calculate_cleanup_plan(mount.path, respect_enabled_flag=True)
+        return self.execute_cleanup(plan, boot_mount=mount)
 
-        Args:
-            partition_path: Path to TeslaCam partition mount
-            dry_run: If True, don't actually delete files
-
-        Returns:
-            Dictionary with execution results
-        """
-        # Calculate plan with respect_enabled_flag=True for auto-cleanup
-        cleanup_plan = self.calculate_cleanup_plan(partition_path, respect_enabled_flag=True)
-
-        # Only run if there are files to delete
-        if cleanup_plan['total_count'] == 0:
-            logger.info("Automatic cleanup: No files to delete")
-            return {
-                'success': True,
-                'deleted_count': 0,
-                'deleted_size': 0,
-                'deleted_size_gb': 0.0,
-                'deleted_files': [],
-                'errors': [],
-                'dry_run': dry_run,
-                'timestamp': datetime.now().isoformat()
-            }
-
-        # Execute cleanup
-        logger.info(f"Automatic cleanup: Processing {cleanup_plan['total_count']} files")
-        return self.execute_cleanup(cleanup_plan, dry_run=dry_run)
 
 def get_cleanup_service(gadget_dir: str) -> CleanupService:
     """
@@ -548,18 +620,6 @@ def get_cleanup_service(gadget_dir: str) -> CleanupService:
 # ---------------------------------------------------------------------------
 # Phase 3a.2 (#98) — One-shot migration of legacy cleanup_config.json
 # ---------------------------------------------------------------------------
-
-# Folders the storage_retention blueprint accepts as per-folder overrides.
-# Anything outside this set is silently dropped so the migration can't seed
-# typo'd legacy keys into config.yaml's new ``cleanup.policies`` map.
-_MIGRATION_ALLOWED_FOLDERS = (
-    'SentryClips',
-    'SavedClips',
-    'RecentClips',
-    'EncryptedClips',
-    'ArchivedClips',
-)
-
 
 def _seed_default_retention_from_legacy_yaml(cfg: Dict[str, Any]) -> Optional[int]:
     """Phase 3a.2 (#98) — preserve existing customizations across upgrades.
@@ -621,7 +681,7 @@ def migrate_legacy_cleanup_config(
        ``archive.retention_days``). Preserves user customizations
        across a ``git pull``.
     2. **Per-folder policy import pass** — if ``cleanup.policies`` is
-       empty AND a legacy ``cleanup_config.json`` exists, import its
+       absent or null and no previous migration exists, import the JSON's
        allow-listed policies. The legacy file is renamed with a
        ``.migrated`` suffix on success so the next boot doesn't redo
        the work.
@@ -650,138 +710,142 @@ def migrate_legacy_cleanup_config(
             except Exception:  # noqa: BLE001
                 config_yaml_path = str(Path(gadget_dir) / 'config.yaml')
 
-        try:
-            from helpers.config_yaml import load_config_yaml
-            with open(config_yaml_path, 'r') as f:
-                cfg = load_config_yaml(f) or {}
-            if not isinstance(cfg, dict):
-                cfg = {}
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"migrate_legacy_cleanup_config: cannot read {config_yaml_path}: {e}")
-            summary['reason'] = f'config.yaml unreadable: {e}'
-            return summary
-
-        # Pass 1: seed default_retention_days from legacy YAML keys.
-        seeded = _seed_default_retention_from_legacy_yaml(cfg)
-        if seeded is not None:
-            summary['seeded_default_retention_days'] = seeded
-
-        legacy_path = Path(gadget_dir) / config_filename
-        legacy_exists = legacy_path.exists()
-
-        # Pass 2: import per-folder policies from legacy JSON (if any).
-        existing_policies = (
-            cfg.get('cleanup', {}).get('policies') if isinstance(cfg.get('cleanup'), dict) else None
-        )
-        if isinstance(existing_policies, dict) and existing_policies:
-            # User has already used the new UI to set policies. The
-            # legacy file (e.g. left behind from a downgrade) MUST NOT
-            # overwrite the user's choices.
-            summary['reason'] = 'cleanup.policies already populated; skipping'
-            if legacy_exists:
-                try:
-                    legacy_path.rename(legacy_path.with_suffix(legacy_path.suffix + '.migrated'))
-                except Exception:  # noqa: BLE001
-                    pass
-            # Still write back if the seed pass changed something.
-            if seeded is not None:
-                _atomic_write_yaml(config_yaml_path, cfg, summary)
-            return summary
-
-        if not legacy_exists:
-            summary['reason'] = 'no legacy file'
-            # Persist any seed-pass change.
-            if seeded is not None:
-                _atomic_write_yaml(config_yaml_path, cfg, summary)
-                if not summary['reason'].startswith('config.yaml write failed'):
-                    summary['reason'] = (
-                        f'no legacy file; seeded default_retention_days={seeded}'
-                    )
-            return summary
-
-        try:
-            with open(legacy_path, 'r') as f:
-                legacy = json.load(f) or {}
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"migrate_legacy_cleanup_config: cannot parse {legacy_path}: {e}")
-            summary['reason'] = f'legacy file unparseable: {e}'
-            # Even if we can't parse the legacy file, persist the
-            # default-retention seed so the upgrade isn't lost.
-            if seeded is not None:
-                _atomic_write_yaml(config_yaml_path, cfg, summary)
-            return summary
-
-        imported: Dict[str, Dict[str, Any]] = {}
-        for folder, policy in legacy.items():
-            if folder not in _MIGRATION_ALLOWED_FOLDERS or not isinstance(policy, dict):
-                continue
-            age = policy.get('age_based') if isinstance(policy.get('age_based'), dict) else {}
-            try:
-                days = int(age.get('days', 0)) or None
-            except (TypeError, ValueError):
-                days = None
-            if days is None or days < 1:
-                continue
-            imported[folder] = {
-                'enabled': bool(policy.get('enabled', False)),
-                'retention_days': days,
-            }
-
-        if not imported:
-            summary['reason'] = 'no migratable policies in legacy file'
-            try:
-                legacy_path.rename(legacy_path.with_suffix(legacy_path.suffix + '.migrated'))
-            except Exception:  # noqa: BLE001
-                pass
-            if seeded is not None:
-                _atomic_write_yaml(config_yaml_path, cfg, summary)
-            return summary
-
-        cleanup_block = cfg.get('cleanup') if isinstance(cfg.get('cleanup'), dict) else {}
-        cleanup_block.setdefault('default_retention_days', 0)
-        cleanup_block.setdefault('free_space_target_pct', 10)
-        cleanup_block.setdefault('max_archive_size_gb', 0)
-        cleanup_block.setdefault('short_retention_warning_days', 7)
-        cleanup_block['policies'] = imported
-        cfg['cleanup'] = cleanup_block
-
-        if not _atomic_write_yaml(config_yaml_path, cfg, summary):
-            return summary
-
-        try:
-            legacy_path.rename(legacy_path.with_suffix(legacy_path.suffix + '.migrated'))
-        except Exception:  # noqa: BLE001
-            # Migration succeeded; rename failure is cosmetic.
-            pass
-
-        summary['migrated'] = True
-        summary['imported_folders'] = sorted(imported.keys())
-        summary['reason'] = f"migrated {len(imported)} folder policies"
-        logger.info(
-            f"migrate_legacy_cleanup_config: imported {len(imported)} legacy policies "
-            f"into cleanup.policies ({sorted(imported.keys())})"
-        )
-        return summary
+        with config_transaction(config_yaml_path):
+            return _migrate_locked(gadget_dir, config_yaml_path, config_filename, summary)
     except Exception as e:  # noqa: BLE001
         logger.exception(f"migrate_legacy_cleanup_config: unexpected failure: {e}")
         summary['reason'] = f'unexpected: {e}'
         return summary
 
 
-def _atomic_write_yaml(path: str, cfg: Dict[str, Any], summary: Dict[str, Any]) -> bool:
-    """Power-loss-safe YAML write. Returns True on success; on failure
-    sets ``summary['reason']`` and returns False (caller should bail).
-    """
+def _migrate_locked(gadget_dir, config_yaml_path, config_filename, summary):
     try:
-        import yaml
-        tmp_path = path + '.tmp'
-        with open(tmp_path, 'w') as f:
-            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        return True
+        with open(config_yaml_path, 'r') as f:
+            cfg = load_config_yaml(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("Expected settings mapping")
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"_atomic_write_yaml: failed to write {path}: {e}")
-        summary['reason'] = f'config.yaml write failed: {e}'
+        logger.warning(f"migrate_legacy_cleanup_config: cannot read {config_yaml_path}: {e}")
+        summary['reason'] = f'config.yaml unreadable: {e}'
+        return summary
+
+    if not isinstance(cfg.get('cleanup', {}), dict):
+        summary['reason'] = 'invalid cleanup settings'
+        return summary
+
+    # Pass 1: seed default_retention_days from legacy YAML keys.
+    seeded = _seed_default_retention_from_legacy_yaml(cfg)
+    if seeded is not None:
+        summary['seeded_default_retention_days'] = seeded
+
+    legacy_path = Path(gadget_dir) / config_filename
+    legacy_exists = legacy_path.exists()
+
+    # Pass 2: import per-folder policies from legacy JSON (if any).
+    existing_policies = cfg.get('cleanup', {}).get('policies')
+    if (existing_policies is not None or 'usb_rules' in cfg.get('cleanup', {})
+            or legacy_path.with_suffix(legacy_path.suffix + '.migrated').exists()):
+        # Even an empty mapping can be a deliberate reset after an earlier import.
+        summary['reason'] = 'cleanup.policies already populated; skipping'
+        if seeded is not None and not _atomic_write_yaml(config_yaml_path, cfg, summary):
+            return summary
+        if legacy_exists:
+            _retire_legacy(config_yaml_path, cfg, legacy_path)
+        return summary
+
+    if not legacy_exists:
+        summary['reason'] = 'no legacy file'
+        # Persist any seed-pass change.
+        if seeded is not None:
+            _atomic_write_yaml(config_yaml_path, cfg, summary)
+            if not summary['reason'].startswith('config.yaml write failed'):
+                summary['reason'] = (
+                    f'no legacy file; seeded default_retention_days={seeded}'
+                )
+        return summary
+
+    try:
+        with open(legacy_path, 'r') as f:
+            legacy = json.load(f, object_pairs_hook=_unique_settings) or {}
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"migrate_legacy_cleanup_config: cannot parse {legacy_path}: {e}")
+        summary['reason'] = f'legacy file unparseable: {e}'
+        # Even if we can't parse the legacy file, persist the
+        # default-retention seed so the upgrade isn't lost.
+        if seeded is not None:
+            _atomic_write_yaml(config_yaml_path, cfg, summary)
+        return summary
+
+    imported: Dict[str, Dict[str, Any]] = {}
+    usb_rules = {}
+    for folder, policy in legacy.items():
+        if folder not in _USB_FOLDERS:
+            continue
+        rule = _usb_rule(policy)
+        if not rule:
+            continue
+        if 'days' not in policy.get('age_based', {}):
+            if not (rule['size_based']['enabled'] or rule['count_based']['enabled']):
+                continue
+        imported[folder] = {
+            'enabled': rule['enabled'],
+            'retention_days': rule['age_based']['days'],
+        }
+        usb_rules[folder] = rule
+
+    if not imported:
+        summary['reason'] = 'no migratable policies in legacy file'
+        if seeded is not None and not _atomic_write_yaml(config_yaml_path, cfg, summary):
+            return summary
+        _retire_legacy(config_yaml_path, cfg, legacy_path)
+        return summary
+
+    cleanup_block = cfg.setdefault('cleanup', {})
+    cleanup_block.setdefault('default_retention_days', 0)
+    cleanup_block.setdefault('free_space_target_pct', 10)
+    cleanup_block.setdefault('max_archive_size_gb', 0)
+    cleanup_block.setdefault('short_retention_warning_days', 7)
+    cleanup_block['policies'] = imported
+    cleanup_block['usb_rules'] = usb_rules
+
+    if not _atomic_write_yaml(config_yaml_path, cfg, summary):
+        return summary
+
+    _retire_legacy(config_yaml_path, cfg, legacy_path)
+
+    summary['migrated'] = True
+    summary['imported_folders'] = sorted(imported.keys())
+    summary['reason'] = f"migrated {len(imported)} folder policies"
+    logger.info(
+        f"migrate_legacy_cleanup_config: imported {len(imported)} legacy policies "
+        f"into cleanup.policies ({sorted(imported.keys())})"
+    )
+    return summary
+
+
+def _retire_legacy(path, cfg, legacy):
+    _verify_cleanup(path, cfg)
+    for index in range(10):
+        suffix = '.migrated' if not index else f'.migrated.{index}'
+        retired = legacy.with_name(legacy.name + suffix)
+        try:
+            os.link(legacy, retired)
+            break
+        except FileExistsError:
+            if not retired.is_symlink() and legacy.samefile(retired):
+                break
+    else:
+        raise FileExistsError("No unused cleanup backup name")
+    sync_directory(legacy.parent)
+    legacy.unlink()
+    sync_directory(legacy.parent)
+
+
+def _atomic_write_yaml(path, cfg, summary):
+    try:
+        publish_config(path, cfg)
+        return True
+    except Exception as error:
+        logger.warning("Settings publication failed: %s", error)
+        summary['reason'] = f'config.yaml write failed: {error}'
         return False

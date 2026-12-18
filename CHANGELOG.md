@@ -6,6 +6,40 @@
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
 
+### Metered hotspots
+
+- [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. Settings requires a password and creates a separate profile for each new connection, even if the network name matches a trusted one. Recovery skips open profiles and backs off after failed authentication. Connect rejects duplicate profile names and verifies the selected UUID. Settings keeps the active profile if a switch fails. Interrupted package preparation restores previously running workers once the session service is ready.
+
+### Last recorded position
+
+- [#21](https://github.com/unstatusthequo/TeslaUSB/issues/21) adds an [optional clip position](readme.md#read-the-last-recorded-position) for separately paired clients. The display shows when the clip recorded the position, when the owner observed it and how old it is. Owners can hide private zones, limit retention, pause sharing and purge the cached position.
+
+### Offline incident preservation
+
+- [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](readme.md#preserve-an-incident-offline) before use.
+
+### Portable incident exports
+
+- [#15](https://github.com/unstatusthequo/TeslaUSB/issues/15) adds signed ZIP exports of protected videos, a camera gap report, and an offline checker. Event metadata, location, and telemetry each require a separate flag. Original videos can still contain embedded data.
+
+- [#16](https://github.com/unstatusthequo/TeslaUSB/issues/16) adds an optional [off-device retention command](docs/INCIDENT_RETENTION.md) for signed exports. Preview runs offline. A confirmed upload can create a paid S3 compliance lock. The command checks the exact version, retention and restored bytes before reporting it as immutable.
+
+### Power loss recovery
+
+- [#42](https://github.com/unstatusthequo/TeslaUSB/issues/42) keeps unreadable cloud tracking data in place, retries interrupted uploads without resetting their counts and includes committed WAL data in migration and clock repair backups. Geodata changes and their schema version commit together.
+
+- Archive jobs record indexing work at completion and check missing copies against the original source identity. App deletions and retention retire the repair record first. Incomplete clips retain their retry counts across boots. Age pruning waits for verified time. Disk and load pauses tolerate clock changes.
+
+- Settings, access-point changes and legacy cleanup migration share a dedicated writer lock so web startup cannot block USB presentation during settings updates. They validate and sync private files before publication and retain the prior settings in `config.yaml.previous`.
+
+- USB migration leaves SD card archive overrides alone. Disabled archive overrides use the default retention period. The archive worker and settings page agree on whole-day values such as `180.0`. A quoted `"true"` can extend retention but cannot shorten it.
+
+- USB cleanup skips stale JSON and waits for verified settings. Age rules also require a synchronized clock. To enable an older YAML override at boot, review and save the rules in **Auto-Cleanup Settings**.
+
+- Boot cleanup verifies the writable camera mount and its backing image before scanning and again before deletion. The installed task normally skips cleanup because the car already has access. The legacy wrapper no longer mounts images for cleanup.
+
+- A repeated boot check or stability update retries the state directory sync without rewriting the counter or changing this boot’s recovery decision.
+
 ### Local status service
 
 - [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](readme.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.
@@ -48,6 +82,8 @@
 - [#56](https://github.com/unstatusthequo/TeslaUSB/issues/56) reconciles older duplicate jobs as the archive worker drains the queue. Both queue readers reuse a verified archive. Pairs with conflicting evidence stay visible in the [archive recovery log](readme.md#check-the-previous-session).
 
 ### Interrupted sessions
+
+- [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60) reads the [previous session](readme.md#check-the-previous-session) without launching another Python process and reports lookup timing and fallback reasons. The dashboard starts after the boot presentation attempt. It retries incomplete file watches and avoids starting a second watcher or repeatedly waiting on one that is still stopping. Install the updated web unit with the scripts.
 
 - [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) adds **Previous Session** to System Health. TeslaUSB records shutdown separately from startup stability. Install the updated service units with the scripts. USB presentation and the web app require a durable session record.
 - The local archive worker recovers unfinished claims on restart regardless of their age. It keeps incomplete copies in `.staging/recovered/` and waits for unavailable drives. The old stale-claim age setting no longer applies. See [Check the previous session](readme.md#check-the-previous-session).

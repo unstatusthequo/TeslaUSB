@@ -63,6 +63,36 @@ Publish a new pair of samples together as soon as they are available. Polls read
 | `queue` | Pending local archive files and bytes, including jobs in progress or under review. |
 | `storage` | Free archive bytes and estimated seconds of recording headroom. |
 
+## Read the last recorded position
+
+**This is a historical clip location.** A parked car can move after the last recording. Check the recorded time and age before using the coordinates. Location sharing starts off and resets to off on restart.
+
+Use the same trusted `StatusService` owner and client as above. The owner supplies an existing `SeiSidecar` from `services.sei_parser` for the latest clip, or `None` when telemetry is unavailable. The example uses a synthetic private zone. Replace it with your own zones before enabling access. Each tuple holds latitude and longitude in degrees and a radius in meters.
+
+```python
+owner.position.enable(retention_seconds=3600, private_zones=[(10.0, 20.0, 250)])
+handle, token = owner.pair(scope='location', ttl_seconds=900)
+owner.position.publish(sidecar)
+response = client.get('/v1/position', headers={
+    'Authorization': f'Bearer {token}',
+    'Accept': 'text/plain',
+})
+print(response.text if response.status_code == 200 else 'Position unavailable')
+owner.revoke(handle)
+```
+
+Only a `location` grant can read `GET /v1/position`. Local clients use the same check as remote clients. Keep the owner, token and display private. The service opens no listener, sends no alerts and makes no map requests. Status responses never include a position.
+
+Omit `Accept` for JSON. The source is `clip_sei` and `live` is always false. `recorded_at` uses the MP4 creation time in UTC plus the latest GPS frame offset. Offsets outside 0 to 60 seconds invalidate the sample. `observed_at` is when the owner first supplied that fix. `age_seconds` counts from recording. At five minutes the state changes from `recorded` to `stale`. Polling and replaying a clip cannot refresh it.
+
+The owner keeps one position in memory for 1 to 86,400 seconds from recording. The service uses a conservative [WGS 84](https://earth-info.nga.mil/?action=wgs84&dir=wgs84) distance bound and adds one meter for rounding. It hides fixes inside the zone and may hide some just outside it. Choose a radius that also accounts for GPS error. Missing GPS, unusable times, a clock rollback, private locations and expired positions all give a paired reader the same HTTP 503 response as disabled sharing. Discard any previous display on failure. Responses use `Cache-Control: no-store`.
+
+- Call `owner.position.pause()` to clear the position and stop accepting samples. Call `owner.position.resume()` to accept only fixes recorded after resuming.
+- Call `owner.position.purge()` to clear the position and reject earlier fixes while keeping the sharing settings.
+- Call `owner.position.disable()` to clear the position and zones. Supply all zones again when enabling. Each `enable()` replaces the policy and clears the position. Revoke each client grant separately with `owner.revoke(handle)`.
+
+These controls cover the shared position only. Original clips, sidecars, the map index and copies already received by clients remain unchanged.
+
 ## Check storage health
 
 Open **Settings** > **Storage Health**. The panel takes a snapshot when you open it. Select **Refresh** to check again. The heading shows your browser's local time. Ages describe the observations at refresh. Check **Recording Status** for individual camera gaps and **Storage forecast** for recording headroom and archive delays.
@@ -160,6 +190,10 @@ Clips you add to TeslaCam in Edit Mode keep one archive job when you return to P
 
 A large clip can appear as `pending` between turns. The worker keeps one partial file in `.staging/` and checks the source and partial before it resumes. The worker publishes a complete, validated copy only at an empty destination. Keep the archive on a Linux filesystem that supports hard links and directory sync, such as ext4. A pause preserves progress in the same worker. After a restart, the worker saves the partial for review and starts a fresh copy if the source still exists and the destination is empty.
 
+Archive completion and the indexing job commit together. The worker checks up to 64 completed jobs at startup and another batch each idle minute. It can recopy a missing destination for a new single-source job when the mounted source still matches the saved device, inode, size and timestamps. Older jobs, copies made through a different mount and disputed versions need manual review. Use TeslaUSB to delete archived clips. It records the deletion before unlinking. Removing a file outside TeslaUSB can trigger a new copy.
+
+Incomplete MP4 deferrals count across restarts. Age-based cleanup waits for clock synchronization if the current boot record is missing, invalid, or reports unverified time. A clock jump of more than five seconds during a scan stops that pass. Capacity limits still apply. Disk and load pauses use elapsed time even if the wall clock changes.
+
 At 95% disk usage, the default pause doubles to half a second per 1 MiB chunk. A 121 MiB clip can spend its entire 60-second budget on pauses. The worker aims to yield after 30 seconds with the default settings. A blocking disk operation can take longer. Keep the pauses and load limits in place so the watchdog can run.
 
 | What you see | What to check |
@@ -180,6 +214,8 @@ Protected cleanup checks each local clip against its backup record. A pass can r
 
 Open **Settings** > **System Health** > **Previous Session**. An interrupted session means TeslaUSB did not confirm a completed shutdown. A failed service can also cause this result. The cause is unknown. Check recent recordings and copy important footage to separate storage. An orderly stop cannot confirm that the car finished writing a clip or that the filesystem is clean.
 
+When both services start at boot, the dashboard waits for the USB presentation attempt to finish. A slow attempt can delay the dashboard. If USB presentation fails, the dashboard can still start so you can retry. At startup, enabled indexing and cloud workers wait for a single watcher to cover TeslaCam and any enabled SD archive. If the watcher cannot start or a mode switch takes too long to stop it, the dashboard retries in the background. Each cloud sync checks which TeslaCam mount is active. If neither mount is available, a running worker can still sync selected ArchivedClips from the SD card. It leaves pending USB uploads for a later check.
+
 The [session service](templates/teslausb-session.service) records one active session per Linux boot before USB presentation and archiving. Missing, invalid, and legacy records give `unknown`. Startup stability uses a separate counter. To read the previous result from the installation directory, run `python3 scripts/web/helpers/session.py previous`.
 
 If TeslaUSB cannot save the new session, USB presentation and the web app stay off. Over SSH, check `sudo journalctl -b -u teslausb-session.service` and `df -h /var/lib/teslausb`. Preserve the card before fixing storage errors. Install the updated scripts and units together with [setup_usb.sh](setup_usb.sh) on a spare card.
@@ -195,6 +231,44 @@ As it drains the queue, the worker checks older jobs that use both TeslaCam moun
 To [review unresolved pairs](#review-local-archive-conflicts), open System Health. For the service log, run `sudo journalctl -b -u gadget_web.service --grep='Archive mount jobs'` over SSH. The entries show both job IDs, the clip path, and the reason for deferral. If a clip changed after it was queued, the worker can preserve the settled clip at an empty archive destination and leave the older job pending. Older queue rows carry size and modification time without a content hash, so a replacement with identical metadata may be indistinguishable when only one alias is mounted.
 
 For details, open `http://<pi-ip>/api/system/health`. The `session` object gives the previous result and reason. Its `observed_at` time is when this boot read the record, in Unix seconds. Check `time_confidence` before relying on the clock. The `archive.recovery` object reports the worker's last recovery, including requeued claims, repaired queue entries, and the count of preserved partials.
+
+## Preserve an incident offline
+
+Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately. Check the Pi clock and the time shown in a camera filename. In `config.yaml`, set `incident.timezone` to the filename time zone, for example `America/New_York`. The default is `UTC`. The web process reads these settings at startup.
+
+By default, **Preserve incident** requests the previous 120 seconds and the next 60 seconds. Set `before_seconds` and `after_seconds` to whole numbers between 0 and 900. At least one must be positive. Set `expected_cameras` to the angles your vehicle records. TeslaUSB expects front, back and both repeaters by default. It also collects either pillar camera when present. List both pillars explicitly to report a missing pillar even when it never appears.
+
+From the installation directory on the Pi, you can request a window immediately and check its progress.
+
+```sh
+sudo python3 scripts/web/incident.py preserve
+sudo python3 scripts/web/incident.py latest
+sudo python3 scripts/web/incident.py request 1
+```
+
+Replace `1` with the returned request number. The local web process collects clips in the background, including requests left unfinished before a reboot. The CLI alone does not run the collector.
+
+### Use the local button
+
+1. Run `sudo python3 scripts/web/incident.py web-token` on a trusted console. Save the token privately. Repeating this command invalidates the previous token. The token allows requests and status checks. It grants no access to video or release commands.
+2. Open `http://127.0.0.1/incident` on the Pi. From another computer, use an SSH tunnel such as `ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local` with your SSH account, hostname and configured web port. Open `http://127.0.0.1:8080/incident` on that computer. The page accepts loopback connections only.
+3. Enter the token and select **Unlock**. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window in the same time zone extends that request and keeps the cameras required by either press. You can close the page after confirmation.
+
+| Result | What it means |
+| --- | --- |
+| Request received | The Pi committed the window to its private request database. No clips are guaranteed yet. |
+| Collecting | The Pi saves settled clips and retries gaps. Wait for the last nominal minute, the write stability interval and two minutes of extra time. After startup the collector allows at least two minutes for mounts to appear. Copying and final verification can take longer. |
+| Protected | At completion, verified signed copies covered every expected camera and time interval using nominal one-minute segments. |
+| Partial | Some copies succeeded. Check the missing camera names and times. |
+| Failed | No copy verified. Check the clock, key, recording mounts and vault space. |
+
+The collector reads timestamped Tesla MP4s from the archive and already mounted camera volumes. It tries the archive first and saves one recognized original per camera and filename timestamp. It waits for stable writes and complete container headers. It never changes USB mode or the watchdog. If a mode switch holds the recording lock, the collector retries the scan before deciding which clips are missing. Sources can rotate before copying. A gap cannot distinguish an overwritten clip from one never recorded. Clock drift, repeated daylight-saving hours, short clips and incorrect filename zones can make coverage estimates wrong.
+
+After an interrupted copy, the collector can use an archived MP4 with the same filename, size, modification time, SHA-256 and camera metadata. It keeps the original signed selection and ID. The request report lists the last matching archive path tried per ID in `archive_recovery_attempts`. This unsigned record describes an attempt. Check the vault for the result.
+
+Each saved clip has its own signed vault ID. Use [vault status and verification](#verify-a-signed-incident-offline) for each ID before relying on a copy. Request results describe collection time. They do not track later damage or release. The local request database and token digest live in `/var/lib/teslausb-incidents.requests`. The window and its coverage estimate are unsigned. Existing vault size and reserve limits apply to copies.
+
+A physical button could use the same request path without a screen. It still needs wiring, debounce and parked hardware tests. A SavedClips trigger could arrive late or repeat across cameras as files close. Neither trigger is enabled. No phone app, cloud connection or in-motion screen interaction is required.
 
 ## Lock originals in the incident vault
 
@@ -257,13 +331,55 @@ Run the check on a trusted system with the local vault and installed software. I
 
 `status` checks local signatures and hashes without an external checkpoint. A local chain alone cannot detect removal of its tail, replacement of all records or loss of an entire incident. A compromised host can lie about results. Anyone with the secret key can sign new claims. No check proves capture time, vehicle identity, authorship, fault, legal admissibility or that every camera recorded.
 
+### Export and check a portable incident
+
+**Original videos can reveal location and embedded telemetry even when you omit all optional fields.** The ZIP is unencrypted. It contains each protected video in the selection, including any grid video. The inventory includes original relative paths, times, sizes, and hashes. Check names for personal information. Keep previews and privacy edits outside the ZIP. The exporter skips vault thumbnails and never copies raw `event.json`. It cannot tell whether someone edited a video before you locked it.
+
+Use the ID, public key, and latest head you saved separately for a protected version 2 incident. Run the command in the foreground. The vault stays busy during export. Other attempts to lock, release, or check clips may need to retry. Leave room for an uncompressed copy, the inventory, and 1 MiB of overhead above the recording reserve and vault margin.
+
+```sh
+sudo python3 scripts/web/incident.py export "$id" --public-key "$pin" --head "$head"
+```
+
+Add any of these flags in full to include extra information. Each defaults to off.
+
+| Flag | Fields from a locked `event.json`, when present | First readable video sample |
+| --- | --- | --- |
+| `--metadata` | Timestamp, reason, camera | None |
+| `--location` | Estimated latitude and longitude, city, street | Latitude and longitude |
+| `--telemetry` | Speed, gear, brake, accelerator, steering angle | Speed in m/s, brake, gear, steering angle |
+
+Only the listed scalar event fields pass through. The exporter omits non-finite numbers. Review their text before sharing. A requested invalid event file or one over 64 KiB stops the export. The embedded data reader looks for the first SEI sample near the start of each MP4. An empty `first_sample` means none was available within the parser limits. These values are a sample, not a trip history.
+
+1. Save the returned `head` and `artifact_sha256` with your external incident record. Keep the previous head for comparison.
+2. Copy the ZIP at the reported `path` under `/var/lib/teslausb-exports` to a trusted computer. Keep the signing key on the Pi.
+3. Use a trusted copy of this release and Python 3 with `cryptography` installed. For a minimal offline checker, keep `verify_incident.py`, `services/__init__.py`, and `services/incident_evidence.py` together in their original layout under `scripts/web`.
+4. Compare the full public key against the one saved from the trusted setup console. Give recipients the key and expected digest through a separate authenticated channel. Never run a checker supplied inside an untrusted ZIP.
+
+```sh
+pin=PUBLIC_KEY_SAVED_AT_SETUP
+python3 scripts/web/verify_incident.py incident.zip --public-key "$pin"
+```
+
+Replace `incident.zip` with the copied filename. Before opening the ZIP, require exit code zero and compare `artifact_sha256`, `manifest.id`, and `manifest.previous` with the digest, ID, and pre-export head. Another valid package from the same key can pass the signature check. Review `gaps` for configured camera angles absent from each selected folder and filename time. A null time groups undated clips. Missing angles can reflect your selection. The inventory cannot detect a completely absent session or establish what happened outside the selection.
+
+The checker reads the ZIP without extracting files. It authenticates the exact ZIP bytes, then checks the member list, lengths, and SHA-256 hashes against `manifest.json`. Numbered files in `originals/` map to source names through `items[].member`. A changed signature, file, or inventory fails verification. Repacking the ZIP also invalidates it. A valid signature establishes what the key holder packaged. It cannot prove vehicle identity, capture time, fault, or legal admissibility.
+
+**After an interruption**, run `status` and compare the history with your saved checkpoint. If the head is unchanged, retry the same command. Linux discards the unnamed partial file. If the ZIP reached disk before its receipt, the retry verifies the existing package and records it only if it matches. If the head changed, check the latest numbered export receipt and digest before updating your checkpoint. Investigate unexplained differences. If an unrelated file blocks the export, preserve it separately before retrying. Each successful export with a new head creates a separate ZIP. Completed ZIPs remain after vault release and use space until you remove them. Verify your off-device copy first.
+
+### Keep an optional off-device copy
+
+On a trusted computer, [preview write-once retention and recover a signed ZIP](docs/INCIDENT_RETENTION.md). Preview runs offline. Confirming can create a paid Amazon S3 compliance lock that even the account owner cannot shorten. Save the exact version ID outside the Pi. Only a verified restore with matching retention evidence earns `immutable`. Local protection and ordinary cloud uploads carry no such guarantee.
+
 ### Incident record format
 
 Version 2 signs the selection before copying. The ID binds the preview's random prefix, public key, paths and original inventory. Each item retains its source path, size, SHA-256 and filesystem modification time (`mtime_ns`). Camera angle and filename time are unverified hints. Unknown values and the filename time zone are null. The device records request start, completion of source observation and successful preservation separately as `requested_ns`, `observed_ns` and `evidence.preserved_ns`. These are Unix nanoseconds in UTC from the system wall clock. Synchronization and uncertainty are unknown. Clock changes can reverse their order.
 
 Each record is compact ASCII JSON with sorted keys, Python JSON escaping, integer numbers and no final newline. Ed25519 signs the bytes `TeslaUSB incident v2` followed by one zero byte and the canonical JSON of `body`. The envelope holds `body` and the lowercase hex `signature`. Each receipt includes the SHA-256 of the complete preceding envelope in `previous`. The head is the SHA-256 of the last envelope.
 
-The chain starts at `ID.json`. After all saved copies pass a fresh hash check, `ID.protected` seals the inventory. A future exporter can call `services.incident_vault.record_export(id, artifact_sha256)` after it verifies an artifact. This appends a numbered `ID.export-N` receipt with the supplied digest. It records a claim and does not export files. The final `ID.released` authorizes removal before the first unlink. An abandoned incomplete selection can go directly to release. The local failure marker is operational state outside the chain.
+The chain starts at `ID.json`. After all saved copies pass a fresh hash check, `ID.protected` seals the inventory. Each `ID.export-N` receipt records the SHA-256 of a complete artifact. The CLI verifies the ZIP before publication and appends the receipt after syncing the directory. The final `ID.released` authorizes removal before the first unlink. An abandoned incomplete selection can go directly to release. The local failure marker is operational state outside the chain.
+
+Package version 1 uses an uncompressed ZIP with a fixed-length comment. The comment holds a signed envelope in the same canonical format. The package signing domain is `TeslaUSB package v1` followed by one zero byte. Its body contains `event` set to `incident-package`, `version` set to 1, and the lowercase `sha256` of every byte before the comment, including its length field. This covers the inventory, the originals, and the ZIP directory. The receipt digest also includes the comment.
 
 Clients can call `plan(paths)`, then `lock(preview['id'], paths)`. Retain the ID for `status(id)` and `resume(id)`. Only the overall `protected` state indicates completion. `independently_verified` stays false because this is a local check. Existing version 1 selections remain unsigned (`evidence` is null). They still support status, resume and release. To sign available originals, preview and lock a new selection.
 
@@ -310,6 +426,10 @@ Age limits, space pressure and **Reclaim stationary RecentClips** leave the disp
 If cleanup cannot check the conflict records, it skips the file. A partial preservation or an interrupted request keeps the original protected. Once the worker resolves every job in the review, normal retention applies to the original again. Protected copies and recovered partials stay outside cleanup.
 
 Protected files use the `.clip` extension and keep their original bytes. Copy them off the card and use the original extension to inspect a copy. These files stay outside automatic video cleanup and still consume space. Preservation needs an existing archive directory on Linux with procfs, anonymous temporary files and hard links, as on a typical ext4 installation. Unsupported storage leaves the jobs pending.
+
+## Use a phone hotspot
+
+On a checkout with [network_policy.py](scripts/web/services/network_policy.py), configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. After changing a password in Settings, verify the new profile UUID before updating the trusted list. Give saved profiles distinct names before using Connect or Forget. Confirm the replacement connection before forgetting the old profile. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Recording, local archiving and lightweight status stay available.
 
 ## Set up a spare card
 
@@ -362,9 +482,9 @@ Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Z
 
 Leave `disk_images.boot_fsck_enabled: true` in `config.yaml` to check TeslaCam, LightShow and enabled Music before USB connects. A missing key also enables checks. Keep an existing `false` to skip automatic checks. No key rename is needed. The change takes effect at the next presentation. Upgrade the scripts, web app, boot unit and installer sudo rules together on the spare card.
 
-- USB presentation requires an active [session service](#check-the-previous-session). At boot, an interrupted or unknown session triggers validation. If `session.py previous` fails, the result is unknown. An orderly shutdown skips validation and leaves filesystem health unconfirmed. Returning from Network Sharing always triggers validation when enabled.
+- USB presentation requires an active [session service](#check-the-previous-session). At boot, an interrupted or unknown session triggers validation. The boot helper uses the same validated decision as `session.py previous`. It allows up to 300 ms within the shared deadline. An unavailable reader, an untrusted record or a timeout gives `unknown`. An orderly shutdown skips validation and leaves filesystem health unconfirmed. Returning from Network Sharing always triggers validation when enabled.
 - The images share two seconds, including helper startup, with TeslaCam first. Automatic checkers have a 64 MiB address-space limit to leave room for the boot service. A large FAT can exceed this limit and require offline inspection. The script allows three seconds for the helper plus 250 ms to stop it. There is no deferred repair. An active loop device, a writer or an incomplete ownership check blocks USB even with validation disabled. The service exits with status 75 and skips automatic restart. Stop the conflicting access, then select **Retry USB connection** in Settings. A checker timeout or reported image errors still allow USB to connect. **Verify that the car records a new clip.**
-- Open **Settings** > **Filesystem Health Check** or read `journalctl -b -u present_usb_on_boot.service`. The latest presentation report is also in `/run/teslausb-image-checks.json` and the `presentation` field of `GET /fsck/api/status`. It records the reason, filesystem, checker exit code and elapsed milliseconds per image. Partitions 1, 2 and 3 correspond to TeslaCam, LightShow and Music.
+- Open **Settings** > **Filesystem Health Check** or read `journalctl -b -u present_usb_on_boot.service`. The latest presentation report is also in `/run/teslausb-image-checks.json` and the `presentation` field of `GET /fsck/api/status`. For an enabled boot check, `presentation.lookup` gives the decision reason and elapsed milliseconds. The report also records the reason, filesystem, checker exit code and elapsed milliseconds per image. Partitions 1, 2 and 3 correspond to TeslaCam, LightShow and Music.
 - Only `clean` means a completed read-only check found no errors. A dirty flag or `errors` requires offline inspection. Skipped, timed out, unsupported, failed, busy and inconclusive checks leave health unknown. A manual **Quick Check** can be inconclusive while an image is in use.
 - Raspberry Pi OS handles its own filesystems. Inspect `journalctl -b -u 'systemd-fsck*'` separately. An empty log gives no health verdict.
 
@@ -387,7 +507,23 @@ See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for syn
 3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
+**USB cleanup normally skips the installed boot sequence.** TeslaUSB presents the camera image to the car first. The deferred cleanup task leaves exported images and read-only mounts alone. It never mounts or remounts an image to delete files. To run cleanup yourself, switch to Edit mode when parked and review **Preview Cleanup**.
+
+Automatic cleanup requires the configured camera image to be mounted exclusively at `part1` with write access and the USB gadget removed. The task checks the mount and image again after scanning. If it cannot verify either, it keeps the clips and reports the reason in `boot_cleanup.log`. USB presentation continues.
+
+**To set automatic cleanup rules**, open **Auto-Cleanup Settings** and select **Configure Auto-Cleanup**. For each folder, choose **Run cleanup on boot** and the age, size or count rules you want. Select **Save Settings**. Check **Preview Cleanup** before relying on a rule. Manual previews can include folders with boot cleanup off.
+
+Older YAML overrides lack the separate age checkbox. Review and save those rules again to enable boot cleanup. A fresh migration preserves explicit switches from `cleanup_config.json` in `cleanup.usb_rules`. A disabled or missing folder override in `cleanup.policies`, a different retention period or an unfinished migration blocks automatic USB cleanup for the affected folders. The boot task skips age rules until the clock is synchronized. Size and count limits can still apply. USB migration ignores archive rows. For SD card retention, set an enabled **ArchivedClips** override in **Storage & Retention**. A disabled row uses the default period.
+
+The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explicit YAML boolean `enabled: true` can shorten the default period. For older settings with a quoted switch such as `"true"`, the worker and settings page use the longer of the override and the default. Review the displayed period before saving. An invalid enabled period pauses age cleanup until corrected. Space limits still apply.
+
+**If a settings update fails**, check free space and reread `config.yaml`. A directory sync error can leave the complete new file visible. Settings writers coordinate through `.config.yaml.lock`. Leave that file in place between updates. The previous validated settings are in `config.yaml.previous`. Protect this file like the live configuration. Compare both offline before restoring anything, especially cloud retention settings. Cleanup migration keeps the old JSON until Python and `yq` agree on the published policies. If `cleanup_config.json.migrated` already exists, migration keeps it and tries numbered backups through `.migrated.9`. If all names are occupied, the JSON stays in place and USB cleanup waits.
+
+**If database recovery stops**, check free space and competing writers first. Cloud tracking leaves an unreadable database in place. Preserve the database and its adjacent `-wal` and `-shm` files together while offline. Retry after resolving storage errors. Older geodata upgrades need room for a verified snapshot and the migration itself.
+
 **If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. The third unresolved startup in ten minutes skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
+
+If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 
 After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
 

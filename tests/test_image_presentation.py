@@ -73,7 +73,7 @@ esac''')
         (tmp_path / 'config.yaml').write_text(yaml.safe_dump(config))
         if previous:
             (helpers / 'session.py').write_text(
-                f'import sys\nassert sys.argv[1:] == ["previous"]\nprint({previous!r})\n')
+                f"def status():\n    return {{'result': {previous!r}}}\n")
         result = subprocess.run(['bash', scripts / 'present_usb.sh', *args], env=script_env,
                                 cwd=tmp_path, capture_output=True, text=True, timeout=10)
         assert result.returncode == rc, result.stdout + result.stderr
@@ -174,6 +174,7 @@ def test_slow_session_falls_back_to_unknown(present, tmp_path):
     trace, _ = present('--boot')
     assert trace == ['-n', '-n', 'bind']
     assert report(tmp_path)['previous'] == 'unknown'
+    assert report(tmp_path)['lookup']['reason'] == 'lookup timeout'
 
 
 def test_busy_loop_prevents_bind_even_after_orderly_shutdown(present, tmp_path):
@@ -235,7 +236,12 @@ def test_missing_optional_music_does_not_prevent_recording(present, tmp_path):
     ('orderly', 'orderly'), ('active', 'interrupted'), ('missing', 'unknown'),
     ('invalid', 'unknown'), ('foreign', 'unknown'),
 ])
-def test_session_decision_at_presentation(present, tmp_path, prior, expected):
+def test_session_decision_at_presentation(present, tmp_path, prior, expected, monkeypatch):
+    from flask import Flask
+    from blueprints import fsck, system_health
+    from helpers import session as session_helper
+    from services import fsck_service
+
     helpers = tmp_path / 'scripts/web/helpers'
     session = helpers / 'session.py'
     state = tmp_path / 'session'
@@ -257,6 +263,21 @@ def test_session_decision_at_presentation(present, tmp_path, prior, expected):
     assert record.read_bytes() == before
     result = report(tmp_path)
     assert result['previous'] == expected
+    assert result['lookup']['elapsed_ms'] >= 0
+    assert result['lookup']['reason'] == ('no trusted session' if expected == 'unknown' else 'validated')
+    cli = subprocess.check_output([sys.executable, session, 'previous'], text=True, timeout=5)
+    assert cli.strip() == expected
+    monkeypatch.setattr(session_helper, 'RECORD', record)
+    monkeypatch.setattr(system_health, '_BLOCKS', ())
+    monkeypatch.setattr(fsck_service, 'PRESENTATION_FILE', tmp_path / 'teslausb-image-checks.json')
+    app = Flask(__name__)
+    app.register_blueprint(system_health.system_health_bp)
+    app.register_blueprint(fsck.fsck_bp)
+    client = app.test_client()
+    assert client.get('/api/system/health').json['session']['result'] == expected
+    status = client.get('/fsck/api/status').json['presentation']
+    assert status['previous'] == expected
+    assert status['lookup'] == result['lookup']
     assert trace == (['bind'] if expected == 'orderly' else ['-n', '-n', 'bind'])
     assert all(c['reason'] == expected for c in result['checks'])
     assert all(c['outcome'] == ('skipped' if expected == 'orderly' else 'errors')
@@ -349,19 +370,21 @@ def test_blocked_mode_cannot_overwrite_a_busy_image(present, tmp_path):
 def test_previous_timeout_cannot_bypass_ownership_or_validation(tmp_path, monkeypatch, busy):
     from types import SimpleNamespace
 
-    from helpers import image_check
+    from helpers import image_check, session
 
     image = tmp_path / 'cam.img'
     image.write_bytes(bytes(512))
     elapsed = 0.0
     checks = []
 
-    def probe(command, *, timeout, **kwargs):
+    def slow_status():
         nonlocal elapsed
-        if command[-1] == 'previous':
-            assert 0 < timeout <= 0.3
-            elapsed += timeout
-            raise subprocess.TimeoutExpired(command, timeout, output=b'orderly\n')
+        elapsed += 0.301
+        return {'result': 'orderly'}
+
+    monkeypatch.setattr(session, 'status', slow_status)
+
+    def probe(command, *, timeout, **kwargs):
         if command[0] == 'losetup':
             return subprocess.CompletedProcess(command, 0, b'loop' if busy else b'')
         if command[0] == 'blkid':
@@ -374,7 +397,7 @@ def test_previous_timeout_cannot_bypass_ownership_or_validation(tmp_path, monkey
     monkeypatch.setattr(image_check, 'time', clock)
     monkeypatch.setattr(image_check.subprocess, 'run', probe)
     result = image_check.presentation('boot', True, [image])
-    assert elapsed > 0
+    assert result['lookup'] == {'reason': 'lookup timeout', 'elapsed_ms': 301}
     assert result['previous'] == 'unknown'
     assert result['safe_to_bind'] is (not busy)
     assert result['checks'][0]['outcome'] == ('busy' if busy else 'errors')
@@ -392,6 +415,9 @@ def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, p
     replace = os.replace
 
     def interrupt(src, dest):
+        if Path(dest) == config.with_suffix('.yaml.previous'):
+            return replace(src, dest)
+        assert Path(dest) == config
         if published:
             replace(src, dest)
         raise SystemExit('power cut')
@@ -406,6 +432,81 @@ def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, p
         fault.setattr(config_updater.os, 'replace', interrupt)
         with pytest.raises(SystemExit, match='power cut'):
             config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
+    assert 'boot_fsck_enabled: true' in config.with_suffix('.yaml.previous').read_text()
     assert boot_settings() == ('false test.img' if published else 'true test.img')
     config_updater.update_config_yaml({'disk_images.boot_fsck_enabled': False})
     assert boot_settings() == 'false test.img'
+
+
+@pytest.mark.parametrize("state", ["home", "phone", "offline", "auth-failed"])
+def test_no_network_dependency_before_usb_bind(present, tmp_path, state):
+    for probe in ("nmcli", "iw", "ip", "ping"):
+        command(tmp_path / probe, f'echo {state} >> "$TRACE"; exit 1')
+    trace, _ = present("--boot", previous="orderly")
+    assert trace == ["bind"]
+
+
+def test_boot_does_not_depend_on_second_interpreter(present, tmp_path):
+    session = tmp_path / 'scripts/web/helpers/session.py'
+    session.write_text("""
+if __name__ == '__main__':
+    raise SystemExit('second interpreter unavailable')
+
+def status():
+    return {'result': 'orderly'}
+""")
+    trace, _ = present('--boot')
+    assert trace == ['bind']
+    assert report(tmp_path)['previous'] == 'orderly'
+
+
+def test_exhausted_budget_never_starts_lookup(monkeypatch):
+    from helpers import image_check, session
+
+    monkeypatch.setattr(session, 'status', lambda: pytest.fail('late lookup'))
+    monkeypatch.setenv('TESLAUSB_CHECK_START', '0')
+    result = image_check.presentation('boot', True, [])
+    assert result['previous'] == 'unknown'
+    assert result['lookup']['reason'] == 'budget exhausted'
+
+
+def test_blocked_record_does_not_consume_existing_alarm(present, tmp_path):
+    helpers = tmp_path / 'scripts/web/helpers'
+    (helpers / 'session.py').write_text(
+        "def status():\n    open('stalled', 'rb')\n    return {'result': 'orderly'}\n")
+    os.mkfifo(tmp_path / 'stalled')
+    probe = """
+import signal, time, image_check
+def alarm(*args):
+    raise RuntimeError('alarm fired')
+signal.signal(signal.SIGALRM, alarm)
+signal.setitimer(signal.ITIMER_REAL, 5)
+assert image_check.previous_session(time.monotonic() + 2) == ('unknown', 'lookup timeout')
+assert signal.getsignal(signal.SIGALRM) == alarm
+assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+"""
+    subprocess.run([sys.executable, '-c', probe], cwd=tmp_path, check=True, timeout=3,
+                   env=dict(os.environ, PYTHONPATH=str(helpers)))
+
+
+@pytest.mark.parametrize('source', [None, 'raise ImportError()', 'def status(): return {}'])
+def test_unavailable_session_reader_still_checks_images(present, tmp_path, source):
+    if source:
+        (tmp_path / 'scripts/web/helpers/session.py').write_text(source)
+    trace, _ = present('--boot')
+    result = report(tmp_path)
+    assert result['previous'] == 'unknown'
+    assert result['lookup']['reason'] == 'reader unavailable'
+    assert trace == ['-n', '-n', 'bind']
+
+
+@pytest.mark.parametrize('args,enabled,reason', [([], True, 'transition'), (['--boot'], False, 'disabled')])
+def test_only_enabled_boot_uses_session(present, tmp_path, args, enabled, reason):
+    (tmp_path / 'scripts/web/helpers/session.py').write_text(
+        "open('consulted', 'w').close()\ndef status(): return {'result': 'orderly'}\n")
+    trace, _ = present(*args, enabled=enabled)
+    assert not (tmp_path / 'consulted').exists()
+    result = report(tmp_path)
+    assert result.get('lookup') is None
+    assert all(c['reason'] == reason for c in result['checks'])
+    assert trace == (['-n', '-n', 'bind'] if enabled else ['bind'])

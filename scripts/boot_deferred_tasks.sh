@@ -22,7 +22,6 @@ log_timing "Starting deferred boot tasks"
 source "$SCRIPT_DIR/config.sh"
 log_timing "Config loaded"
 
-CLEANUP_CONFIG="$GADGET_DIR/cleanup_config.json"
 CLEANUP_SCRIPT="$GADGET_DIR/scripts/run_boot_cleanup.py"
 LOG_FILE="$GADGET_DIR/boot_cleanup.log"
 
@@ -30,22 +29,17 @@ LOG_FILE="$GADGET_DIR/boot_cleanup.log"
 # Task 1: Auto-cleanup (if enabled)
 # ============================================================================
 needs_cleanup() {
-    if [ ! -f "$CLEANUP_CONFIG" ]; then
-        return 1
-    fi
-    if grep -q '"enabled": true' "$CLEANUP_CONFIG" 2>/dev/null; then
-        return 0
-    fi
-    return 1
+    /usr/bin/python3 "$CLEANUP_SCRIPT" --check
 }
 
 if needs_cleanup; then
-    log_timing "Running auto-cleanup (via quick_edit if needed)..."
-    # Cleanup uses the web app's cleanup service which handles mount operations
-    /usr/bin/python3 "$CLEANUP_SCRIPT" 2>&1 | tee -a "$LOG_FILE" || true
-    log_timing "Cleanup complete"
-else
-    log_timing "Cleanup not enabled, skipping"
+    if /usr/bin/python3 "$CLEANUP_SCRIPT" 2>&1 | tee -a "$LOG_FILE"; then
+        log_timing "Cleanup complete"
+    else
+        echo "Boot cleanup failed or skipped. Check $LOG_FILE" >&2
+    fi
+elif [[ $? != 1 ]]; then
+    echo "Cannot check boot cleanup settings. Skipping cleanup." >&2
 fi
 
 # ============================================================================

@@ -304,6 +304,7 @@ def test_manual_event_delete_refuses_empty_reserved_tree(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("delete_unsynced", [True, False])
+@pytest.mark.usefixtures("synchronized_clock")
 def test_forced_age_and_capacity_cleanup_preserve_private_trees(
     tmp_path, reserved, monkeypatch, delete_unsynced,
 ):

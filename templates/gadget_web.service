@@ -1,7 +1,7 @@
 [Unit]
 Requires=teslausb-session.service
 Description=USB Gadget Web Control Interface
-After=network.target teslausb-safe-mode.service
+After=network.target teslausb-safe-mode.service present_usb_on_boot.service
 Wants=network.target
 ConditionPathExists=!/run/teslausb-safe-mode
 StartLimitBurst=5

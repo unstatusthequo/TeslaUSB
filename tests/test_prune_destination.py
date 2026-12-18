@@ -15,7 +15,7 @@ from services.mapping_migrations import _init_db
 
 
 @pytest.fixture(params=["age", "capacity"])
-def prune(request, tmp_path, monkeypatch):
+def prune(request, tmp_path, monkeypatch, synchronized_clock):
     archive = tmp_path / "archive"
     archive.mkdir()
     settings = tmp_path / "config.yaml"

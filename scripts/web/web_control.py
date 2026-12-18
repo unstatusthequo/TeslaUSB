@@ -9,6 +9,7 @@ Organized using blueprints for better maintainability.
 import logging
 import signal
 import sys
+import threading
 
 from flask import Flask
 import os
@@ -36,6 +37,7 @@ app.config['USE_X_SENDFILE'] = False  # Disabled - requires nginx/apache
 app.config['TEMPLATES_AUTO_RELOAD'] = False  # Disable template watching - saves memory
 
 # Register blueprints
+from blueprints.incident import incident_bp
 from blueprints import (
     mode_control_bp,
     videos_bp,
@@ -81,6 +83,7 @@ app.register_blueprint(storage_retention_bp)
 app.register_blueprint(jobs_bp)
 app.register_blueprint(system_health_bp)
 app.register_blueprint(settings_advanced_bp)
+app.register_blueprint(incident_bp)
 # Register captive portal blueprint LAST to avoid conflicting with other routes
 app.register_blueprint(captive_portal_bp)
 
@@ -123,11 +126,53 @@ def wildcard_redirect(path):
 
 def _stop_web(signum, frame):
     from services import archive_worker
+    from blueprints import mode_control
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    mode_control.stop_mount_watch()
     if not archive_worker.stop_worker(timeout=7, shutdown=True):
         # Waitress catches SystemExit and would report a successful shutdown.
         os._exit(1)
     sys.exit(0)
+
+
+def _start_teslacam_workers(teslacam):
+    try:
+        from config import MAPPING_ENABLED, MAPPING_DB_PATH
+        if MAPPING_ENABLED:
+            from services import indexing_worker
+            from services.mapping_service import boot_catchup_scan, start_daily_stale_scan
+            from services.video_service import get_teslacam_path
+            try:
+                summary = boot_catchup_scan(MAPPING_DB_PATH, teslacam)
+                print(
+                    "Boot catch-up scan: "
+                    f"scanned={summary['scanned']}, "
+                    f"already_indexed={summary['already_indexed']}, "
+                    f"enqueued={summary['enqueued']}"
+                )
+            except Exception as e:
+                print(f"Warning: boot catch-up scan failed: {e}")
+            indexing_worker.start_worker(MAPPING_DB_PATH, teslacam)
+            print("Indexing worker started")
+            start_daily_stale_scan(MAPPING_DB_PATH, get_teslacam_path)
+            print("Daily stale scan scheduled")
+    except Exception as e:
+        print(f"Warning: Failed to start indexing worker: {e}")
+
+    try:
+        from config import (
+            CLOUD_ARCHIVE_ENABLED, CLOUD_ARCHIVE_PROVIDER,
+            CLOUD_ARCHIVE_DB_PATH, CLOUD_PROVIDER_CREDS_PATH,
+        )
+        if (CLOUD_ARCHIVE_ENABLED and CLOUD_ARCHIVE_PROVIDER
+                and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)):
+            from services.cloud_archive_service import start as _cloud_start
+            if _cloud_start(
+                teslacam_path=teslacam, db_path=CLOUD_ARCHIVE_DB_PATH,
+            ):
+                print("Cloud archive worker started (continuous)")
+    except Exception as e:
+        print(f"Warning: Cloud archive worker start failed: {e}")
 
 
 if __name__ == "__main__":
@@ -161,28 +206,14 @@ if __name__ == "__main__":
         exclude_stage=pipeline_queue_service.STAGE_ARCHIVE_PENDING,
     )
 
-    # Start file watcher for new video detection. The callback enqueues
-    # individual paths into the indexing_queue table; the indexing
-    # worker (started below) drains the queue one file at a time.
+    from blueprints import mode_control
+    teslacam = mode_control.startup_teslacam_path()
     try:
         from services.file_watcher_service import (
-            start_watcher, register_callback, register_delete_callback,
+            register_callback, register_delete_callback,
             register_event_json_callback, register_archive_callback,
         )
-        watch_paths = []
-        # Watch TeslaCam on USB (RO mount)
-        from config import RO_MNT_DIR
-        teslacam_ro = os.path.join(RO_MNT_DIR, 'part1-ro', 'TeslaCam')
-        if os.path.isdir(teslacam_ro):
-            watch_paths.append(teslacam_ro)
-        # Watch ArchivedClips on SD card
-        try:
-            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-            if ARCHIVE_ENABLED and os.path.isdir(ARCHIVE_DIR):
-                watch_paths.append(ARCHIVE_DIR)
-        except ImportError:
-            pass
-        if watch_paths:
+        def register_watcher_callbacks():
             try:
                 from config import MAPPING_ENABLED, MAPPING_DB_PATH
                 if MAPPING_ENABLED:
@@ -300,54 +331,15 @@ if __name__ == "__main__":
                     f"callback: {e}"
                 )
 
-            start_watcher(watch_paths)
-            print(f"File watcher started for {len(watch_paths)} paths")
+        # A later USB retry can attach the first watch without restarting the app.
+        register_watcher_callbacks()
     except Exception as e:
-        print(f"Warning: Failed to start file watcher: {e}")
+        print(f"Warning: Failed to register file watcher callbacks: {e}")
 
-    # Start the indexing worker (single low-priority thread that drains
-    # indexing_queue). This replaces the old "trigger_auto_index" full
-    # filesystem walk that used to run on startup, on mode-switch, and
-    # on every WiFi connect — those triggers caused the constantly-
-    # flashing "Indexing…" banner. The worker only shows the banner
-    # while it's actively parsing one specific file.
-    try:
-        from config import MAPPING_ENABLED, MAPPING_DB_PATH
-        if MAPPING_ENABLED:
-            from services.video_service import get_teslacam_path
-            from services import indexing_worker
-            from services.mapping_service import boot_catchup_scan
-            tc = get_teslacam_path()
-            if tc:
-                # Catch-up scan first: any clip on disk that isn't in
-                # indexed_files becomes a new queue row. Cheap (no
-                # video parsing); takes tens of milliseconds even on a
-                # full SD card. Worker picks them up afterwards.
-                try:
-                    summary = boot_catchup_scan(MAPPING_DB_PATH, tc)
-                    print(
-                        "Boot catch-up scan: "
-                        f"scanned={summary['scanned']}, "
-                        f"already_indexed={summary['already_indexed']}, "
-                        f"enqueued={summary['enqueued']}"
-                    )
-                except Exception as e:
-                    print(f"Warning: boot catch-up scan failed: {e}")
-                indexing_worker.start_worker(MAPPING_DB_PATH, tc)
-                print("Indexing worker started")
-                # Independent safety net for stale geodata rows. Runs
-                # ~daily with jitter; cheap (one os.path.isfile per
-                # indexed_files row) and only logs the count it cleans.
-                from services.mapping_service import (
-                    start_daily_stale_scan,
-                )
-                from services.video_service import (
-                    get_teslacam_path as _get_tc,
-                )
-                start_daily_stale_scan(MAPPING_DB_PATH, _get_tc)
-                print("Daily stale scan scheduled")
-    except Exception as e:
-        print(f"Warning: Failed to start indexing worker: {e}")
+    if mode_control.attach_watcher(teslacam):
+        _start_teslacam_workers(teslacam)
+    else:
+        mode_control.watch_for_mount(_start_teslacam_workers)
 
     # Keep periodic scans on the recording path across edit-mode switches.
     # The file watcher follows the active mount separately.
@@ -380,13 +372,11 @@ if __name__ == "__main__":
             ARCHIVE_DIR,
             MAPPING_DB_PATH as _ARCHIVE_WORKER_DB,
         )
-        from services.video_service import get_teslacam_path
         from services import archive_worker
-        tc = get_teslacam_path()
         archive_worker.start_worker(
             _ARCHIVE_WORKER_DB,
             ARCHIVE_DIR,
-            teslacam_root=tc,
+            teslacam_root=teslacam,
         )
         print("Archive queue worker started (Phase 2b)")
 
@@ -414,33 +404,6 @@ if __name__ == "__main__":
     # event.json callback (see ``_on_new_event_json`` above) at
     # ``PRIORITY_LIVE_EVENT`` so the cloud_archive worker picks them
     # up before any bulk catch-up rows.
-
-    # Auto-start the continuous cloud archive worker (Phase 3b #99).
-    # The worker is a long-lived daemon thread that idles on
-    # threading.Event.wait() (~0.1% CPU) and drains the queue when
-    # poked by the file watcher, NM dispatcher, mode-switch hook, or
-    # manual UI button. Replaces the old one-shot timer + per-trigger
-    # thread spawn pattern.
-    #
-    # Wave 4 PR-F4 (issue #184): the inter-file LES yield has been
-    # removed; live events are pipeline_queue rows at
-    # ``PRIORITY_LIVE_EVENT`` that the worker naturally picks first.
-    try:
-        from config import (
-            CLOUD_ARCHIVE_ENABLED, CLOUD_ARCHIVE_PROVIDER,
-            CLOUD_ARCHIVE_DB_PATH, CLOUD_PROVIDER_CREDS_PATH,
-        )
-        if (CLOUD_ARCHIVE_ENABLED and CLOUD_ARCHIVE_PROVIDER
-                and os.path.isfile(CLOUD_PROVIDER_CREDS_PATH)):
-            from services.cloud_archive_service import start as _cloud_start
-            from services.video_service import get_teslacam_path
-            teslacam = get_teslacam_path()
-            if teslacam and _cloud_start(
-                teslacam_path=teslacam, db_path=CLOUD_ARCHIVE_DB_PATH,
-            ):
-                print("Cloud archive worker started (continuous)")
-    except Exception as e:
-        print(f"Warning: Cloud archive worker start failed: {e}")
 
     # Idle-time WAL checkpoint service (issue #184 Wave 3 — Phase G).
     # Runs ``PRAGMA wal_checkpoint(TRUNCATE)`` every ~30 seconds when
@@ -479,7 +442,6 @@ if __name__ == "__main__":
     # Read more in
     # ``services.pipeline_queue_service.backfill_legacy_queues``.
     try:
-        import threading
         _backfill_logger = logging.getLogger('teslausb.pipeline_backfill')
 
         def _run_pipeline_backfill():
@@ -513,6 +475,12 @@ if __name__ == "__main__":
         media_health.start()
     except Exception as exc:
         print(f"Warning: storage monitoring unavailable: {exc}")
+
+    try:
+        from services import incident_window
+        threading.Thread(target=incident_window.run, name='incident-window', daemon=True).start()
+    except Exception as exc:
+        print(f"Warning: incident collection unavailable: {exc}")
 
     signal.signal(signal.SIGTERM, _stop_web)
 

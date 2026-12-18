@@ -846,6 +846,8 @@ def refresh_cloud_checks(events, cloud):
     conn = _open_pipeline_conn(db)
     try:
         with conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_queue'").fetchone():
+                return
             discovered = {key for _, key, _ in events}
             unfinished = conn.execute(
                 """SELECT source_path, status FROM pipeline_queue WHERE stage='cloud_pending'

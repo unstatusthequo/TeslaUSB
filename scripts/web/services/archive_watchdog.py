@@ -297,92 +297,29 @@ def _resolve_disk_thresholds() -> tuple:
 
 
 def _resolve_retention_days() -> int:
-    """Return the configured ArchivedClips retention in days.
-
-    Phase 3a.2 (#98) resolution order — first non-zero / non-empty wins:
-
-    1. ``cleanup.policies.ArchivedClips.retention_days`` (per-folder
-       override in the unified config section).
-    2. ``cleanup.default_retention_days`` (the unified default).
-    3. ``cloud_archive.archived_clips_retention_days`` (legacy SD-card
-       retention key — preserved for backward compat). NOTE:
-       ``CLOUD_ARCHIVE_RETENTION_DAYS`` itself folds the even-older
-       ``archive.retention_days`` legacy key in via ``config.py`` — so
-       the resolver only checks two named tiers but covers three legacy
-       keys in total.
-    4. Hard-coded ``30`` if nothing else resolves.
-
-    Reads ``config.yaml`` directly on every call so Settings → Storage &
-    Retention edits take effect on the next prune pass without
-    restarting the service. The ``config`` module's cached attributes
-    (``CLEANUP_*``, ``CLOUD_ARCHIVE_RETENTION_DAYS``) are loaded once at
-    startup and would otherwise mask saved YAML changes until restart.
-    Falls back to the cached attributes if the direct read fails.
-    """
-    # Direct YAML read — bypass the cached config.* attributes so a save
-    # from the Settings UI is visible on the next prune.
-    try:
-        import yaml
-        from config import CONFIG_YAML
-        with open(CONFIG_YAML, 'r') as f:
-            cfg = yaml.safe_load(f) or {}
-        cleanup = cfg.get('cleanup') if isinstance(cfg.get('cleanup'), dict) else {}
-        policies = cleanup.get('policies') if isinstance(cleanup.get('policies'), dict) else {}
-        archived = policies.get('ArchivedClips') if isinstance(policies, dict) else None
-        if isinstance(archived, dict):
-            try:
-                override = int(archived.get('retention_days') or 0)
-                if override > 0:
-                    return override
-            except (TypeError, ValueError):
-                pass
-        try:
-            d = int(cleanup.get('default_retention_days') or 0)
-            if d > 0:
-                return d
-        except (TypeError, ValueError):
-            pass
-        cloud_archive = cfg.get('cloud_archive') if isinstance(cfg.get('cloud_archive'), dict) else {}
-        try:
-            c = int(cloud_archive.get('archived_clips_retention_days') or 0)
-            if c > 0:
-                return c
-        except (TypeError, ValueError):
-            pass
-        archive = cfg.get('archive') if isinstance(cfg.get('archive'), dict) else {}
-        try:
-            a = int(archive.get('retention_days') or 0)
-            if a > 0:
-                return a
-        except (TypeError, ValueError):
-            pass
-    except Exception:  # noqa: BLE001
-        # Direct YAML read failed for some reason; fall back to the
-        # cached config module attributes so we never crash the prune.
-        pass
+    """Use one settings snapshot. Zero defers age pruning if the live file is invalid."""
+    import config
+    from helpers.archive_retention import default_days, live_default, override_days
+    from helpers.config_yaml import load_config_yaml
 
     try:
-        from config import CLEANUP_POLICIES
-        archived = CLEANUP_POLICIES.get('ArchivedClips') if CLEANUP_POLICIES else None
-        if isinstance(archived, dict):
-            override = int(archived.get('retention_days') or 0)
-            if override > 0:
-                return override
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from config import CLEANUP_DEFAULT_RETENTION_DAYS
-        if int(CLEANUP_DEFAULT_RETENTION_DAYS) > 0:
-            return int(CLEANUP_DEFAULT_RETENTION_DAYS)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from config import CLOUD_ARCHIVE_RETENTION_DAYS
-        if int(CLOUD_ARCHIVE_RETENTION_DAYS) > 0:
-            return int(CLOUD_ARCHIVE_RETENTION_DAYS)
-    except Exception:  # noqa: BLE001
-        pass
-    return 30
+        with open(config.CONFIG_YAML, 'r') as stream:
+            cfg = load_config_yaml(stream)
+        if not isinstance(cfg, dict):
+            raise ValueError("Expected a settings mapping")
+    except FileNotFoundError:
+        policies = config.CLEANUP_POLICIES
+        default = default_days(config.CLEANUP_DEFAULT_RETENTION_DAYS, config.CLOUD_ARCHIVE_RETENTION_DAYS)
+    except Exception as error:
+        logger.warning("Cannot verify archive retention settings: %s", error)
+        return 0
+    else:
+        cleanup = cfg.get('cleanup')
+        policies = cleanup.get('policies') if isinstance(cleanup, dict) else None
+        default = live_default(cfg)
+
+    override = override_days(policies, default)
+    return default if override is None else override
 
 
 def _resolve_delete_unsynced() -> bool:
@@ -783,7 +720,7 @@ def _delete_one_mp4(path: str, guard: archive_queue.CleanupGuard, archive_root: 
         if not cloud_allows:
             return None
         try:
-            with guard.allowed(relative) as allowed:
+            with guard.allowed(relative, path) as allowed:
                 if not allowed:
                     return 0
                 # The archive root may be a link, but a redirect below it
@@ -861,6 +798,8 @@ def _run_retention_prune(archive_root: str, db_path: str,
     a summary with ``status='already_running'``.
     """
     global _retention_running
+    from helpers import session
+    start_tick = time.monotonic()
     started = time.time()
     cutoff = started - (max(int(retention_days), 1) * 86400)
     cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).isoformat()
@@ -878,6 +817,13 @@ def _run_retention_prune(archive_root: str, db_path: str,
         'cloud_configured': bool(cloud_configured),
         'duration_seconds': 0.0,
     }
+    if retention_days == 0:
+        summary['status'] = 'settings_unverified'
+        return summary
+    boot = session.status()
+    if boot['time_confidence'] != 'synchronized' and not session.SYNCED.exists():
+        summary['status'] = 'clock_unverified'
+        return summary
     if not archive_root or not os.path.isdir(archive_root):
         summary['duration_seconds'] = round(time.time() - started, 3)
         return summary
@@ -927,7 +873,11 @@ def _run_retention_prune(archive_root: str, db_path: str,
 
             files_since_yield = 0
             for path, mtime, expected in candidates:
-                age_days = (time.time() - mtime) / 86400.0
+                now = time.time()
+                if abs((now - started) - (time.monotonic() - start_tick)) > 5:
+                    summary['status'] = 'clock_changed'
+                    break
+                age_days = (now - mtime) / 86400.0
                 files_since_yield += 1
                 freed = _delete_one_mp4(path, guard, archive_root, expected, protection)
                 if freed is None:

@@ -11,6 +11,8 @@ from typing import NamedTuple
 
 from werkzeug.wrappers import Response
 
+from services.recorded_position import RecordedPosition
+
 
 class _Grant(NamedTuple):
     grant_id: str
@@ -76,15 +78,31 @@ def _json(status, data, headers=None):
     return response
 
 
+def _position_response(data, environ):
+    if data is None:
+        return _json(503, {'error': 'unavailable'})
+    if environ.get('HTTP_ACCEPT') != 'text/plain':
+        return _json(200, data)
+    response = Response(
+        f"Recorded position (clip SEI, not live) | {data['state']}\n"
+        f"{data['latitude']}, {data['longitude']}\n"
+        f"Recorded {data['recorded_at']} | Observed {data['observed_at']} | Age {data['age_seconds']} s\n",
+        mimetype='text/plain',
+    )
+    response.cache_control.no_store = True
+    return response
+
+
 class StatusService:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, wall_clock=time.time):
         self._clock = clock
         self._lock = threading.Lock()
+        self.position = RecordedPosition(self._lock, clock, wall_clock)
         self._grants = {}
         self._snapshot = None
 
     def pair(self, *, scope, ttl_seconds):
-        if type(scope) is not str or scope not in ('status', 'media', 'admin'):
+        if type(scope) is not str or scope not in ('status', 'media', 'admin', 'location'):
             raise ValueError('Invalid scope')
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 86400:
             raise ValueError('Invalid lifetime')
@@ -112,7 +130,8 @@ class StatusService:
         return self._response(environ)(environ, start_response)
 
     def _response(self, environ):
-        if environ.get('PATH_INFO') != '/v1/status':
+        path = environ.get('PATH_INFO')
+        if path not in ('/v1/status', '/v1/position'):
             return _json(404, {'error': 'not_found'})
         if environ.get('REQUEST_METHOD') != 'GET':
             return _json(405, {'error': 'method_not_allowed'}, {'Allow': 'GET'})
@@ -124,11 +143,14 @@ class StatusService:
         with self._lock:
             now = self._clock()
             grant = self._grants.get(digest)
+            if grant is None or now >= grant.expires_at:
+                return _json(401, {'error': 'unauthorized'}, {'WWW-Authenticate': 'Bearer'})
+            scope = 'location' if path == '/v1/position' else 'status'
+            if grant.scope != scope:
+                return _json(403, {'error': 'forbidden'})
+            if scope == 'location':
+                return _position_response(self.position._snapshot(now), environ)
             snapshot = self._snapshot
-        if grant is None or now >= grant.expires_at:
-            return _json(401, {'error': 'unauthorized'}, {'WWW-Authenticate': 'Bearer'})
-        if grant.scope != 'status':
-            return _json(403, {'error': 'forbidden'})
         if snapshot is None:
             return _json(503, {'error': 'unavailable'})
 

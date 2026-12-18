@@ -56,7 +56,7 @@ def settings():
 
 @cleanup_bp.route('/settings', methods=['POST'])
 def save_settings():
-    """Save cleanup configuration settings (writes to cleanup_config.json)."""
+    """Publish USB rules and per-folder settings together in config.yaml."""
     cleanup_service = get_cleanup_service(GADGET_DIR)
     partition_path = Path(get_mount_path('part1'))
     detected_folders = cleanup_service.detect_teslacam_folders(partition_path)

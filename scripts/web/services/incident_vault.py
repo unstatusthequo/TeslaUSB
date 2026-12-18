@@ -64,10 +64,11 @@ def _space():
                 available_bytes=max(0, available))
 
 
-def _check_root():
+def _check_root(root=None):
     if os.geteuid() != _OWNER:
         raise PermissionError('use an authenticated administrator shell')
-    root = file_safety.VAULT
+    if root is None:
+        root = file_safety.VAULT
     for tree in (config.ARCHIVE_DIR, config.MNT_DIR, config.RO_MNT_DIR, config.GADGET_DIR):
         other = Path(tree).resolve()
         if root == other or root in other.parents or other in root.parents:
@@ -103,8 +104,12 @@ def _session(create=False):
 def _guard_mounts(stack, paths):
     # lock_usb_mode takes the exclusive lock before disconnecting the gadget.
     if any(name.startswith(('present/', 'edit/')) for name in paths):
-        fd = files._directory(stack, config.GADGET_DIR)
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        guard_recording_mounts(stack)
+
+
+def guard_recording_mounts(stack):
+    fd = files._directory(stack, config.GADGET_DIR)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
 def _open_source(stack, name):
@@ -499,6 +504,67 @@ def lock(key, paths):
         return _run(directory, saved, pins)
 
 
+def protect_clip(name, remember):
+    """Persist the request binding before publishing any part of the selection."""
+    with _session(create=True) as directory, ExitStack() as lifetime:
+        pins = {}
+        data, preview = _preview([name], secrets.token_hex(8), pins, lifetime)
+        if len(data['items']) != 1 or data['items'][0]['playback'] != 'recognized':
+            raise ValueError('waiting for a closed video')
+        if not preview['fits']:
+            raise OSError('vault full')
+        remember(data['id'])
+        saved = _signed_record(directory, 'json', data, data['public_key'])
+        return _run(directory, saved, pins)
+
+
+@contextmanager
+def confirm_protections(keys):
+    """Keep releases out from the signed-history recheck through the request commit."""
+    with _session():
+        current = set()
+        for key in keys:
+            try:
+                history = _read(key)['evidence']
+                if (history and history['preserved_ns'] is not None
+                        and history['events'][-1]['event'] != 'released'):
+                    current.add(key)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        yield current
+
+
+def resume_clip(key, candidates, record_attempt):
+    """Return None only for an interrupted intent before signed admission."""
+    if not _ID.fullmatch(key):
+        raise ValueError('invalid incident ID')
+    with _session() as directory:
+        if not _present(file_safety.VAULT / (key + '.json')):
+            if any(entry.name.startswith(key) for entry in file_safety.VAULT.iterdir()):
+                raise ValueError('missing admission for existing incident')
+            return None
+        data = _read(key)
+        if not data['evidence'] or len(data['items']) != 1:
+            raise ValueError('expected a signed single clip')
+        path, item = next(_payloads(data))
+        if data['evidence']['events'] or _present(path):
+            return _run(directory, data, {})
+        for name in candidates:
+            if (not name.startswith('archive/') or name == item['name']
+                    or Path(name).name != Path(item['name']).name):
+                continue
+            with ExitStack() as lifetime:
+                pins = {}
+                try:
+                    alternate = _inspect(name, pins, lifetime)
+                except (OSError, ValueError):
+                    continue
+                if alternate == dict(item, name=name):
+                    record_attempt(key, name)
+                    return _run(directory, data, {item['name']: pins[name]})
+        return _retry(directory, data)
+
+
 def resume(key):
     with _session() as directory:
         return _retry(directory, _read(key))
@@ -527,11 +593,15 @@ def record_export(key, artifact_sha256):
         data = _read(key)
         if not data['evidence'] or _report(data)['state'] != 'protected':
             raise ValueError('requires signed protected originals')
-        space = _space()
-        if space['available_bytes'] < space['block_bytes']:
-            raise OSError('vault full')
-        index = len(data['evidence']['events']) - 1
-        return _append(directory, data, f'export-{index}', artifact_sha256=artifact_sha256)['evidence']
+        return _record_export(directory, data, artifact_sha256)
+
+
+def _record_export(directory, data, artifact_sha256):
+    space = _space()
+    if space['available_bytes'] < space['block_bytes']:
+        raise OSError('vault full')
+    index = len(data['evidence']['events']) - 1
+    return _append(directory, data, f'export-{index}', artifact_sha256=artifact_sha256)['evidence']
 
 
 def release(key, *, confirm):

@@ -25,6 +25,8 @@ from config import (
     VIDEO_EXTENSIONS,
 )
 
+from services import network_policy
+
 logger = logging.getLogger(__name__)
 
 # Remote name used in rclone config
@@ -930,6 +932,11 @@ def archive_event(folder: str, event_name: str, teslacam_base: str) -> Tuple[boo
     """
     global _archive_status
 
+    try:
+        network_policy.require_unmetered()
+    except network_policy.Paused as exc:
+        return False, str(exc)
+
     with _archive_lock:
         if _archive_status["running"]:
             return False, "Another archive is already in progress."
@@ -1023,6 +1030,7 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
         return
 
     try:
+        network_policy.require_unmetered()
         from config import CLOUD_ARCHIVE_MAX_UPLOAD_MBPS
         from services.cloud_verification import cloud_settings
 
@@ -1061,8 +1069,7 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
             capture_output=True, text=True, timeout=30,
         )
         if about_result.returncode != 0:
-            logger.warning("Archive: token refresh failed: %s",
-                          about_result.stderr.strip()[:200])
+            logger.warning("Archive token refresh failed (exit=%d)", about_result.returncode)
         else:
             logger.info("Archive: token refresh OK")
         # Persist the refreshed token to encrypted store (for next time)
@@ -1074,7 +1081,7 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
         if is_event_dir and any(f.lower().endswith(('.mp4', '.ts')) for f in files):
             remote_dest = f"{remote_base}/{rel_path}"
             logger.info("Archive: rclone copy %s → %s", local_path, remote_dest)
-            result = subprocess.run(
+            result = network_policy.run_unmetered(
                 [
                     "nice", "-n", "19", "ionice", "-c", "3",
                     "rclone", "copy",
@@ -1089,8 +1096,6 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
                 capture_output=True, text=True, timeout=3600,
             )
             logger.info("Archive: rclone copy exit=%d", result.returncode)
-            if result.stderr.strip():
-                logger.warning("Archive: rclone stderr: %s", result.stderr.strip()[:500])
         else:
             target = rel_path if is_event_dir else os.path.dirname(rel_path)
             remote_folder = f"{remote_base}/{target}"
@@ -1105,7 +1110,7 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
                 _archive_status["current_file"] = f
                 logger.info("Archive: [%d/%d] %s (%d bytes)",
                            i + 1, len(files), f, src_size)
-                r = subprocess.run(
+                r = network_policy.run_unmetered(
                     [
                         "nice", "-n", "19", "ionice", "-c", "3",
                         "rclone", "copyto",
@@ -1124,9 +1129,7 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
                     _archive_status["bytes_done"] = _archive_status.get("bytes_done", 0) + src_size
                 else:
                     all_ok = False
-                    logger.error("Archive: [%d/%d] %s FAILED (exit=%d): %s",
-                                i + 1, len(files), f, r.returncode,
-                                r.stderr.strip()[:300])
+                    logger.error("Archive: [%d/%d] failed (exit=%d)", i + 1, len(files), r.returncode)
 
                 # Persist any token refresh (don't re-write conf — rclone keeps it fresh)
                 _capture_refreshed_token(creds)
@@ -1156,7 +1159,9 @@ def _archive_worker(local_path: str, rel_path: str, files: list,
                 "error": err if not is_auth_error(err) else
                     "Authorization expired. Please reconnect your cloud provider.",
             })
-            logger.error("Archive failed for %s: %s", rel_path, err[:200])
+            logger.error("Archive failed (exit=%d)", result.returncode)
+    except network_policy.Paused as exc:
+        _archive_status.update(running=False, error=str(exc))
     except subprocess.TimeoutExpired:
         _archive_status.update({
             "running": False, "error": "Upload timed out (1 hour limit).",

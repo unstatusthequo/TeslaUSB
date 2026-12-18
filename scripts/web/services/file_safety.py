@@ -10,6 +10,7 @@ Every code path that deletes files MUST call is_protected_file() first.
 import logging
 import os
 import stat
+import sqlite3
 from enum import Enum
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -41,6 +42,10 @@ def incident_key():
     return VAULT.with_suffix('.ed25519')
 
 
+def incident_requests():
+    return VAULT.with_suffix('.requests')
+
+
 def _reserved(path: Path, vault: Path) -> bool:
     return ".conflicts" in path.parts or path.is_relative_to(vault)
 
@@ -51,7 +56,9 @@ def is_protected_file(path: str) -> bool:
         candidate = Path(path).absolute()
         vault = _resolve(VAULT)
         real = _resolve(candidate)
-        if incident_key() in (candidate, real) or _reserved(candidate, VAULT) or _reserved(real, vault):
+        if (incident_key() in (candidate, real) or _reserved(candidate, VAULT)
+                or _reserved(real, vault) or candidate.is_relative_to(incident_requests())
+                or real.is_relative_to(_resolve(incident_requests()))):
             return True
         # unlink removes the directory entry even when the link points outside.
         if candidate.is_symlink() and _reserved(_resolve(candidate.parent), vault):
@@ -178,10 +185,13 @@ def safe_delete_archive_video(path: str, *, expected: Optional[tuple[int, ...]] 
         )
         return DeleteResult(DeleteOutcome.ERROR, 0)
     try:
+        if expected is None:
+            from services.archive_queue import record_manual_deletion
+            record_manual_deletion(path)
         os.remove(path)
     except FileNotFoundError:
         return DeleteResult(DeleteOutcome.MISSING, 0)
-    except OSError as e:
+    except (OSError, sqlite3.Error) as e:
         logger.warning(
             "safe_delete_archive_video: failed to remove %s: %s", path, e,
         )
@@ -215,5 +225,11 @@ def safe_rmtree(path: str) -> bool:
         logger.warning("Refusing to remove incompletely scanned tree %s: %s", path, errors[0])
         return False
 
+    from services.archive_queue import record_manual_deletion
+    try:
+        record_manual_deletion(path, tree=True)
+    except (OSError, sqlite3.Error) as error:
+        logger.warning("Failed to record folder deletion: %s", error)
+        return False
     shutil.rmtree(path)
     return True
