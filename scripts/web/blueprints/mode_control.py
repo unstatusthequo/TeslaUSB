@@ -40,8 +40,8 @@ def stop_mount_watch():
     _stopping.set()
 
 
-def watch_for_mount(start):
-    """Recover from a failed boot attempt, including a later systemd retry."""
+def watch_for_mount(start=None):
+    """Retry attachment after boot or a mode switch. Only boot starts workers."""
     _waiting_for_mount.set()
 
     def wait():
@@ -53,7 +53,7 @@ def watch_for_mount(start):
                 if not path or not _attach_watcher(path):
                     continue
                 _waiting_for_mount.clear()
-                if not _stopping.is_set():
+                if start is not None and not _stopping.is_set():
                     start(path)
                 return
 
@@ -232,8 +232,10 @@ def _restart_watcher_after_mode_switch() -> None:
     inodes, so we tear them down and re-add fresh watches on whatever
     is mounted now.
     """
-    if not _waiting_for_mount.is_set():
-        _attach_watcher(startup_teslacam_path())
+    if _waiting_for_mount.is_set():
+        return
+    if not _attach_watcher(startup_teslacam_path()):
+        watch_for_mount()
 
 
 def _attach_watcher(teslacam):
