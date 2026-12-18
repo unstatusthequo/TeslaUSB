@@ -6,6 +6,10 @@
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
 
+### Private alerts
+
+- [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [private alerts](docs/operator/ALERTS.md) for Sentry, incident requests, camera gaps and archive failures. The drive and archive share initial Sentry history. A late mount still allows new archive detections. Alerts survive restarts and respect quiet hours and metered limits.
+
 ### Offline trip search
 
 - [#23](https://github.com/unstatusthequo/TeslaUSB/issues/23) adds a [local trip timeline](readme.md#search-a-trip-offline) for owners with location and media access. Filter by vehicle, date, rectangle and event. Review parking and gaps, play a matching camera or preview preservation of that clip across cameras.

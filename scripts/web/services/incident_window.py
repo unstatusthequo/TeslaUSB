@@ -24,6 +24,19 @@ _SEGMENT = 60
 _GRACE = 120
 
 
+def request_states():
+    """Yield request number, window start and state without opening a writer."""
+    from services.sqlite_observations import read_pages
+
+    root = file_safety.incident_requests()
+    root.lstat()
+    vault._check_root(root)
+    yield from read_pages(root / 'requests.db', 'SELECT max(rowid) FROM requests', """
+        SELECT rowid, id, start, state FROM requests
+        WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
+    """)
+
+
 @contextmanager
 def _database(create=False):
     root = file_safety.incident_requests()

@@ -50,6 +50,12 @@ def _insert_row(db_path, file_path, status, file_size=1024):
     conn.close()
 
 
+def test_dead_letter_paths(db):
+    _insert_row(db, 'SavedClips/first', 'failed')
+    _insert_row(db, 'SavedClips/last', 'dead_letter')
+    assert list(svc.dead_letter_paths(db)) == ['SavedClips/last']
+
+
 def _row_count(db_path, status=None):
     conn = sqlite3.connect(db_path)
     if status is None:
