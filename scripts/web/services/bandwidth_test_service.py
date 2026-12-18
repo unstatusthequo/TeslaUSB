@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from services import network_policy
+
 logger = logging.getLogger(__name__)
 
 _bw_test_lock = threading.Lock()
@@ -53,6 +55,11 @@ def start_bandwidth_test(conf_path: str, remote_path: str) -> tuple:
 
     Returns (success, message).
     """
+    try:
+        network_policy.require_unmetered()
+    except network_policy.Paused as exc:
+        return False, str(exc)
+
     with _bw_test_lock:
         if _bw_test_status["running"]:
             return False, "Bandwidth test already running"
@@ -139,7 +146,7 @@ def _run_bandwidth_test(conf_path: str, remote_path: str) -> None:
             # Upload test file
             start = time.time()
             try:
-                result = subprocess.run(
+                result = network_policy.run_unmetered(
                     [
                         "nice", "-n", "19", "ionice", "-c", "3",
                         "rclone", "copyto", "--config", conf_path,
@@ -153,6 +160,8 @@ def _run_bandwidth_test(conf_path: str, remote_path: str) -> None:
                 )
                 upload_ok = result.returncode == 0
                 elapsed = time.time() - start
+            except network_policy.Paused:
+                raise
             except subprocess.TimeoutExpired:
                 upload_ok = False
                 elapsed = 120
@@ -232,6 +241,8 @@ def _run_bandwidth_test(conf_path: str, remote_path: str) -> None:
         })
         logger.info("Bandwidth test complete: recommended %d Mbps", best_mbps)
 
+    except network_policy.Paused as exc:
+        _bw_test_status.update(running=False, progress=str(exc), error=str(exc))
     except Exception as e:
         logger.exception("Bandwidth test failed")
         _bw_test_status.update({

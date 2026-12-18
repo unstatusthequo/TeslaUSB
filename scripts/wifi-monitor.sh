@@ -166,6 +166,11 @@ check_wifi() {
     return 1
 }
 
+try_trusted_wifi() {
+    [ "$WIFI_IF" = wlan0 ] || return 1
+    python3 "$SCRIPT_DIR/web/services/network_policy.py" reconnect
+}
+
 restart_wifi_interface() {
     log "Restarting WiFi interface $WIFI_IF"
     if ip link set "$WIFI_IF" down 2>/dev/null; then
@@ -322,18 +327,15 @@ start_ap() {
         return 1
     fi
 
-    # Start hostapd (capture errors)
-    local hostapd_out
-    hostapd_out=$(hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF" 2>&1)
-    if [ $? -ne 0 ]; then
-        log "Failed to start hostapd: $hostapd_out"
+    if ! hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF" >/dev/null 2>&1; then
+        log "Failed to start hostapd"
         kill "$(cat "$DNSMASQ_PID" 2>/dev/null)" 2>/dev/null || true
         rm -f "$DNSMASQ_PID"
         return 1
     fi
 
     record_ap_start
-    log "Fallback AP started on $iface (SSID: $AP_SSID)"
+    log "Fallback AP started on $iface"
 }
 
 # Removed: maybe_retry_sta_from_ap() - no longer needed with mandatory concurrent mode
@@ -377,23 +379,8 @@ if [ "$(get_force_mode)" != "force_on" ]; then
     done
 
     if [ $BOOT_CONNECTED -eq 0 ]; then
-        # NetworkManager didn't auto-connect — try highest-priority saved connection
-        log "Auto-connect failed after 30s, trying explicit connect..."
-        BEST_CONN=$(nmcli -t -f NAME,TYPE,AUTOCONNECT-PRIORITY connection show 2>/dev/null \
-            | grep ':.*wireless' \
-            | sort -t: -k3 -rn \
-            | head -1 \
-            | cut -d: -f1)
-        if [ -n "$BEST_CONN" ]; then
-            log "  Trying: $BEST_CONN"
-            nmcli --wait 20 connection up "$BEST_CONN" 2>/dev/null
-            sleep 5
-            if check_wifi; then
-                log "Connected to $BEST_CONN at boot"
-                BOOT_CONNECTED=1
-            else
-                log "Explicit connect to $BEST_CONN failed"
-            fi
+        if try_trusted_wifi && check_wifi; then
+            BOOT_CONNECTED=1
         fi
     fi
 fi
@@ -471,7 +458,8 @@ while true; do
             sleep 5
 
             # Let NetworkManager try to auto-connect (radio is now free)
-            nmcli device wifi rescan 2>/dev/null
+            nmcli device wifi rescan >/dev/null 2>&1
+            try_trusted_wifi || true
 
             # Poll for STA recovery — give NetworkManager up to 30s to
             # complete scan + auth + 4-way handshake + DHCP. The previous
@@ -514,6 +502,7 @@ while true; do
         continue
     fi
 
+    try_trusted_wifi || true
     if check_wifi; then
         if [ $FAILURE_COUNT -gt 0 ]; then
             log "WiFi restored after $FAILURE_COUNT failures"
@@ -535,22 +524,7 @@ while true; do
                 FAILURE_COUNT=0
                 LAST_GOOD_TS=$(date +%s)
             else
-                # Last resort: try explicit nmcli reconnect to configured connection
-                log "Standard recovery failed; trying explicit nmcli reconnect"
-                local active_conn
-                active_conn=$(nmcli -t -f NAME,TYPE connection show 2>/dev/null | grep ':.*wireless' | head -1 | cut -d: -f1)
-                if [ -n "$active_conn" ]; then
-                    nmcli connection up "$active_conn" 2>/dev/null && sleep 5
-                    if check_wifi; then
-                        log "Recovery successful after explicit nmcli reconnect"
-                        FAILURE_COUNT=0
-                        LAST_GOOD_TS=$(date +%s)
-                    else
-                        log "All recovery attempts failed"
-                    fi
-                else
-                    log "No wireless connection profile found for reconnect"
-                fi
+                log "Recovery failed. Will retry trusted profiles on the next check."
             fi
         fi
 

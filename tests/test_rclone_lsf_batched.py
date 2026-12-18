@@ -10,7 +10,7 @@ import time
 import pytest
 
 import config
-from services import archive_watchdog, cloud_archive_service as svc
+from services import network_policy, archive_watchdog, cloud_archive_service as svc
 from services import pipeline_queue_service as pqs
 from services.mapping_migrations import _init_db
 from services.cloud_verification import file_stamp
@@ -125,6 +125,7 @@ class Simulator:
 
 @pytest.fixture
 def sim(tmp_path, monkeypatch):
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("unmetered", "home"))
     remote = Simulator(tmp_path)
     settings = tmp_path / "config.yaml"
     settings.write_text("cloud_archive: {provider: simulated, remote_path: test}\n")
@@ -713,3 +714,50 @@ def test_missing_path_cannot_overwrite_case_insensitive_alias(sim, fallback):
     assert sim.files == {alias: b"longer recording", BACK: b"back"}
     assert sim.check()["level"] == "none"
     assert sim.check()["missing"] == ["front.mp4"]
+
+
+def test_unknown_link_does_not_touch_remote(sim, monkeypatch):
+    monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link("restricted"))
+    assert sim.drain() is False
+    assert not sim.copies and not sim.listings
+    assert (sim.root / FRONT).read_bytes() == b"front"
+
+
+def test_flapping_defers_then_resumes_without_retry_penalty(sim, monkeypatch):
+    link = network_policy.Link("unmetered", "home")
+    monkeypatch.setattr(network_policy, "current", lambda: link)
+
+    def disconnect():
+        nonlocal link
+        link = network_policy.Link("metered", "phone")
+
+    sim.after_listing = disconnect
+    assert not sim.drain()
+    assert not sim.copies
+    assert sim.rows() == [(KEY, "pending")]
+    assert all(owner is None for _, _, owner in sim.mirrors())
+    for kind in ("offline", "metered", "offline"):
+        link = network_policy.Link(kind)
+        assert not sim.drain()
+    with sqlite3.connect(sim.db) as db:
+        assert db.execute("SELECT retry_count FROM cloud_synced_files").fetchone() == (0,)
+    sim.after_listing = lambda: None
+    link = network_policy.Link("unmetered", "home")
+    assert sim.drain()
+    assert sim.rows() == [(KEY, "synced")]
+    assert sim.files == {FRONT: b"front", BACK: b"back"}
+
+
+def test_cloud_payload_must_fit_remaining_metered_budget(sim, tmp_path, monkeypatch):
+    monkeypatch.setattr(network_policy, "LEDGER", tmp_path / "budget.sqlite")
+    link = network_policy.Link("metered", "phone", 8)
+    monkeypatch.setattr(network_policy, "current", lambda: link)
+    assert not sim.drain()
+    assert not sim.copies
+    assert sim.rows() == [(KEY, "pending")]
+    link = network_policy.Link("metered", "phone", 9)
+    assert sim.drain()
+    assert network_policy.status()["upload_bytes_remaining"] == 0
+    assert sim.files == {FRONT: b"front", BACK: b"back"}
+    assert not sim.drain()
+    assert len(sim.copies) == 1

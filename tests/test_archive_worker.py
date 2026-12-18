@@ -5151,3 +5151,25 @@ def test_replay_destination_io_error_keeps_job_protected(replay, monkeypatch, mi
         assert 'unverified' in case['reason']
     else:
         assert job.run() == 'copied'
+
+
+def test_archive_and_watchdog_progress_during_wifi_flapping(
+        db, archive_root, teslacam_root, make_clip, monkeypatch):
+    from services import archive_watchdog, network_policy
+
+    for i, kind in enumerate(("unmetered", "metered", "offline", "metered", "offline", "unmetered")):
+        monkeypatch.setattr(network_policy, "current", lambda: network_policy.Link(kind))
+        assert network_policy.status()["bulk_allowed"] == (kind == "unmetered")
+        name = f"RecentClips/2025-01-01_10-00-0{i}-front.mp4"
+        data = _build_minimal_mp4(bytes([i]) * 6000)
+        clip = make_clip(name, content=data)
+        enqueue_for_archive(clip, db_path=db)
+        row = claim_next_for_worker("test-worker", db_path=db)
+        assert archive_worker.process_one_claim(
+            row, db, archive_root, teslacam_root, chunk_size=4096, max_attempts=3,
+        ) == "copied"
+        assert (Path(archive_root) / name).read_bytes() == data
+        health = archive_watchdog._compute_health(db, archive_root)
+        assert health["last_successful_copy_at"]
+        assert health["pending_count"] == health["dead_letter_count"] == 0
+        assert health["checked_at"]

@@ -28,6 +28,8 @@ from services.cloud_verification import (
     cloud_settings, selection,
 )
 
+from services import network_policy
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -2898,28 +2900,14 @@ def _reconcile_with_remote(conn, remote, candidates, target):
     return sources, remote.batch(sources) if sources else None
 
 
-def _is_wifi_connected() -> bool:
-    """Check if connected to WiFi (not AP mode only)."""
+def _upload_allowed() -> bool:
     try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.strip().split("\n"):
-            parts = line.split(":")
-            if (
-                len(parts) >= 3
-                and parts[0] == "wlan0"
-                and parts[1] == "wifi"
-                and parts[2] == "connected"
-            ):
-                return True
-    except Exception:
-        pass
-    return False
+        network_policy.require_upload()
+        return True
+    except network_policy.Paused:
+        return False
 
 
-# ---------------------------------------------------------------------------
 # Memory limits for the Pi Zero 2 W
 RCLONE_MEM_FLAGS: List[str] = [
     "--buffer-size", "0",
@@ -2932,13 +2920,17 @@ def _copy_files(source, names, remote, *, replace):
     global _sync_rclone_proc
     # A filtered listing can miss an existing case alias. Look up the
     # destination directly for creates and never replace it on that path.
+    size = sum(source.files[n][0] for n in names)
+    link = network_policy.reserve_upload(size, remote.link)
+    limits = (["--max-transfer", f"{size}B", "--cutoff-mode", "hard",
+               "--retries", "1", "--low-level-retries", "1"] if link.kind == "metered" else [])
     mode = ["--ignore-times"] if replace else ["--no-traverse", "--ignore-existing"]
     try:
         proc = subprocess.Popen(
             [
                 "nice", "-n", "19",
                 "ionice", "-c", "3",
-                "rclone", "copy", *remote.flags,
+                "rclone", "copy", *remote.flags, *limits,
                 "--bwlimit", f"{CLOUD_ARCHIVE_MAX_UPLOAD_MBPS}M",
                 "--files-from-raw", "-", *mode,
                 "--stats", "0",
@@ -2953,11 +2945,9 @@ def _copy_files(source, names, remote, *, replace):
         )
         _sync_rclone_proc = proc
         try:
-            proc.communicate(selection(names), timeout=3600)
+            network_policy.communicate(proc, link, 3600, selection(names))
             return proc.returncode
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
             return -1
     finally:
         _sync_rclone_proc = None
@@ -2992,8 +2982,8 @@ def _sync_one(conn, source, remote, batch, remaining, cancel):
                 for names, replace in ((result.missing, False), (result.mismatched, True)):
                     if names and not code and not cancel.is_set():
                         source.check()
-                        reserved += sum(source.files[n][0] for n in names)
                         code = _copy_files(source, names, remote, replace=replace)
+                        reserved += sum(source.files[n][0] for n in names)
                 if not cancel.is_set():
                     result = remote.compare(source)
                     if code or not result.verified:
@@ -3003,7 +2993,7 @@ def _sync_one(conn, source, remote, batch, remaining, cancel):
         source.check()
     except SourceChanged:
         deferred = "Waiting for stable source"
-    except ListingUnavailable as exc:
+    except (ListingUnavailable, network_policy.Paused) as exc:
         deferred = str(exc)
     except (VerificationError, OSError) as exc:
         error = str(exc) if isinstance(exc, VerificationError) else "Unable to check source or transfer"
@@ -3047,7 +3037,7 @@ def _publish_check(conn, source, remote, result, error, deferred):
 write_rclone_conf = _write_rclone_conf
 remove_rclone_conf = _remove_rclone_conf
 load_provider_creds = _load_provider_creds
-is_wifi_connected = _is_wifi_connected
+is_wifi_connected = _upload_allowed
 
 
 # ---------------------------------------------------------------------------
@@ -3076,10 +3066,6 @@ def _drain_once(
 
     from services.task_coordinator import acquire_task, release_task
     if not acquire_task('cloud_sync'):
-        _sync_status.update({
-            "running": False,
-            "progress": "Skipped: another task is running",
-        })
         return False
 
     _sync_status.update({
@@ -3108,6 +3094,7 @@ def _drain_once(
     unprocessed_pipeline_claims: List[str] = []
 
     try:
+        network_policy.require_upload()
         conn = _init_cloud_tables(db_path)
         # Startup recovery (stale sessions/uploads) is handled by
         # _init_cloud_tables() on first call after process start.
@@ -3205,6 +3192,7 @@ def _drain_once(
             raise RuntimeError("Cloud provider credentials unavailable")
 
         # Write rclone conf and refresh token once up front
+        link = network_policy.require_upload()
         conf_path = _write_rclone_conf(settings.provider, creds, "cloud-drain.conf")
 
         # Phase 5.7: a single ``rclone about`` call serves BOTH
@@ -3254,7 +3242,7 @@ def _drain_once(
         except Exception as e:
             logger.warning("Could not check cloud storage: %s", e)
 
-        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS)
+        remote = Remote(conf_path, settings.remote_path, RCLONE_MEM_FLAGS, link)
         for start in range(0, len(to_sync), _CLOUD_PIPELINE_READER_BATCH_SIZE):
             if cancel_event.is_set():
                 break
@@ -3311,6 +3299,10 @@ def _drain_once(
         )
         drain_did_work = (files_synced > 0)
 
+    except network_policy.Paused as exc:
+        _sync_status.update(running=False, progress=str(exc), error=None)
+        session_status = "interrupted"
+        drain_did_work = False
     except Exception as e:
         logger.error("Cloud sync failed: %s", e)
         _sync_status.update({
@@ -3481,8 +3473,8 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
             # Skip if WiFi is down — we'll wake again on the next
             # NM dispatcher event when WiFi comes back. The idle
             # timeout also catches "WiFi came back silently".
-            if not _is_wifi_connected():
-                logger.debug("Cloud archive worker: WiFi down, idling")
+            if not _upload_allowed():
+                logger.debug("Cloud archive worker: uploads paused")
                 continue
 
             # Skip if a single-file archive is running (shared rclone
