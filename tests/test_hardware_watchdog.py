@@ -3,9 +3,10 @@ import errno
 import fcntl
 import os
 import stat
-import sys
 import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,7 @@ def test_setup_does_not_install_a_second_watchdog():
     cleanup = (REPO / "cleanup.sh").read_text()
     assert "/etc/watchdog.conf" not in cleanup
     assert "dtparam=watchdog" not in cleanup
+    assert "--autoremove" not in cleanup
 
 
 LEGACY = """# TeslaUSB Hardware Watchdog Configuration
@@ -59,15 +61,49 @@ def process(root, pid, name, target=None):
 
 
 @pytest.fixture
-def pi(tmp_path):
+def pi(tmp_path, monkeypatch):
     device = tmp_path / "sys/class/watchdog/watchdog0"
     device.mkdir(parents=True)
+    (device / "dev").write_text("240:0\n")
+    legacy = tmp_path / "sys/class/misc/watchdog"
+    legacy.mkdir(parents=True)
+    (legacy / "dev").write_text("10:130\n")
+    real_stat = Path.stat
+
+    def descriptor_stat(path, **kwargs):
+        if path.parent.name != "fd" or tmp_path not in path.parents or kwargs:
+            return real_stat(path, **kwargs)
+        info = path.lstat()
+        if not stat.S_ISLNK(info.st_mode):
+            return info
+        number = (240, 0) if os.readlink(path) == "/dev/watchdog0" else (10, 130)
+        return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(*number))
+
+    monkeypatch.setattr(Path, "stat", descriptor_stat)
     (device / "identity").write_text("Broadcom BCM2835 Watchdog timer\n")
     (device / "state").write_text("active\n")
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
     return tmp_path
+
+
+@pytest.mark.parametrize("kind", ["regular", "different-device"])
+def test_named_descriptor_must_match_watchdog_device(pi, monkeypatch, kind):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    fd = pi / "proc/1/fd/9"
+    if kind == "regular":
+        fd.unlink()
+        fd.touch()
+        readlink = os.readlink
+        monkeypatch.setattr(os, "readlink", lambda path: "/dev/watchdog0" if path == fd else readlink(path))
+    else:
+        (pi / "sys/class/watchdog/watchdog0/dev").write_text("240:1\n")
+    assert not watchdog.check(pi, setup=True)
+    assert conf.read_text() == LEGACY
 
 
 def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):
@@ -249,6 +285,7 @@ def test_abrupt_exit_preserves_whole_config_and_retry(pi, after_replace):
 import os, sys
 from pathlib import Path
 from scripts import hardware_watchdog
+hardware_watchdog.descriptor_number = lambda fd: "240:0"
 replace = os.replace
 def interrupt(source, target):
     if sys.argv[2] == "True":

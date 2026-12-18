@@ -25,23 +25,37 @@ def path_only(fdinfo):
     raise OSError("watchdog descriptor flags unavailable")
 
 
-def watchdog_fd(fd):
+def descriptor_number(fd):
+    info = fd.stat()
+    if stat.S_ISCHR(info.st_mode):
+        return f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+    return None
+
+
+def watchdog_fd(fd, root):
     try:
-        return os.readlink(fd) in ("/dev/watchdog0", "/dev/watchdog") and not path_only(
-            fd.parent.parent / "fdinfo" / fd.name
-        )
+        target = os.readlink(fd)
+        if target == "/dev/watchdog0":
+            device = root / "sys/class/watchdog/watchdog0/dev"
+        elif target == "/dev/watchdog":
+            device = root / "sys/class/misc/watchdog/dev"
+        else:
+            return False
+        if path_only(fd.parent.parent / "fdinfo" / fd.name):
+            return False
+        return descriptor_number(fd) == device.read_text().strip()
     except (FileNotFoundError, ProcessLookupError):
         return False
 
 
-def holders(proc):
+def holders(root):
     """The legacy device and watchdog0 share one exclusive open."""
-    for process in proc.iterdir():
+    for process in (root / "proc").iterdir():
         if not process.name.isdecimal():
             continue
         try:
             for fd in (process / "fd").iterdir():
-                if watchdog_fd(fd):
+                if watchdog_fd(fd, root):
                     yield int(process.name), (process / "comm").read_text().strip(), fd
                     break
         except (FileNotFoundError, ProcessLookupError):
@@ -53,7 +67,7 @@ def observe(root):
     if not device.is_dir():
         print("WARNING: watchdog0 unavailable. Check OS support.")
         return None
-    owners = list(holders(root / "proc"))
+    owners = list(holders(root))
     if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
         print("WARNING: Unrecognized watchdog0. Check the device and owner manually.")
         return None
@@ -62,7 +76,7 @@ def observe(root):
         return None
 
     timeout = int((device / "timeout").read_text())
-    if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2]):
+    if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2], root):
         print("WARNING: watchdog0 active but owner or timeout unverified.")
         return None
     pid, name, fd = owners[0]

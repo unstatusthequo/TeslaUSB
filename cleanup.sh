@@ -402,7 +402,7 @@ main() {
   echo "To complete the cleanup:"
   echo "  1. Reboot the Pi to restore original boot configuration"
   echo "  2. Optionally remove installed packages:"
-  echo "     sudo apt remove --autoremove python3-flask python3-waitress \\"
+  echo "     sudo apt remove python3-flask python3-waitress \\"
   echo "          python3-av python3-pil samba samba-common-bin ffmpeg \\"
   echo "          hostapd dnsmasq"
   echo
