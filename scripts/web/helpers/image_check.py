@@ -7,6 +7,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 REPORT = Path('/run/teslausb-image-checks.json')
@@ -118,15 +119,42 @@ def quick(path):
 
 
 def previous_session(deadline):
-    if SESSION.is_file():
+    """Bound the wait even if loading the helper or reading the record stalls."""
+    end = min(deadline, time.monotonic() + 0.3)
+    if time.monotonic() >= end:
+        return 'unknown', 'budget exhausted'
+
+    # Only the short-lived presentation helper starts this reader. A late
+    # result stays private and cannot change the decision or reset a timer.
+    result = 'unknown', 'reader unavailable'
+
+    def lookup():
+        nonlocal result
         try:
-            response = _run([sys.executable, str(SESSION), 'previous'],
-                            min(deadline, time.monotonic() + 0.3), capture=True)
-            if response.returncode == 0 and response.stdout.strip() in (b'orderly', b'interrupted'):
-                return response.stdout.strip().decode()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    return 'unknown'
+            if not SESSION.is_file():
+                return
+            if __package__:
+                from . import session
+            else:
+                import session
+            previous = session.status()['result']
+            if previous in ('orderly', 'interrupted'):
+                result = previous, 'validated'
+            else:
+                result = 'unknown', 'no trusted session'
+        except Exception:
+            # A broken helper must still permit the conservative image checks.
+            return
+
+    reader = threading.Thread(target=lookup, daemon=True)
+    try:
+        reader.start()
+        reader.join(max(0, end - time.monotonic()))
+    except RuntimeError:
+        return 'unknown', 'reader unavailable'
+    if reader.is_alive() or time.monotonic() >= end:
+        return 'unknown', 'lookup timeout'
+    return result
 
 
 def _reserve_for_presentation(fd, deadline):
@@ -145,7 +173,12 @@ def presentation(context, enabled, images):
         # /proc/uptime uses CLOCK_BOOTTIME and includes the interpreter's cold start.
         start -= time.clock_gettime(time.CLOCK_BOOTTIME) - float(os.environ['TESLAUSB_CHECK_START'])
     deadline = start + BUDGET
-    previous = previous_session(deadline) if enabled and context == 'boot' else 'unknown'
+    previous = 'unknown'
+    lookup = None
+    if enabled and context == 'boot':
+        then = time.monotonic()
+        previous, lookup_reason = previous_session(deadline)
+        lookup = dict(reason=lookup_reason, elapsed_ms=round((time.monotonic() - then) * 1000))
     reason = previous if context == 'boot' else 'transition'
     if not enabled:
         reason = 'disabled'
@@ -186,7 +219,7 @@ def presentation(context, enabled, images):
             if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
                 check['outcome'] = 'busy'
                 safe_to_bind = False
-    return dict(context=context, previous=previous, timestamp=time.time(), checks=checks,
+    return dict(context=context, previous=previous, lookup=lookup, timestamp=time.time(), checks=checks,
                 safe_to_bind=safe_to_bind,
                 elapsed_ms=round((time.monotonic() - start) * 1000))
 

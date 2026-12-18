@@ -1,7 +1,9 @@
 """Blueprint for mode control routes (present/edit mode switching)."""
 
+from functools import wraps
 import os
 import subprocess
+import threading
 import time
 import logging
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify
@@ -22,6 +24,55 @@ logger = logging.getLogger(__name__)
 # a Pi Zero 2 W is ~10 s; 30 s is comfortably above that without
 # making the user click a stuck button.
 _PAUSE_TIMEOUT_SECONDS = 30.0
+_mode_lock = threading.Lock()
+_waiting_for_mount = threading.Event()
+_stopping = threading.Event()
+
+
+def startup_teslacam_path():
+    from services.video_service import get_teslacam_path
+    try:
+        return get_teslacam_path()
+    except (OSError, UnicodeError):
+        return None
+
+
+def stop_mount_watch():
+    _stopping.set()
+
+
+def watch_for_mount(on_attached):
+    """Retry attachment after boot or a mode switch. Only boot starts workers."""
+    _waiting_for_mount.set()
+
+    def wait():
+        while not _stopping.wait(1):
+            with _mode_lock:
+                path = startup_teslacam_path()
+                if _stopping.is_set():
+                    return
+                if not path or not attach_watcher(path):
+                    continue
+                _waiting_for_mount.clear()
+                if not _stopping.is_set():
+                    on_attached(path)
+                return
+
+    threading.Thread(target=wait, name="teslacam-mount", daemon=True).start()
+
+
+def _mode_switch(view):
+    """Exclude startup and other requests across pause, unmount and resume."""
+    @wraps(view)
+    def switch(*args, **kwargs):
+        if not _mode_lock.acquire(blocking=False):
+            flash("USB mode is busy. Please try again shortly.", "warning")
+            return redirect(url_for("mode_control.index"))
+        try:
+            return view(*args, **kwargs)
+        finally:
+            _mode_lock.release()
+    return switch
 
 
 def _pause_worker_for_mode_switch() -> bool:
@@ -130,37 +181,32 @@ def _pause_worker_for_mode_switch() -> bool:
     return True
 
 
+def _catch_up_after_switch(teslacam):
+    """Index archive arrivals missed while the watcher was detached."""
+    from config import MAPPING_ENABLED, MAPPING_DB_PATH
+    if not MAPPING_ENABLED:
+        return
+
+    from services import indexing_worker
+    from services.mapping_service import boot_catchup_scan
+    if teslacam:
+        try:
+            summary = boot_catchup_scan(MAPPING_DB_PATH, teslacam)
+            logger.info(
+                "Post-mode-switch catch-up: scanned=%d, enqueued=%d",
+                summary['scanned'], summary['enqueued'],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Catch-up after mode switch failed: %s", e)
+    indexing_worker.ensure_worker_started()
+
+
 def _resume_worker_after_mode_switch() -> None:
-    """Resume the indexing + archive workers (and trigger a catch-up scan).
-
-    The catch-up scan handles the case where a clip arrived while the
-    workers were paused or while we were swapping mount namespaces — the
-    file-watcher's inotify subscription is invalidated by the unmount,
-    so the watcher alone can't be trusted to notice everything.
-
-    Also lazy-starts both workers if they never started at boot (e.g.
-    the TeslaCam mount wasn't ready when ``web_control.startup`` ran
-    but the user has now switched into present mode).
-    """
+    """Resume both workers now. A pending attachment owns its catch-up scan."""
     try:
         from services import indexing_worker
-        from services.mapping_service import boot_catchup_scan
-        from services.video_service import get_teslacam_path
-        from config import MAPPING_ENABLED, MAPPING_DB_PATH
-        if MAPPING_ENABLED:
-            tc = get_teslacam_path()
-            if tc:
-                try:
-                    summary = boot_catchup_scan(MAPPING_DB_PATH, tc)
-                    logger.info(
-                        "Post-mode-switch catch-up: scanned=%d, enqueued=%d",
-                        summary['scanned'], summary['enqueued'],
-                    )
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("Catch-up after mode switch failed: %s", e)
-            # Lazy-start the worker if a late-arriving mount means the
-            # boot-time start_worker was a no-op.
-            indexing_worker.ensure_worker_started()
+        if not _waiting_for_mount.is_set():
+            _catch_up_after_switch(startup_teslacam_path())
         indexing_worker.resume_worker()
     except Exception as e:  # noqa: BLE001
         logger.warning("Failed to resume indexing worker: %s", e)
@@ -182,23 +228,36 @@ def _restart_watcher_after_mode_switch() -> None:
     inodes, so we tear them down and re-add fresh watches on whatever
     is mounted now.
     """
+    if _waiting_for_mount.is_set():
+        return
+    if not attach_watcher(startup_teslacam_path()):
+        watch_for_mount(_catch_up_after_switch)
+
+
+def attach_watcher(teslacam):
+    """Keep the archive watched and report whether all recording paths are covered."""
     try:
         from services import file_watcher_service
-        from services.video_service import get_teslacam_path
-        watch_paths = []
-        teslacam = get_teslacam_path()
-        if teslacam and os.path.isdir(teslacam):
-            watch_paths.append(teslacam)
-        try:
-            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-            if ARCHIVE_ENABLED and os.path.isdir(ARCHIVE_DIR):
-                watch_paths.append(ARCHIVE_DIR)
-        except ImportError:
-            pass
-        if watch_paths:
-            file_watcher_service.restart_watcher(watch_paths)
-    except Exception as e:  # noqa: BLE001
+        from config import ARCHIVE_DIR, ARCHIVE_ENABLED
+        if teslacam and not os.path.isdir(teslacam):
+            return False
+        paths = [teslacam] if teslacam else []
+        archive = ARCHIVE_ENABLED and os.path.isdir(ARCHIVE_DIR)
+        if archive:
+            paths.append(ARCHIVE_DIR)
+        if not paths:
+            return False
+        # The mount loop already retries. Never wait for a vanished path
+        # while holding the mode lock.
+        restarted = file_watcher_service.restart_watcher(paths, mount_wait_seconds=0)
+        status = file_watcher_service.get_watcher_status()
+        if archive and not status['running']:
+            file_watcher_service.start_watcher([ARCHIVE_DIR])
+        return (restarted and status['running'] and teslacam in paths
+                and set(paths).issubset(status['watch_paths']))
+    except Exception as e:
         logger.warning("Failed to restart file watcher: %s", e)
+    return False
 
 
 def _trigger_cloud_sync_after_mode_switch():
@@ -369,6 +428,7 @@ def index():
     )
 
 @mode_control_bp.route("/present_usb", methods=["POST"])
+@_mode_switch
 def present_usb():
     """Switch to USB gadget presentation mode."""
     script_path = os.path.join(GADGET_DIR, "scripts", "present_usb.sh")
@@ -426,6 +486,7 @@ def present_usb():
 
 
 @mode_control_bp.route("/edit_usb", methods=["POST"])
+@_mode_switch
 def edit_usb():
     """Switch to edit mode with local mounts and Samba."""
     script_path = os.path.join(GADGET_DIR, "scripts", "edit_usb.sh")

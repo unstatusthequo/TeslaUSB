@@ -2494,7 +2494,7 @@ def _folder_of_event_rel(rel_path: str) -> str:
 
 
 def _discover_events(
-    teslacam_path: str,
+    teslacam_path: Optional[str],
     conn: Optional[sqlite3.Connection] = None,
     target=None,
 ) -> List[Tuple[str, str, int]]:
@@ -2539,7 +2539,7 @@ def _discover_events(
         # ArchivedClips lives on the SD card (ARCHIVE_DIR), not under
         # ``teslacam_path``. Handle it in the dedicated block below so
         # we walk the right directory tree.
-        if folder == "ArchivedClips":
+        if folder == "ArchivedClips" or teslacam_path is None:
             continue
 
         folder_path = os.path.join(teslacam_path, folder)
@@ -3045,7 +3045,7 @@ is_wifi_connected = _upload_allowed
 # ---------------------------------------------------------------------------
 
 def _drain_once(
-    teslacam_path: str,
+    teslacam_path: Optional[str],
     db_path: str,
     trigger: str,
 ) -> bool:
@@ -3115,7 +3115,8 @@ def _drain_once(
         # Refresh RO mount to see Tesla's latest writes
         try:
             from services.mapping_service import _refresh_ro_mount
-            _refresh_ro_mount(teslacam_path)
+            if teslacam_path is not None:
+                _refresh_ro_mount(teslacam_path)
         except Exception:
             pass
 
@@ -3399,6 +3400,22 @@ def _run_sync(  # noqa: D401 — wraps _drain_once for legacy callers
 # Public API — Phase 3b continuous worker
 # ---------------------------------------------------------------------------
 
+def _drain_root(initial_path: str) -> Optional[str]:
+    """Follow managed TeslaCam mounts across switches. Keep custom roots fixed."""
+    from services.archive_queue import recording_mounts
+
+    roots = {os.path.join(mount, 'TeslaCam'): mount for mount in recording_mounts()}
+    if os.path.normpath(initial_path) not in roots:
+        return initial_path
+    from services.video_service import get_teslacam_path
+    try:
+        active = get_teslacam_path()
+    except (OSError, UnicodeError):
+        return None
+    mount = roots.get(os.path.normpath(active)) if active else None
+    return active if mount and os.path.ismount(mount) else None
+
+
 def _worker_loop(teslacam_path: str, db_path: str) -> None:
     """Long-lived worker that drains the cloud sync queue on demand.
 
@@ -3494,10 +3511,13 @@ def _worker_loop(teslacam_path: str, db_path: str) -> None:
                 pass
 
             try:
+                root = _drain_root(teslacam_path)
+                if root is None and "ArchivedClips" not in _read_sync_folders_setting():
+                    continue
                 _sync_status["drain_count"] = (
                     _sync_status.get("drain_count", 0) + 1
                 )
-                _drain_once(teslacam_path, db_path, "auto")
+                _drain_once(root, db_path, "auto")
                 # NOTE: deliberately do NOT self-rewake here. Producers
                 # (file watcher, NM dispatcher, mode switch, manual UI)
                 # already call wake() when new work arrives — those

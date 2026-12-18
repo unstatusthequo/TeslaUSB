@@ -761,3 +761,61 @@ def test_cloud_payload_must_fit_remaining_metered_budget(sim, tmp_path, monkeypa
     assert sim.files == {FRONT: b"front", BACK: b"back"}
     assert not sim.drain()
     assert len(sim.copies) == 1
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('reader', [False, True])
+def test_archive_uploads_survive_unavailable_recording_mount(sim, tmp_path, monkeypatch, mixed, reader):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "a.mp4").write_bytes(b"clip")
+    folders = ["ArchivedClips"]
+    if mixed:
+        folders.append("SentryClips")
+    refreshed = []
+    monkeypatch.setattr(config, "ARCHIVE_DIR", str(archive))
+    monkeypatch.setattr(config, "ARCHIVE_ENABLED", True)
+    monkeypatch.setattr(svc, "_read_sync_folders_setting", lambda: folders)
+    monkeypatch.setattr(svc, "_use_pipeline_reader_enabled", lambda: reader)
+    monkeypatch.setattr("services.mapping_service._refresh_ro_mount", refreshed.append)
+    assert svc._drain_once(None, sim.db, "auto")
+    assert not refreshed
+    assert sim.files == {"ArchivedClips/a.mp4": b"clip"}
+    assert sim.rows() == [("ArchivedClips/a.mp4", "synced")]
+    assert sim.drain() is mixed
+    if mixed:
+        assert sim.files[FRONT] == b"front" and sim.files[BACK] == b"back"
+        assert (KEY, "synced") in sim.rows()
+    else:
+        assert sim.files == {"ArchivedClips/a.mp4": b"clip"}
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_sd_only_drain_preserves_pending_usb_retry(sim, tmp_path, monkeypatch, reader):
+    monkeypatch.setattr(svc, "_use_pipeline_reader_enabled", lambda: reader)
+    sim.failure = "interrupt"
+    assert not sim.drain()
+    assert sim.mirrors() == [("cloud_pending", "pending", None)]
+
+    def usb_state():
+        with sqlite3.connect(sim.db) as cloud, sqlite3.connect(sim.pipeline) as pipeline:
+            return (
+                cloud.execute("SELECT * FROM cloud_synced_files WHERE file_path=?", (KEY,)).fetchall(),
+                pipeline.execute("SELECT * FROM pipeline_queue WHERE source_path=?", (KEY,)).fetchall(),
+            )
+
+    before = usb_state()
+    sim.failure = None
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "local.mp4").write_bytes(b"local")
+    monkeypatch.setattr(config, "ARCHIVE_DIR", str(archive))
+    monkeypatch.setattr(config, "ARCHIVE_ENABLED", True)
+    monkeypatch.setattr(svc, "_read_sync_folders_setting", lambda: ["ArchivedClips", "SentryClips"])
+    assert svc._drain_once(None, sim.db, "auto")
+    assert usb_state() == before
+    assert sim.files["ArchivedClips/local.mp4"] == b"local"
+    assert FRONT not in sim.files
+    assert sim.drain()
+    assert sim.copies[-1] == ["front.mp4"]
+    assert (KEY, "synced") in sim.rows()
