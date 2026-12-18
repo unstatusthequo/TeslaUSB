@@ -214,7 +214,7 @@ def update_wifi_credentials(ssid: str, password: str):
     except Exception:
         raise RuntimeError("Could not save secured Wi-Fi profile") from None
 
-    if not secure_station("uuid", uid):
+    if not secure_station(uid):
         _discard_candidate(uid)
         raise ValueError("Secured Wi-Fi profile unavailable")
 
@@ -226,7 +226,7 @@ def update_wifi_credentials(ssid: str, password: str):
         _promote_new_connection(uid)
         action = "connected"
         message = f"Successfully connected to '{ssid}'"
-    elif previous and secure_station("uuid", previous) and (
+    elif previous and secure_station(previous) and (
             active_uuid() == previous or _activate_uuid(previous)):
         action = "reverted"
         message = f"Failed to connect to '{ssid}'. Restored the previous Wi-Fi profile."
@@ -362,23 +362,6 @@ def _wait_for_ap_down(timeout_s: int = 15) -> bool:
     return False
 
 
-def _get_active_wlan0_connection_name():
-    """Return the NetworkManager connection name currently active on wlan0, or None."""
-    try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"],
-            capture_output=True, text=True, check=False, timeout=5,
-        )
-        if result.returncode == 0:
-            for line in result.stdout.splitlines():
-                parts = line.split(":")
-                if len(parts) >= 2 and parts[1] == "wlan0":
-                    return parts[0]
-    except Exception:
-        pass
-    return None
-
-
 def _wlan0_has_ipv4() -> bool:
     """True if wlan0 has an IPv4 address bound (basic connectivity check)."""
     try:
@@ -394,12 +377,15 @@ def _wlan0_has_ipv4() -> bool:
         return False
 
 
-def _wait_for_target_connection(target_name: str, timeout_s: int = 60) -> bool:
-    """Poll until wlan0 is associated with target_name AND has an IPv4 address."""
+def _connected_with_ipv4(uid):
+    return (active_uuid() == uid and _wlan0_has_ipv4()
+            and secure_station(uid) and active_uuid() == uid)
+
+
+def _wait_for_target_connection(uid: str, timeout_s: int = 60) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        active = _get_active_wlan0_connection_name()
-        if active == target_name and _wlan0_has_ipv4():
+        if _connected_with_ipv4(uid):
             return True
         time.sleep(1)
     return False
@@ -412,11 +398,10 @@ def _normalize_force_mode_for_runtime(status_value):
     return "auto"
 
 
-def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: bool):
+def _connect_worker(connection_name: str, uid: str, original_force_mode: str, ap_was_up: bool):
     """Background worker that drops the AP, runs nmcli, and restores force mode."""
     success = False
     error_msg = None
-    final_active = None
     try:
         if ap_was_up:
             logger.info("Dropping AP for Wi-Fi reconnect")
@@ -427,11 +412,15 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
                 return
             time.sleep(1)  # brief settle so the radio releases the channel
 
+        if not secure_station(uid):
+            error_msg = "Secured Wi-Fi profile unavailable"
+            return
+
         logger.info("Reconnecting saved Wi-Fi profile")
         try:
             result = subprocess.run(
                 ["sudo", "-n", "nmcli", "connection", "up",
-                 "id", connection_name, "ifname", "wlan0"],
+                 "uuid", uid, "ifname", "wlan0"],
                 capture_output=True, text=True, check=False, timeout=45,
             )
             if result.returncode != 0:
@@ -439,10 +428,7 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
         except subprocess.TimeoutExpired:
             logger.warning("nmcli connection up timed out (45s)")
 
-        # Verify the actual outcome regardless of nmcli return code: NM is finicky.
-        if _wait_for_target_connection(connection_name, timeout_s=60):
-            success = True
-        final_active = _get_active_wlan0_connection_name()
+        success = _wait_for_target_connection(uid)
     except Exception:
         error_msg = "Wi-Fi reconnect failed"
         logger.warning(error_msg)
@@ -458,7 +444,7 @@ def _connect_worker(connection_name: str, original_force_mode: str, ap_was_up: b
             "type": "manual_connect",
             "target": connection_name,
             "success": success,
-            "active_after": final_active,
+            "active_after": connection_name if success else None,
             "message": (
                 f"Connected to '{connection_name}'." if success
                 else (error_msg or f"Could not connect to '{connection_name}'.")
@@ -479,42 +465,33 @@ def connect_to_network(connection_name: str) -> dict:
     Zero 2 W, so STA cannot associate while hostapd holds uap0). Restores the
     user's original AP force mode in a finally block.
 
-    Validation: connection_name must match a known saved network exactly. The
-    name is then passed verbatim to nmcli as a list arg (no shell).
+    Resolve a unique saved name once. Use its UUID for every network operation.
 
     Returns immediately with `started: True` if a worker was spawned; the
     caller (route handler) should map this to HTTP 202. Final result is
     written to WIFI_STATUS_FILE for the settings page to display.
     """
-    # 1. Allowlist validation against currently-saved networks.
-    saved = get_saved_networks()
-    target = next((n for n in saved if n["name"] == connection_name), None)
-    if target is None:
-        return {
-            "success": False, "started": False,
-            "message": f"Network '{connection_name}' is not in the saved list",
-        }
+    matches = [n["uuid"] for n in get_saved_networks() if n["name"] == connection_name]
+    if len(matches) != 1:
+        return {"success": False, "started": False, "message": "Select a unique saved network"}
 
-    if not secure_station("id", connection_name):
+    uid = matches[0]
+    if not secure_station(uid):
         return {"success": False, "started": False, "message": "Choose a secured Wi-Fi profile"}
 
-    # 2. Already connected to this network and IP is live? No-op.
-    if target.get("active") and _wlan0_has_ipv4():
+    if _connected_with_ipv4(uid):
         return {
             "success": True, "started": False,
             "message": f"Already connected to '{connection_name}'",
             "ap_will_drop": False,
         }
 
-    # 3. Serialize: only one connect attempt at a time.
     if not _CONNECT_LOCK.acquire(blocking=False):
         return {
             "success": False, "started": False, "in_progress": True,
             "message": "Another connect attempt is in progress. Please wait.",
         }
 
-    # 4. Capture state and spawn worker. From here the lock will be released by
-    #    the worker's finally block (or by us on the immediate-failure path).
     try:
         from services.ap_service import ap_status
         status = ap_status()
@@ -523,8 +500,8 @@ def connect_to_network(connection_name: str) -> dict:
 
         worker = threading.Thread(
             target=_connect_worker,
-            args=(connection_name, original_force_mode, ap_was_up),
-            name=f"wifi-connect-{connection_name[:20]}",
+            args=(connection_name, uid, original_force_mode, ap_was_up),
+            name="wifi-connect",
             daemon=True,
         )
         worker.start()
@@ -568,16 +545,16 @@ def forget_network(connection_name: str) -> dict:
     if target == original:
         for network in saved:
             uid = network["uuid"]
-            if uid != target and secure_station("uuid", uid) and _activate_uuid(uid):
+            if uid != target and secure_station(uid) and _activate_uuid(uid):
                 replacement = uid
                 break
 
-    secured = replacement != target and secure_station("uuid", replacement)
+    secured = replacement != target and secure_station(replacement)
     confirmed = active_uuid()
     if not secured or confirmed != replacement:
         message = "No verified replacement. Kept the saved profile."
         if not confirmed:
-            if secure_station("uuid", original) and _activate_uuid(original):
+            if secure_station(original) and _activate_uuid(original):
                 message += " Restored the previous network."
             elif not active_uuid():
                 message += (" Fallback AP requested." if _start_fallback_ap()

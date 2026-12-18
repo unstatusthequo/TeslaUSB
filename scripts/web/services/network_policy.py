@@ -67,9 +67,9 @@ def _fields(fields, *args):
     return dict(line.split(":", 1) for line in (out or "").splitlines() if ":" in line)
 
 
-def secure_station(selector, value):
+def secure_station(uid):
     data = _fields("802-11-wireless.mode,802-11-wireless-security.key-mgmt",
-                   "connection", "show", selector, value)
+                   "connection", "show", "uuid", uid)
     return (data.get("802-11-wireless.mode") == "infrastructure"
             and data.get("802-11-wireless-security.key-mgmt") in
             ("wpa-psk", "sae", "wpa-eap", "wpa-eap-suite-b-192"))
@@ -110,7 +110,7 @@ def reconnect():
     order = list(trusted) or _saved_wifi()
     if not order:
         return False
-    if connected == order[0] and secure_station("uuid", connected):
+    if connected == order[0] and secure_station(connected):
         return True
     scan = _command("nmcli", "-e", "no", "-g", "SSID", "device", "wifi", "list",
                     "ifname", WIFI, "--rescan", "auto", timeout=10)
@@ -119,7 +119,7 @@ def reconnect():
     visible = set(scan.splitlines())
     retries = _retry_state()
     for uid in order:
-        if not secure_station("uuid", uid):
+        if not secure_station(uid):
             continue
         if uid == connected:
             active = _device()
@@ -173,7 +173,7 @@ def _sample():
     link = profiles().get(uid)
     if not link:
         return Link("restricted")
-    if not secure_station("uuid", uid):
+    if not secure_station(uid):
         return None
     # A second default route can carry rclone traffic even with Wi-Fi associated.
     routes = []
