@@ -224,13 +224,13 @@ def stop_watcher(timeout: float = _STOP_JOIN_TIMEOUT) -> bool:
             clean = False
 
     with _watcher_lock:
-        # Only clear the thread reference if WE own this stop. A racing
-        # restart_watcher() may have already started a new thread; don't
-        # blow away its handle.
+        # A new start clears the shared stop event. Keep a timed-out
+        # worker visible to start_watcher until it actually exits.
         if _watcher_thread is thread:
-            _watcher_thread = None
-        _status["running"] = False
-        _status["mode"] = "idle"
+            if clean:
+                _watcher_thread = None
+            _status["running"] = False
+            _status["mode"] = "idle"
     logger.info("File watcher stopped (clean=%s)", clean)
     return clean
 
@@ -663,12 +663,14 @@ def _try_inotify(paths: List[str], known_files: Set[str],
         last_refresh_monotonic = 0.0
 
         try:
+            next_scan = time.monotonic() + 30.0
             while not _watcher_stop.is_set():
-                # Wait up to 30 seconds for events, then do a periodic scan
-                ready, _, _ = sel.select([fd], [], [], 30.0)
-
+                # Notice shutdown on idle mounts without scanning more often.
+                ready, _, _ = sel.select([fd], [], [], 0.5)
                 if _watcher_stop.is_set():
                     break
+                if not ready and time.monotonic() < next_scan:
+                    continue
 
                 deletions: List[str] = []
                 event_json_arrivals: List[str] = []
@@ -785,6 +787,7 @@ def _try_inotify(paths: List[str], known_files: Set[str],
                             catchup, my_generation,
                         )
                 _status["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                next_scan = time.monotonic() + 30.0
         finally:
             try:
                 os.close(fd)
