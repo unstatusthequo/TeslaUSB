@@ -67,9 +67,9 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     monkeypatch.setattr(config, 'MNT_DIR', str(tmp_path / 'mount'))
     with closing(sqlite3.connect(request)) as db, db:
         db.executescript("""
-            CREATE TABLE requests(id INTEGER, state TEXT, problem TEXT);
-            INSERT INTO requests VALUES(1,'collecting','sensitive');
-            INSERT INTO requests VALUES(2,'failed','sensitive');
+            CREATE TABLE requests(id INTEGER, state TEXT, problem TEXT, start INTEGER);
+            INSERT INTO requests VALUES(1,'collecting','sensitive',10);
+            INSERT INTO requests VALUES(2,'failed','sensitive',20);
         """)
     with closing(sqlite3.connect(local)) as db:
         db.executescript("""
@@ -91,7 +91,12 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     assert not alert_sources.collect(queue)
+    with closing(sqlite3.connect(local)) as db, db:
+        db.execute("INSERT INTO archive_queue VALUES('/SentryClips/new/file.mp4','dead_letter','2020-01-01')")
+    with closing(sqlite3.connect(cloud)) as db, db:
+        db.execute("INSERT INTO cloud_synced_files VALUES('SentryClips/new','dead_letter')")
     with closing(sqlite3.connect(request)) as db, db:
+        db.execute("INSERT INTO requests VALUES(3,'failed','sensitive',30)")
         db.execute("UPDATE requests SET state='partial' WHERE id=1")
     assert not alert_sources.collect(queue)
     assert queue.deliver(sub) == 6
@@ -131,6 +136,9 @@ def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypa
     (tmp_path / 'broken').write_bytes(b'invalid')
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
+    assert alert_sources.collect(queue) == ['archive']
+    assert queue.deliver(sub) == 0
+    (directory / 'new').mkdir()
     assert alert_sources.collect(queue) == ['archive']
     assert queue.deliver(sub) == 1
     assert messages[0]['kind'] == 'sentry'
@@ -355,8 +363,8 @@ def test_source_writes_can_finish_during_send(tmp_path, clock, monkeypatch):
     path = root / 'requests.db'
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""
-            CREATE TABLE requests(id INTEGER PRIMARY KEY, state TEXT);
-            INSERT INTO requests VALUES(1,'received');
+            CREATE TABLE requests(id INTEGER PRIMARY KEY, state TEXT, start INTEGER);
+            INSERT INTO requests VALUES(1,'received',10);
         """)
 
     def send(key, body):
@@ -367,7 +375,7 @@ def test_source_writes_can_finish_during_send(tmp_path, clock, monkeypatch):
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     queue.record_many(alert_sources._incidents())
     assert queue.deliver(Subscription(send)) == 0
-    assert list(alert_sources._incidents()) == [Event('incident', '1', 'collecting')]
+    assert list(alert_sources._incidents()) == [Event('incident', '1:10', 'collecting')]
 
 
 def test_outbox_does_not_adopt_another_database(tmp_path, clock):
@@ -437,18 +445,23 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
     record = queue.record_many
     batches = []
 
-    def concurrent(events):
+    def concurrent(events, **kwargs):
         batches.append(len(events))
         with closing(sqlite3.connect(history, timeout=0)) as db, db:
             db.execute("INSERT INTO archive_queue VALUES('/RecentClips/new.mp4','pending',NULL)")
-        return record(events)
+        return record(events, **kwargs)
 
     monkeypatch.setattr(queue, 'record_many', concurrent)
     assert not alert_sources.collect(queue)
     assert len(batches) > 1 and max(batches) <= 256
     sub, messages = capture()
-    assert queue.deliver(sub) == 2
-    assert [m['kind'] for m in messages] == ['sentry', 'sentry']
+    assert queue.deliver(sub) == 0
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("INSERT INTO archive_queue VALUES('/SentryClips/live/file.mp4','copied',NULL)")
+    restarted = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    assert not alert_sources.collect(restarted)
+    assert restarted.deliver(sub) == 1
+    assert messages[0]['kind'] == 'sentry'
 
 
 def test_later_alert_uses_latest_state_after_earlier_send(tmp_path, clock):
@@ -480,3 +493,32 @@ def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, 
     assert not messages
     assert queue.deliver(sub) == 1
     assert messages == [dict(id=key, kind='incident', state='partial', delayed=True)]
+
+
+def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch):
+    import config
+    from services import alert_sources, file_safety, incident_vault, recording_status
+
+    monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
+    monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
+    monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
+    monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'absent'))
+    monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'none'))
+    monkeypatch.setattr(recording_status.monitor, 'snapshot',
+                        lambda: dict(state='active', observation_age_seconds=1))
+    root = file_safety.incident_requests()
+    root.mkdir(mode=0o700)
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    sub, messages = capture()
+    with closing(sqlite3.connect(root / 'requests.db', isolation_level=None)) as db:
+        db.executescript("""
+            CREATE TABLE requests(id INTEGER PRIMARY KEY, start INTEGER, state TEXT);
+            INSERT INTO requests VALUES(1, 10, 'cancelled');
+            INSERT INTO requests VALUES(2, 20, 'collecting');
+        """)
+        for start in (20, 40):
+            db.execute('DELETE FROM requests WHERE id=2')
+            db.execute("INSERT INTO requests(start,state) VALUES(?, 'collecting')", (start,))
+            assert alert_sources.collect(queue) == ['recording']
+            assert queue.deliver(sub) == 1
+    assert messages[0]['id'] != messages[1]['id']

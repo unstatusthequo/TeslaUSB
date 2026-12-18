@@ -447,3 +447,23 @@ def test_forecast_rejects_incomplete_or_uncertain_intervals(source, bad):
     stamp = {'clock': '2024-13-11_12-02-00', 'cadence': '2024-05-11_12-05-00'}.get(bad, NEW)
     write(stamp, CORE, 105)
     assert read()['pace'] is None
+
+
+def test_alert_monitor_observes_gap_without_web_requests(source, tmp_path, monkeypatch):
+    from services import alert_sources, network_policy, recording_status
+    from services.private_alerts import AlertQueue, Subscription
+
+    write, _ = source
+    clock = recording_status.time
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock.time)
+    sender = Mock(return_value=204)
+    receiver = Subscription(sender)
+    write(MID, CORE[:-1], 160)
+    assert not list(alert_sources._recording())
+    write(NEW, CORE[:-1], 100)
+    for _ in range(2):
+        clock.monotonic.return_value += 30
+        queue.record_many(alert_sources._recording())
+    monkeypatch.setattr(network_policy, 'current', lambda: network_policy.Link('unmetered'))
+    assert queue.deliver(receiver) == 1
+    assert b'"state":"gap"' in sender.call_args.args[1]

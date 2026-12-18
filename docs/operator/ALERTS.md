@@ -1,6 +1,6 @@
 # Receive private alerts
 
-Alerts start off. Use one trusted receiver for one owner. The foreground command polls every 30 seconds after each batch. It installs no listener, service or startup task. Leaving the command stopped can miss short-lived events. The first poll can report older events still on the device.
+Alerts start off. Use one trusted receiver for one owner. The foreground command polls every 30 seconds after each batch. It installs no listener, service or startup task. Leaving the command stopped can miss short-lived events. On the first successful poll of each source, the worker records existing events without sending them. Open incident requests and confirmed recording gaps still alert. A missing database or unmounted directory can look empty, so start with sources available.
 
 ## Set up the receiver
 
@@ -19,7 +19,7 @@ Treat the state as an observation. An incident can change while the alert waits.
 | Kind | What triggers one notification |
 | --- | --- |
 | `sentry` | A Sentry folder appears on the read-only mount or in the local archive queue. `detected` says nothing about video completeness. |
-| `incident` | A preservation request has state `received`, `collecting`, `partial`, `protected` or `failed`. Repeated taps that merge into the request share its ID. |
+| `incident` | A preservation request has state `received`, `collecting`, `partial`, `protected` or `failed`. The alert key uses the request number and window start so a reused number can alert again. Merged taps share the key unless the start changes. |
 | `recording` | A fresh, active [camera check](../../readme.md#check-the-cameras) reports a confirmed `gap`. Angles missing at the same clip timestamp count once. |
 | `archive` or `cloud` | The corresponding queue puts a copy in `dead_letter`. The alert says `failed`. Each destination groups failures by event folder or by filename for flat clips. A failure has its own key even if the Sentry detection already arrived. |
 
@@ -41,7 +41,7 @@ Treat the state as an observation. An incident can change while the alert waits.
 
 The worker attempts at most eight alerts per pass. A deferred alert, a retry or a wait of at least one minute sets `delayed`. Delay starts at first observation, or earlier when a Sentry directory or enqueue timestamp is available. A bad clock can affect delays and quiet hours. Failures back off from 30 seconds to one hour. HTTP 401 or 403 stops delivery until you restore access and restart.
 
-Keep `/var/lib/teslausb-alerts/alerts.db` private and with the same installation and recipient. It stores the ID salt, observed states and retry history. Losing this database can repeat alerts. Changing the destination can send pending alerts to the new recipient. At the 4,096-page database limit, a full disk or a storage error, check the terminal and available space. Recording and incident collection run independently.
+Keep `/var/lib/teslausb-alerts/alerts.db` private and with the same installation and recipient. It stores the ID salt, observed states and retry history. Losing this database starts a new baseline and loses pending alerts. Active issues can alert again. Changing the destination can send pending alerts to the new recipient. At the 4,096-page database limit, a full disk or a storage error, check the terminal and available space. Recording and incident collection run independently.
 
 ## Authorize extra details in a trusted Python client
 

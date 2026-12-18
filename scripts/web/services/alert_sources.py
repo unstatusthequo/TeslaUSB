@@ -45,16 +45,24 @@ def _recording():
     if type(age) is not int or not 0 <= age <= recording_status.STALE_SECONDS:
         return
     for row in snapshot['angles']:
-        if row['state'] == 'gap' and row['gap_at']:
-            yield Event('recording', row['gap_at'], 'gap')
+        if isinstance(row, dict) and row.get('state') == 'gap':
+            stamp = row.get('gap_at')
+            if isinstance(stamp, str) and stamp:
+                yield Event('recording', stamp, 'gap')
 
 
 def _incidents():
     root = file_safety.incident_requests()
     if root.exists():
         incident_vault._check_root(root)
-        for key, state in _read(root / 'requests.db', 'requests', 'id, state'):
-            yield Event('incident', str(key), state)
+        for key, start, state in _read(root / 'requests.db', 'requests', 'id, start, state'):
+            if type(key) is not int or type(start) is not int:
+                continue
+            try:
+                event = Event('incident', f'{key}:{start}', state)
+            except ValueError:
+                continue
+            yield event
 
 
 def _sentry():
@@ -81,6 +89,8 @@ def _archive():
     rows = _read(config.MAPPING_DB_PATH, 'archive_queue',
                  "source_path, status, CAST(strftime('%s', enqueued_at) AS INTEGER)")
     for path, state, when in rows:
+        if not isinstance(path, str) or not Path(path).name:
+            continue
         if state != 'dead_letter' and '/SentryClips/' not in path:
             continue
         key = _archive_key(path)
@@ -92,7 +102,7 @@ def _archive():
 
 def _cloud():
     for path, state in _read(config.CLOUD_ARCHIVE_DB_PATH, 'cloud_synced_files', 'file_path, status'):
-        if state == 'dead_letter':
+        if state == 'dead_letter' and isinstance(path, str) and Path(path).name:
             yield Event('cloud', _archive_key(path), 'failed')
 
 
@@ -101,14 +111,17 @@ def collect(queue):
     unavailable = []
     for name, read in [('recording', _recording), ('incident', _incidents),
                        ('sentry', _sentry), ('archive', _archive), ('cloud', _cloud)]:
+        baseline = queue.needs_baseline(name)
         source = read()
         while True:
             try:
                 events = list(islice(source, _BATCH))
-            except (OSError, sqlite3.Error, ValueError, TypeError):
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 unavailable.append(name)
                 break
             if not events:
+                if baseline:
+                    queue.finish_baseline(name)
                 break
-            queue.record_many(events)
+            queue.record_many(events, baseline=baseline)
     return unavailable

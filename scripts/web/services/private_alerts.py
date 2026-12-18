@@ -163,12 +163,13 @@ class AlertQueue:
         with closing(self._connect()) as db, db:
             if db.execute("""
                 SELECT 1 FROM sqlite_master
-                WHERE type='table' AND name NOT IN ('alerts', 'identity')
+                WHERE type='table' AND name NOT IN ('alerts', 'identity', 'baselines')
             """).fetchone():
                 raise ValueError('Use a dedicated alert database')
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, salt BLOB);
                 INSERT OR IGNORE INTO identity VALUES (1, randomblob(32));
+                CREATE TABLE IF NOT EXISTS baselines (source TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS alerts (
                     id TEXT PRIMARY KEY, kind TEXT, state TEXT, first_seen INTEGER,
                     due INTEGER, attempts INTEGER DEFAULT 0, delayed INTEGER DEFAULT 0
@@ -194,13 +195,23 @@ class AlertQueue:
     def record(self, event):
         return self.record_many([event])[0]
 
-    def record_many(self, events):
+    def needs_baseline(self, source):
+        with closing(self._connect()) as db:
+            return not db.execute('SELECT 1 FROM baselines WHERE source=?', (source,)).fetchone()
+
+    def finish_baseline(self, source):
+        with closing(self._connect()) as db, db:
+            db.execute('INSERT OR IGNORE INTO baselines VALUES (?)', (source,))
+
+    def record_many(self, events, *, baseline=False):
         now = int(self.clock())
         keys = []
         with closing(self._connect()) as db, db:
             for event in events:
                 source = f'{event.kind}:{event.source}'.encode()
                 key = hmac.new(self._salt, source, hashlib.sha256).hexdigest()[:32]
+                current = event.kind == 'recording' or event.state in ('received', 'collecting')
+                due = None if baseline and not current else now
                 first = min(now, event.observed_at) if event.observed_at is not None else now
                 db.execute("""
                     INSERT INTO alerts(id, kind, state, first_seen, due) VALUES (?, ?, ?, ?, ?)
@@ -208,7 +219,7 @@ class AlertQueue:
                     first_seen=min(alerts.first_seen, excluded.first_seen)
                     WHERE alerts.due IS NOT NULL AND
                         (alerts.state != excluded.state OR alerts.first_seen > excluded.first_seen)
-                """, (key, event.kind, event.state, first, now))
+                """, (key, event.kind, event.state, first, due))
                 keys.append(key)
         return keys
 
@@ -259,7 +270,9 @@ class AlertQueue:
         subscription.expire()
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('Expected a batch of 1 to 100 alerts')
-        with self.path.open('rb') as lock, closing(self._connect()) as db:
+        lock_path = self.path.with_name(self.path.name + '.lock')
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'r+b') as lock, closing(self._connect()) as db:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             keys = db.execute("""
                 SELECT id FROM alerts WHERE due <= ? ORDER BY due, rowid LIMIT ?
