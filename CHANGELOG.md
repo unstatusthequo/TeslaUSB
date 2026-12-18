@@ -6,6 +6,10 @@
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
 
+### Offline trip search
+
+- [#23](https://github.com/unstatusthequo/TeslaUSB/issues/23) adds a [local trip timeline](readme.md#search-a-trip-offline) for owners with location and media access. Filter by vehicle, date, rectangle and event. Review parking and gaps, play a matching camera or preview preservation of that clip across cameras.
+
 ### Metered hotspots
 
 - [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. Settings requires a password and creates a separate profile for each new connection, even if the network name matches a trusted one. Recovery skips open profiles and backs off after failed authentication. Connect rejects duplicate profile names and verifies the selected UUID. Settings keeps the active profile if a switch fails. Interrupted package preparation restores previously running workers once the session service is ready.

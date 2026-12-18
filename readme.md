@@ -91,7 +91,41 @@ The owner keeps one position in memory for 1 to 86,400 seconds from recording. T
 - Call `owner.position.purge()` to clear the position and reject earlier fixes while keeping the sharing settings.
 - Call `owner.position.disable()` to clear the position and zones. Supply all zones again when enabling. Each `enable()` replaces the policy and clears the position. Revoke each client grant separately with `owner.revoke(handle)`.
 
-These controls cover the shared position only. Original clips, sidecars, the map index and copies already received by clients remain unchanged.
+These controls cover the shared position and any offline diary attached to this owner. Original clips, sidecars, the map index and copies already received by clients remain unchanged.
+
+## Search a trip offline
+
+On a private Linux console, use the timeline to find the cameras that recorded a place or event. Searches use the local archive, geodata index and GPS sidecars. They open no listener and request no map tiles. You need a local display and FFplay for video. Run the player as an unprivileged user.
+
+Use a separate trusted owner, archive and database for each vehicle. The label selects that vehicle. TeslaUSB cannot identify the car in a mixed archive. From `scripts/web`, run the example in a private Python session. Replace the synthetic label, zones, date and rectangle. Keep both grants private. An owner without a trip source cannot search.
+
+```python
+from pathlib import Path
+import config
+from services.status_service import StatusService
+from services.trip_search import TripSource, review
+
+source = TripSource('car-a', Path(config.ARCHIVE_DIR), Path(config.MAPPING_DB_PATH))
+owner = StatusService(trip_source=source)
+owner.position.enable(retention_seconds=86400, private_zones=[(10.0, 20.0, 250)])
+loc_id, location = owner.pair(scope='location', ttl_seconds=900)
+media_id, media = owner.pair(scope='media', ttl_seconds=900)
+try:
+    review(owner, location, media, vehicle='car-a', day='2026-11-01',
+           zone='America/New_York', bounds=(11, 19, 13, 21), event='sentry')
+finally:
+    owner.revoke(loc_id)
+    owner.revoke(media_id)
+    owner.position.disable()
+```
+
+Omit any filter except `vehicle` to broaden the search. The day uses the selected time zone, which defaults to UTC. Enter the rectangle as south, west, north, east in degrees. West greater than east crosses the date line. Choose `recent`, `saved`, `sentry` or a detected event such as `harsh_brake`. Date, rectangle and detected event must match the same sample. The timeline uses MP4 UTC creation time plus frame offsets. It shows local offsets even when a clock change repeats an hour.
+
+- Enter `1 back` to open the first result's back camera at the first matching sample. Choose any listed camera. Press Return alone to leave.
+- Enter `1 plan` to display the [incident preview command](#preserve-an-incident-offline) for all listed cameras in that recording. Run it from the repository root on the same vehicle archive. Review the original files and follow the existing lock steps. The preview covers whole clips and saves nothing. Recheck the selection if files change.
+- A gap means more than five seconds between matching recordings. Filters and missing data can cause gaps. The diary groups adjacent recordings in the same trip and state. A speed within 0.5 m/s of zero across at least 30 seconds of samples suggests a stop. PARK can be the decoder default. Only a trusted, independent `confirmed_park(trip_id, start_utc, end_utc)` callback supplied to `TripSource` can confirm parking. Leave it unset without that evidence.
+
+Search checks both grants and the [position policy](#read-the-last-recorded-position) again on selection. It uses up to the last 24 hours and skips missing trips, ambiguous files, incomplete front GPS and recordings with a private sample. It creates no search cache. The index and archive must agree. A trip can cross a private zone between GPS samples without detection. Original video can contain extra location data. Keep the console private and close the player when done. Revocation cannot recall output you already viewed.
 
 ## Check storage health
 

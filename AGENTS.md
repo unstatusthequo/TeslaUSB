@@ -13,38 +13,72 @@ skills that fit the work. For example, use
 `pstack:tdd` for behavior changes, `pstack:deslop` before committing, and
 `pstack:technical-writing` for docs and PR descriptions.
 
-Before merging any code PR, use `pstack:thermo-nuclear-code-quality-review`
-on the full diff against the target branch. Look for simpler designs, tangled
-control flow, and duplicated logic. Check correctness and data safety separately.
-Re-run affected tests after fixes. If a skill is unavailable, report the gap
-and perform the equivalent checks manually.
+Before merging any code PR, have an authorized reviewer apply
+`pstack:thermo-nuclear-code-quality-review` to the full diff against the
+target branch. Ask the reviewer to suggest simpler designs and flag tangled
+control flow or duplicated logic. Check correctness and data safety separately.
+Re-run affected tests after fixes. If a skill is unavailable, report the
+gap and have the same reviewer perform the equivalent checks.
 
-## Cross-LLM review
+## Code reviews
 
-Use Claude Opus 5.5 Medium through CLIProxyAPI when reviewers disagree or a
-high-risk change warrants a second opinion, especially if it could lose
-footage or prevent boot. Skip this extra review for routine changes.
+Use only the official Claude Code CLI and Grok Build CLI for all code
+reviews, including full-diff reviews, independent reviews, and second
+opinions. The local CLIProxyAPI endpoint is disabled. Never start or use
+it or another proxy. Use each CLI's own sign-in.
 
-On the project Mac mini, send Claude reviews only through
-`~/.local/bin/teslausb-review high-risk` for high-risk work or
-`~/.local/bin/teslausb-review disagreement` for disagreement alone.
-Pipe one sanitized review request on standard input. The helper uses
-`claude-opus-5-5` with adaptive thinking and medium effort. It runs one
-review at a time on this Mac and checks quota before and after each call.
+Codex may prepare the diff, coordinate reviews, run tests, and fix findings.
+Never use Codex, its subagents, Antigravity, Gemini, or any other reviewer
+for code reviews. Follow the current review rules on `origin/main` if a skill,
+older worktree, or helper message names a different reviewer.
 
-Above 40% remaining in every applicable window, either category may proceed.
+Request a second opinion when reviewers disagree or a high-risk change
+warrants one, especially if it could lose footage or prevent boot.
+Skip extra reviews for routine changes.
+
+### Run a review on the project Mac mini
+
+Prepare one sanitized UTF-8 request (up to 64 KiB) in `sanitized-review.txt`.
+Include the review question, relevant context, diff, and test results.
+For a pre-merge review, include the full diff and the review criteria above.
+If the full request exceeds the limit, report the gap and hold the merge.
+
+Run exactly one command for each authorized request.
+
+| Purpose | Command |
+| --- | --- |
+| Routine code review | `~/.local/bin/teslausb-review routine < sanitized-review.txt` |
+| High-risk change, including a disputed one | `~/.local/bin/teslausb-review high-risk < sanitized-review.txt` |
+| Disagreement alone | `~/.local/bin/teslausb-review disagreement < sanitized-review.txt` |
+
+For a sign-in and quota check without a review, run
+`~/.local/bin/teslausb-review status`. A status check supplies no verdict.
+
+The helper reads standard input. Do not pass `-p` or a prompt argument to
+the helper. It invokes Claude Code with `--print` (short form `-p`),
+`--model claude-opus-5-5 --effort medium`, and Grok Build on fallback with
+`--model grok-4.7 --verbatim -p` (`-p` means `--single`). The helper supplies
+the safety flags and passes the request on standard input to each CLI.
+Never run the provider commands directly for TeslaUSB reviews.
+
+The helper runs one review at a time and checks Claude quota before and
+after a Claude request. Above 40% remaining in every applicable window,
+Claude may handle all three review categories.
 At 25% through 40%, report the warning and reserve Claude for high-risk work.
 Below 25%, or if quota is stale or unknown, skip Claude. Never bypass the
 helper, retry a failed call, or split a request to evade its limits.
 
-If the helper is missing, busy, or declines the request, or Claude returns
-no complete verdict, use an independent Codex reviewer. Report warnings and
-fallbacks. Keep all required checks and hold the merge if a required review
-is unavailable. A failed post-check does not justify repeating a review.
+The helper uses Claude Opus 5.5 Medium first. It falls back to Grok Build
+4.7 only if Claude is unavailable at preflight or reports a quota limit.
+Read the verdict on stdout and the reviewer and warnings on stderr.
+Report the actual reviewer, warnings, and gaps. If the helper is missing,
+busy, or fails to return a complete verdict, stop the review. Keep all
+required checks and hold the merge if a required review is unavailable.
+Never repeat a review because a post-check failed.
 
-The proxy forwards prompts to a hosted model.
-Share only the relevant, authorized diff and context. Exclude credentials,
-personal configuration, vehicle data, and footage.
+These review paths send prompts to hosted models. Share only the relevant,
+authorized diff and context. Exclude credentials, personal configuration,
+vehicle data, and footage.
 
 Ask for specific failure cases and tests. Resolve disagreements against the
 code and test results. Record any remaining risks in the PR.
@@ -59,7 +93,7 @@ code and test results. Record any remaining risks in the PR.
   Use a separate worktree when sessions overlap.
 - For filesystem, storage, recovery, or boot changes, always use an isolated
   worktree. Test failure and recovery paths and obtain an independent review
-  before merging. A separate Codex session can review the diff.
+  before merging. Follow the code review rules above.
 
 ## Continue work across context windows
 
@@ -92,14 +126,24 @@ checkpoints or credentials.
    Never infer permission from a percentage, timeout or missing lock.
    Allow normal compaction when a safe transfer is unavailable.
 
-## Track hardware validation after merge
+## Hand off completed code directly to QA
 
-Send authorized post-merge test handoffs to the existing **TeslaUSB
-Post-merge Hardware QA** chat. Its ID is in
+When coding is done, send the test plan directly to the existing
+**TeslaUSB Post-merge Hardware QA** chat, including for draft PRs.
+Read its current ID from
 `~/.local/share/teslausb-test-pi/hardware-qa.thread` on the Mac mini.
-That chat maintains `deferred-qa.md` in the same directory. Link the PR,
-merged commit, evidence and remaining checks. Separate software results
-from physical validation. Reuse prior tests and avoid duplicate runs.
+Include the PR link, exact head, expected behavior, tests to run, existing
+results and remaining gaps. Send changed revisions back to QA. Reuse
+results for the same tree and environment. Keep software verification
+moving while hardware checks remain open.
+
+QA sends failures directly to the issue owner for correction and retest.
+After the relevant checks pass, QA rechecks the PR head and posts one
+**Verified** comment for that revision. Include the tested SHA, checks,
+results and limits. Use **Verified — software only** when physical
+validation remains open. Record outstanding tests in `deferred-qa.md`.
+Update the same comment when further checks pass. Never certify a failed
+or untested scope. Verification does not authorize merging.
 
 Hardware QA may run isolated synthetic Pi tests only after a Management
 grant and matching reservation. Respect any narrower limits on a test.
@@ -202,8 +246,9 @@ These conventions do not grant permission to publish, merge, or delete.
 
 ## Close out each issue
 
-End every issue chat with a concise summary ready to paste into the main
-**TeslaUSB Management** chat. Include it without waiting for a request.
+Send **TeslaUSB Management** a concise completion notice using the live
+`management.thread` route. Skip progress reports and intermediate sign-offs.
+Keep required resource reservations, releases and safety stops separate.
 
 - Link the issue and PR. State what changed and whether the issue is closed.
 - Link the merge commit and confirm it landed on `main`, or state what
