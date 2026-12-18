@@ -61,7 +61,7 @@
 
 ### Interrupted sessions
 
-- [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60) reads the [previous session](readme.md#check-the-previous-session) without launching another Python process and reports lookup timing and fallback reasons. The dashboard starts after the boot presentation attempt and picks up TeslaCam after a retry without leaving a second watcher scanning the archive. Install the updated web unit with the scripts.
+- [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60) reads the [previous session](readme.md#check-the-previous-session) without launching another Python process and reports lookup timing and fallback reasons. The dashboard starts after the boot presentation attempt. It retries incomplete file watches and avoids starting a second watcher or repeatedly waiting on one that is still stopping. Install the updated web unit with the scripts.
 
 - [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) adds **Previous Session** to System Health. TeslaUSB records shutdown separately from startup stability. Install the updated service units with the scripts. USB presentation and the web app require a durable session record.
 - The local archive worker recovers unfinished claims on restart regardless of their age. It keeps incomplete copies in `.staging/recovered/` and waits for unavailable drives. The old stale-claim age setting no longer applies. See [Check the previous session](readme.md#check-the-previous-session).

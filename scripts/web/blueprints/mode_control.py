@@ -50,7 +50,7 @@ def watch_for_mount(start=None):
                 path = startup_teslacam_path()
                 if _stopping.is_set():
                     return
-                if not path or not _attach_watcher(path):
+                if not path or not attach_watcher(path):
                     continue
                 _waiting_for_mount.clear()
                 if start is not None and not _stopping.is_set():
@@ -234,21 +234,26 @@ def _restart_watcher_after_mode_switch() -> None:
     """
     if _waiting_for_mount.is_set():
         return
-    if not _attach_watcher(startup_teslacam_path()):
+    if not attach_watcher(startup_teslacam_path()):
         watch_for_mount()
 
 
-def _attach_watcher(teslacam):
+def attach_watcher(teslacam):
+    """Keep the archive watched and report whether all recording paths are covered."""
     try:
         from services import file_watcher_service
         from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-        paths = [teslacam] if teslacam and os.path.isdir(teslacam) else []
+        if teslacam and not os.path.isdir(teslacam):
+            return False
+        paths = [teslacam] if teslacam else []
         archive = ARCHIVE_ENABLED and os.path.isdir(ARCHIVE_DIR)
         if archive:
             paths.append(ARCHIVE_DIR)
         if not paths:
             return False
-        restarted = file_watcher_service.restart_watcher(paths)
+        # The mount loop already retries. Never wait for a vanished path
+        # while holding the mode lock.
+        restarted = file_watcher_service.restart_watcher(paths, mount_wait_seconds=0)
         status = file_watcher_service.get_watcher_status()
         if archive and not status['running']:
             file_watcher_service.start_watcher([ARCHIVE_DIR])

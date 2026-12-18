@@ -246,7 +246,13 @@ def restart_watcher(watch_paths: List[str],
 
     Returns True if the new watcher started; False otherwise.
     """
-    stop_watcher()
+    # A previous timed-out stop still owns this worker. The next mount
+    # poll can retry once it exits without blocking mode changes again.
+    with _watcher_lock:
+        if _watcher_stop.is_set() and _watcher_thread and _watcher_thread.is_alive():
+            return False
+    if not stop_watcher():
+        return False
     deadline = time.monotonic() + mount_wait_seconds
     while time.monotonic() < deadline:
         if any(os.path.isdir(p) for p in watch_paths):

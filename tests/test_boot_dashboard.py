@@ -75,7 +75,8 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
         monkeypatch.setattr(config, 'ARCHIVE_ENABLED', True)
         monkeypatch.setattr(config, 'ARCHIVE_DIR', str(archive))
 
-    def attach(paths):
+    def attach(paths, *, mount_wait_seconds=0):
+        assert mount_wait_seconds == 0
         attempts_watch.append(list(paths))
         if len(attempts_watch) == 1:
             if arrival == 'boot-refused':

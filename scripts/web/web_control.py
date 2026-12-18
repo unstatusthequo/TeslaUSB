@@ -207,18 +207,9 @@ if __name__ == "__main__":
     teslacam = mode_control.startup_teslacam_path()
     try:
         from services.file_watcher_service import (
-            start_watcher, register_callback, register_delete_callback,
+            register_callback, register_delete_callback,
             register_event_json_callback, register_archive_callback,
         )
-        watch_paths = [teslacam] if teslacam else []
-        # Watch ArchivedClips on SD card
-        try:
-            from config import ARCHIVE_DIR, ARCHIVE_ENABLED
-            if ARCHIVE_ENABLED and os.path.isdir(ARCHIVE_DIR):
-                watch_paths.append(ARCHIVE_DIR)
-        except ImportError:
-            pass
-
         def register_watcher_callbacks():
             try:
                 from config import MAPPING_ENABLED, MAPPING_DB_PATH
@@ -339,13 +330,10 @@ if __name__ == "__main__":
 
         # A later USB retry can attach the first watch without restarting the app.
         register_watcher_callbacks()
-        if watch_paths:
-            start_watcher(watch_paths)
-            print(f"File watcher started for {len(watch_paths)} paths")
     except Exception as e:
-        print(f"Warning: Failed to start file watcher: {e}")
+        print(f"Warning: Failed to register file watcher callbacks: {e}")
 
-    if teslacam:
+    if mode_control.attach_watcher(teslacam):
         _start_teslacam_workers(teslacam)
     else:
         mode_control.watch_for_mount(_start_teslacam_workers)
