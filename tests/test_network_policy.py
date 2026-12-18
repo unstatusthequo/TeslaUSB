@@ -680,3 +680,67 @@ disable_install_swap || [ "$mode" = busy ]
         assert remaining == {Path((tmp_path / "active").read_text().strip())}
     else:
         assert not remaining
+
+
+@pytest.mark.parametrize("case", [
+    "duplicate", "open", "other_uuid", "exact", "stale_active", "already_active", "changed_security",
+])
+def test_manual_connect_uses_one_secured_uuid(radio, monkeypatch, case):
+    from types import SimpleNamespace
+    from services import ap_service
+
+    name = "shared"
+    uid = OPEN if case == "open" else PHONE
+    saved = [dict(name=name, uuid=uid, active=case in ("already_active", "stale_active"))]
+    if case == "duplicate":
+        saved.insert(0, dict(name=name, uuid=OPEN, active=False))
+    if case == "already_active":
+        radio.active = PHONE
+    monkeypatch.setattr(wifi_service, "get_saved_networks", lambda: saved)
+    modes, results, activations = [], [], []
+    monkeypatch.setattr(ap_service, "ap_status", lambda: dict(ap_active=True, force_mode="force_on"))
+    monkeypatch.setattr(wifi_service, "_set_runtime_force_mode", modes.append)
+    monkeypatch.setattr(wifi_service, "_save_wifi_status", results.append)
+    monkeypatch.setattr(wifi_service, "_wlan0_has_ipv4", lambda: True)
+    ticks = iter(range(0, 1000, 5))
+    monkeypatch.setattr(wifi_service, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=lambda _: None))
+
+    command = radio.command
+
+    def probe(*args, **kwargs):
+        if args[-2:] == ("id", name):
+            return "".join(command(*args[:-2], "uuid", entry["uuid"], **kwargs) for entry in saved)
+        return command(*args, **kwargs)
+
+    monkeypatch.setattr(radio, "command", probe)
+
+    def ap_down(**kwargs):
+        if case == "changed_security":
+            monkeypatch.setattr(radio, "command", lambda *a, **kw: "")
+        return True
+
+    def run(cmd, **kwargs):
+        if "up" in cmd:
+            activations.append(cmd[cmd.index("up") + 1:])
+            radio.active = OPEN if case in ("duplicate", "other_uuid") else uid
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{name}:wlan0\n")
+
+    def inline_worker(target, args, **kwargs):
+        return SimpleNamespace(start=lambda: target(*args))
+
+    monkeypatch.setattr(wifi_service, "_wait_for_ap_down", ap_down)
+    monkeypatch.setattr(wifi_service, "threading", SimpleNamespace(Thread=inline_worker))
+    monkeypatch.setattr(subprocess, "run", run)
+    response = wifi_service.connect_to_network(name)
+    assert not wifi_service._CONNECT_LOCK.locked()
+    if case in ("duplicate", "open", "already_active"):
+        assert response["started"] is False
+        assert response["success"] is (case == "already_active")
+        assert not modes and not activations
+    else:
+        assert response["started"] is True
+        assert modes == ["force_off", "force_on"]
+        assert results[0]["success"] is (case in ("exact", "stale_active"))
+        expected = [] if case == "changed_security" else [["uuid", PHONE, "ifname", "wlan0"]]
+        assert activations == expected
