@@ -53,7 +53,11 @@ def _sentry():
     with entries:
         for item in entries:
             if item.is_dir(follow_symlinks=False):
-                yield Event('sentry', item.name, 'detected', int(item.stat().st_mtime))
+                try:
+                    stamp = int(item.stat(follow_symlinks=False).st_mtime)
+                except FileNotFoundError:
+                    stamp = None
+                yield Event('sentry', item.name, 'detected', stamp)
 
 
 def _archive_key(path):
@@ -91,9 +95,14 @@ def collect(queue):
     for name, read in [('recording', _recording), ('incident', _incidents),
                        ('sentry', _sentry), ('archive', _archive), ('cloud', _cloud)]:
         baseline = name not in ready
-        source = read()
+        cutoff = None
+        if baseline and name == 'sentry' and os.path.ismount(Path(config.RO_MNT_DIR) / 'part1-ro'):
+            cutoff = queue.start_drive_scan(ready)
+        source = None
         while True:
             try:
+                if source is None:
+                    source = read()
                 events = list(islice(source, _BATCH))
             except FileNotFoundError:
                 if not baseline:
@@ -106,5 +115,5 @@ def collect(queue):
                 if baseline:
                     queue.finish_baseline(name)
                 break
-            queue.record_many(events, source=name, ready=ready)
+            queue.record_many(events, source=name, ready=ready, cutoff=cutoff)
     return unavailable

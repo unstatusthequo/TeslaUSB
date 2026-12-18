@@ -9,7 +9,7 @@ import sys
 import time
 
 from services.alert_sources import collect
-from services.private_alerts import AlertQueue, Subscription, webhook
+from services.private_alerts import AlertQueue, Subscription, exclusive, webhook
 
 
 SETTINGS = Path('/etc/teslausb/alerts.json')
@@ -45,17 +45,18 @@ def main():
         owner = Subscription(send, quiet=settings.get('quiet_utc'))
         STORAGE.mkdir(mode=0o700, exist_ok=True)
         queue = AlertQueue(STORAGE / 'alerts.db')
-        while _settings() == settings:
-            unavailable = collect(queue)
-            if unavailable:
-                print('Unavailable alert sources', *unavailable, file=sys.stderr)
-            if _settings() != settings:
-                return 0
-            queue.deliver(owner)
-            if not owner.active:
-                print('Alert access changed or denied. Check settings.', file=sys.stderr)
-                return 1
-            time.sleep(30)
+        with exclusive(STORAGE / 'worker.lock'):
+            while _settings() == settings:
+                unavailable = collect(queue)
+                if unavailable:
+                    print('Unavailable alert sources', *unavailable, file=sys.stderr)
+                if _settings() != settings:
+                    return 0
+                queue.deliver(owner)
+                if not owner.active:
+                    print('Alert access changed or denied. Check settings.', file=sys.stderr)
+                    return 1
+                time.sleep(30)
         return 0
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
         print('Alerts stopped. Check private settings and local storage.', file=sys.stderr)

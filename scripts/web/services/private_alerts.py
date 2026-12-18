@@ -1,6 +1,8 @@
 """Opt-in owner alerts. Run collection and delivery outside the web and archive workers."""
 
-from contextlib import closing
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -152,6 +154,14 @@ class Subscription:
         return None
 
 
+@contextmanager
+def exclusive(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 class AlertQueue:
     def __init__(self, path, *, clock=time.time):
         self.path = Path(path).absolute()
@@ -163,13 +173,14 @@ class AlertQueue:
         with closing(self._connect()) as db, db:
             if db.execute("""
                 SELECT 1 FROM sqlite_master
-                WHERE type='table' AND name NOT IN ('alerts', 'identity', 'baselines', 'sentry_history', 'installation')
+                WHERE type='table' AND name NOT IN ('alerts', 'identity', 'baselines', 'sentry_history', 'installation', 'drive_scan')
             """).fetchone():
                 raise ValueError('Use a dedicated alert database')
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, salt BLOB);
                 INSERT OR IGNORE INTO identity VALUES (1, randomblob(32));
                 CREATE TABLE IF NOT EXISTS baselines (source TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS drive_scan (id INTEGER PRIMARY KEY, started INTEGER);
                 CREATE TABLE IF NOT EXISTS sentry_history (
                     source TEXT, id TEXT, PRIMARY KEY(source, id)
                 ) WITHOUT ROWID;
@@ -208,17 +219,27 @@ class AlertQueue:
         with closing(self._connect()) as db, db:
             db.execute('INSERT OR IGNORE INTO baselines VALUES (?)', (source,))
 
-    def _historical_sentry(self, db, source, ready, event, key):
-        if source in ready:
+    def start_drive_scan(self, ready):
+        """Return the original cutoff only when retrying an interrupted initial scan."""
+        with closing(self._connect()) as db, db:
+            row = db.execute('SELECT started FROM drive_scan').fetchone()
+            if row:
+                return row[0]
+            if 'archive' not in ready:
+                db.execute('INSERT OR IGNORE INTO drive_scan VALUES (1,?)', (int(self.clock()),))
+
+    def _record_sentry_history(self, db, source, ready, event, key, cutoff):
+        stamp = event.observed_at
+        if source in ready or (cutoff is not None and stamp is not None and cutoff < stamp <= self.clock()):
             return db.execute("SELECT 1 FROM sentry_history WHERE source IN (?, 'both') AND id=?",
                               (source, key)).fetchone() is not None
-        # A late scan can include a live event. Allow for local time on FAT volumes.
-        old = event.observed_at is not None and event.observed_at < self.started - 14 * 3600
-        scope = 'both' if old or ready.isdisjoint(('sentry', 'archive')) else source
+        # Only a genuinely late scan needs the FAT local-time margin.
+        late = cutoff is None and not ready.isdisjoint(('sentry', 'archive'))
+        scope = source if late and (stamp is None or stamp >= self.started - 14 * 3600) else 'both'
         db.execute('INSERT OR IGNORE INTO sentry_history VALUES (?,?)', (scope, key))
         return True
 
-    def record_many(self, events, *, source=None, ready=frozenset()):
+    def record_many(self, events, *, source=None, ready=frozenset(), cutoff=None):
         baseline = source is not None and source not in ready
         now = int(self.clock())
         keys = []
@@ -227,13 +248,14 @@ class AlertQueue:
                 identity = f'{event.kind}:{event.source}'.encode()
                 key = hmac.new(self._salt, identity, hashlib.sha256).hexdigest()[:32]
                 keys.append(key)
-                if (event.kind == 'sentry' and source
-                        and self._historical_sentry(db, source, ready, event, key)):
-                    continue
-                due = None if baseline and not event.current_at(self.started) else now
-                first = now
-                if event.kind == 'sentry' and event.observed_at is not None:
-                    first = min(now, event.observed_at)
+                due = first = now
+                if event.kind == 'sentry':
+                    if source and self._record_sentry_history(db, source, ready, event, key, cutoff):
+                        continue
+                    if source != 'sentry' and event.observed_at is not None:
+                        first = min(now, event.observed_at)
+                elif baseline and not event.current_at(self.started):
+                    due = None
                 db.execute("""
                     INSERT INTO alerts(id, kind, state, first_seen, due) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET state=excluded.state,
@@ -291,9 +313,7 @@ class AlertQueue:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('Expected a batch of 1 to 100 alerts')
         lock_path = self.path.with_name(self.path.name + '.lock')
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'r+b') as lock, closing(self._connect()) as db:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with exclusive(lock_path), closing(self._connect()) as db:
             now = int(self.clock())
             with db:
                 db.execute('UPDATE alerts SET due=?, delayed=1 WHERE due>?', (now, now + 3600))
