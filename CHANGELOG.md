@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Metered hotspots
+
+- [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Configure a trusted unmetered profile before setup, upgrades or cloud transfers. Unknown connections default to restricted traffic. Settings requires a password and creates a separate profile for each new connection, even if the network name matches a trusted one. Recovery skips open profiles and backs off after failed authentication. Connect rejects duplicate profile names and verifies the selected UUID. Settings keeps the active profile if a switch fails. Interrupted package preparation restores previously running workers once the session service is ready.
+
+### Last recorded position
+
+- [#21](https://github.com/unstatusthequo/TeslaUSB/issues/21) adds an [optional clip position](readme.md#read-the-last-recorded-position) for separately paired clients. The display shows when the clip recorded the position, when the owner observed it and how old it is. Owners can hide private zones, limit retention, pause sharing and purge the cached position.
+
+### Offline incident preservation
+
+- [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](readme.md#preserve-an-incident-offline) before use.
+
+### Portable incident exports
+
+- [#15](https://github.com/unstatusthequo/TeslaUSB/issues/15) adds signed ZIP exports of protected videos, a camera gap report, and an offline checker. Event metadata, location, and telemetry each require a separate flag. Original videos can still contain embedded data.
+
+- [#16](https://github.com/unstatusthequo/TeslaUSB/issues/16) adds an optional [off-device retention command](docs/INCIDENT_RETENTION.md) for signed exports. Preview runs offline. A confirmed upload can create a paid S3 compliance lock. The command checks the exact version, retention and restored bytes before reporting it as immutable.
+
 ### Power loss recovery
 
 - [#42](https://github.com/unstatusthequo/TeslaUSB/issues/42) keeps unreadable cloud tracking data in place, retries interrupted uploads without resetting their counts and includes committed WAL data in migration and clock repair backups. Geodata changes and their schema version commit together.

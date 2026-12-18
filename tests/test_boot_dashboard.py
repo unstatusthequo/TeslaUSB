@@ -26,7 +26,8 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
     import waitress
     import config
     from services import (archive_producer, archive_watchdog, archive_worker, cleanup_service,
-                          cloud_archive_service, file_watcher_service, indexing_worker, mapping_service, media_health,
+                          cloud_archive_service, file_watcher_service, incident_window, indexing_worker,
+                          mapping_service, media_health,
                           pipeline_queue_service, video_service, wal_checkpoint_service)
 
     events = []
@@ -106,6 +107,7 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
     for module, func, name in [
         (pipeline_queue_service, 'recover_stale_claims_pipeline', 'recovery'),
         (media_health, 'start', 'health'),
+        (incident_window, 'run', 'incident'),
         (wal_checkpoint_service, 'start', 'wal'),
         (mapping_service, 'boot_catchup_scan', 'scan'),
         (mapping_service, 'start_daily_stale_scan', 'daily'),

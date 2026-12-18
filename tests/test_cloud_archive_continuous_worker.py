@@ -107,7 +107,7 @@ def _stub_drain_noop(monkeypatch):
 
 @pytest.fixture
 def _stub_wifi_up(monkeypatch):
-    monkeypatch.setattr(svc, '_is_wifi_connected', lambda: True)
+    monkeypatch.setattr(svc, '_upload_allowed', lambda: True)
 
 
 @pytest.fixture
@@ -315,7 +315,7 @@ class TestWifiGate:
         self, monkeypatch, _enable_cloud, _stub_recover,
         _stub_no_les_pending, _stub_no_archive_running,
     ):
-        monkeypatch.setattr(svc, '_is_wifi_connected', lambda: False)
+        monkeypatch.setattr(svc, '_upload_allowed', lambda: False)
 
         drain_calls = []
         monkeypatch.setattr(

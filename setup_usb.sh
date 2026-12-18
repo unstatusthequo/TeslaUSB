@@ -4,6 +4,17 @@ set -euo pipefail
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+POLICY="$SCRIPT_DIR/scripts/web/services/network_policy.py"
+download() {
+  python3 "$POLICY" download "$@"
+}
+
+# Stop only the network phase if the link changes. Never interrupt dpkg.
+install_packages() {
+  download apt-get install --download-only -y "$@" || return 1
+  apt-get install --no-download -y "$@"
+}
+
 # ===== Early memory optimization (critical for Pi Zero/2W) =====
 # Enable swap and free memory BEFORE any package installations
 early_memory_optimization() {
@@ -27,6 +38,8 @@ early_memory_optimization() {
   echo "  Memory optimization complete"
 }
 
+python3 "$POLICY"
+
 # Handle legacy /var/swap file (Raspberry Pi OS creates it as a file;
 # we need it to be a directory for /var/swap/fsck.swap)
 if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
@@ -35,14 +48,13 @@ if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
   mv /var/swap /var/swap.old
 fi
 
-# Run early optimization before any package installs
 early_memory_optimization
 
 # Check if yq is installed (required to read config.yaml)
 if ! command -v yq &> /dev/null; then
   echo "yq is not installed. Installing yq and python3-yaml..."
-  apt-get update -qq
-  apt-get install -y yq python3-yaml
+  download apt-get update -qq
+  install_packages yq python3-yaml
   echo "✓ yq and python3-yaml installed"
 fi
 
@@ -583,6 +595,7 @@ REQUIRED_PACKAGES=(
   python3-av
   python3-pil
   python3-yaml
+  python3-dbus
   python3-protobuf
   python3-cryptography
   protobuf-compiler
@@ -613,7 +626,8 @@ apt_update_safe() {
   local max_attempts=3
   while [ $attempt -le $max_attempts ]; do
     echo "Running apt-get update (attempt $attempt/$max_attempts)..."
-    if apt-get update \
+    python3 "$POLICY" || return 1
+    if download apt-get update \
       -o Acquire::Retries=3 \
       -o Acquire::http::No-Cache=true \
       -o Acquire::Languages=none \
@@ -622,6 +636,7 @@ apt_update_safe() {
       -o Acquire::http::Pipeline-Depth=0; then
       return 0
     fi
+    python3 "$POLICY" || return 1
     echo "apt-get update failed (attempt $attempt). Cleaning lists and retrying..."
     rm -rf /var/lib/apt/lists/*
     attempt=$((attempt + 1))
@@ -634,16 +649,16 @@ apt_update_safe() {
 install_pkg_safe() {
   local pkg="$1"
   echo "Installing $pkg (no-recommends)..."
-  if apt-get install -y --no-install-recommends "$pkg"; then
+  if install_packages --no-install-recommends "$pkg"; then
     return 0
   fi
   echo "Retrying $pkg with default recommends..."
-  apt-get install -y "$pkg"
+  install_packages "$pkg"
 }
 
 enable_install_swap() {
-  INSTALL_SWAP="/var/swap/teslausb_pkg.swap"
-  if swapon --show | grep -q "$INSTALL_SWAP" 2>/dev/null; then
+  local path="/var/swap/teslausb_pkg.swap"
+  if swapon --show | grep -q "$path" 2>/dev/null; then
     echo "Temporary swap already active"
     return
   fi
@@ -654,7 +669,8 @@ enable_install_swap() {
     swapon /var/swap/fsck.swap 2>/dev/null && return
   fi
   # Create temporary 1GB swap
-  mkdir -p /var/swap
+  mkdir -p /var/swap || return 1
+  INSTALL_SWAP=$(mktemp /var/swap/teslausb_pkg.XXXXXX) || return 1
   if fallocate -l 1G "$INSTALL_SWAP" 2>/dev/null || dd if=/dev/zero of="$INSTALL_SWAP" bs=1M count=1024 status=none; then
     chmod 600 "$INSTALL_SWAP"
     mkswap "$INSTALL_SWAP" >/dev/null 2>&1 || { echo "mkswap failed"; return 1; }
@@ -668,32 +684,44 @@ enable_install_swap() {
 
 disable_install_swap() {
   if [ -n "${INSTALL_SWAP-}" ] && [ -f "$INSTALL_SWAP" ]; then
-    swapoff "$INSTALL_SWAP" 2>/dev/null || true
+    if ! swapoff "$INSTALL_SWAP" 2>/dev/null; then
+      local active
+      active=$(swapon --show=NAME --noheadings) || return 1
+      if grep -Fxq "$INSTALL_SWAP" <<< "$active"; then
+        return 1
+      fi
+    fi
     rm -f "$INSTALL_SWAP"
   fi
 }
 
 stop_nonessential_services() {
-  # Stop heavy memory users during package install (keep WiFi up)
-  echo "Stopping memory-intensive services..."
-  systemctl is-active smbd >/dev/null 2>&1 && systemctl stop smbd 2>/dev/null || true
-  systemctl is-active nmbd >/dev/null 2>&1 && systemctl stop nmbd 2>/dev/null || true
-  systemctl is-active cups.service >/dev/null 2>&1 && systemctl stop cups.service 2>/dev/null || true
-  systemctl is-active cups-browsed.service >/dev/null 2>&1 && systemctl stop cups-browsed.service 2>/dev/null || true
-  systemctl is-active ModemManager.service >/dev/null 2>&1 && systemctl stop ModemManager.service 2>/dev/null || true
-  systemctl is-active packagekit.service >/dev/null 2>&1 && systemctl stop packagekit.service 2>/dev/null || true
-  systemctl is-active lightdm.service >/dev/null 2>&1 && systemctl stop lightdm.service 2>/dev/null || true
-  echo "  Stopped active services to free memory"
+  local unit
+  for unit in smbd nmbd cups.service cups-browsed.service ModemManager.service packagekit.service lightdm.service; do
+    if systemctl is-active --quiet "$unit" && systemctl stop "$unit"; then
+      STOPPED_SERVICES+=("$unit")
+    fi
+  done
 }
 
-start_nonessential_services() {
-  echo "Restarting services..."
-  systemctl is-enabled smbd >/dev/null 2>&1 && systemctl start smbd 2>/dev/null || true
-  systemctl is-enabled nmbd >/dev/null 2>&1 && systemctl start nmbd 2>/dev/null || true
-  # Only restart if enabled (don't re-enable lightdm if we just disabled it)
-  systemctl is-enabled lightdm.service >/dev/null 2>&1 && systemctl start lightdm.service 2>/dev/null || true
-  systemctl is-enabled cups.service >/dev/null 2>&1 && systemctl start cups.service 2>/dev/null || true
-  echo "  Services restarted"
+restore_package_services() {
+  local unit
+  disable_install_swap || echo "Could not clean up temporary installation swap" >&2
+  for unit in "${STOPPED_SERVICES[@]}"; do
+    systemctl start "$unit" || echo "Could not restart $unit" >&2
+  done
+  STOPPED_SERVICES=()
+}
+
+restore_interrupted_setup() {
+  local unit
+  restore_package_services
+  # Never start a writer with legacy ordering or replay a one-shot chime.
+  if [ "$SESSION_READY" = yes ] && systemctl is-active --quiet teslausb-session.service; then
+    for unit in "${STOPPED_WRITERS[@]}"; do
+      systemctl start "$unit" || echo "Could not restart $unit" >&2
+    done
+  fi
 }
 
 # ===== Clean up old/unused services from previous installations =====
@@ -798,9 +826,17 @@ cleanup_old_services
 optimize_memory_for_setup
 
 # Legacy units can run the updated scripts before the session unit exists.
+INSTALL_SWAP=""
+STOPPED_SERVICES=()
+STOPPED_WRITERS=()
+SESSION_READY=no
+trap restore_interrupted_setup EXIT
 for unit in chime_scheduler.timer chime_scheduler.service gadget_web.service; do
   if systemctl is-active --quiet "$unit"; then
     systemctl stop "$unit"
+    if [ "$unit" != chime_scheduler.service ]; then
+      STOPPED_WRITERS+=("$unit")
+    fi
   fi
 done
 
@@ -823,6 +859,7 @@ for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler; do
 done
 systemctl daemon-reload
 systemctl enable --now teslausb-session.service
+SESSION_READY=yes
 
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -834,6 +871,7 @@ done
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
 
+  python3 "$POLICY"
   # Prepare for low-memory install
   stop_nonessential_services
   enable_install_swap || { echo "ERROR: Failed to enable swap. Cannot proceed."; exit 1; }
@@ -843,12 +881,14 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
 
   # Install packages one at a time to avoid OOM on low-memory systems
   for pkg in "${MISSING_PACKAGES[@]}"; do
-    install_pkg_safe "$pkg" || echo "Warning: install of $pkg reported an error"
+    if ! install_pkg_safe "$pkg"; then
+      python3 "$POLICY"
+      echo "Warning: install of $pkg reported an error"
+    fi
   done
 
   # Cleanup
-  disable_install_swap
-  start_nonessential_services
+  restore_package_services
 
   # Remove orphaned packages to save disk space
   echo "Removing orphaned packages..."
@@ -858,19 +898,48 @@ else
   echo "All required packages already installed; skipping apt install."
 fi
 
-# Install rclone from official source (distro version is too old for OneDrive)
+install_official_rclone() (
+  local arch staging version name url digest
+  arch=$(dpkg --print-architecture) || return 1
+  case "$arch" in
+    armhf) arch=arm-v7 ;;
+    arm64|amd64) ;;
+    *) return 1 ;;
+  esac
+  staging=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$staging"' EXIT
+  cd "$staging" || return 1
+  version=$(download curl -fsSL https://downloads.rclone.org/version.txt) || return 1
+  version=${version#rclone }
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  dpkg --compare-versions "${version#v}" ge "$RCLONE_MIN_VERSION" || return 1
+  name="rclone-$version-linux-$arch"
+  url="https://downloads.rclone.org/$version"
+  download curl -fsSL "$url/SHA256SUMS" -o checksums || return 1
+  download curl -fsSL "$url/$name.zip" -o package.zip || return 1
+  digest=$(awk -v file="$name.zip" '$2 == file || $2 == "*" file { print $1 }' checksums)
+  [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  printf '%s  package.zip\n' "$digest" | sha256sum --check --status || return 1
+  python3 -m zipfile -t package.zip >/dev/null || return 1
+  python3 -c 'import shutil,sys,zipfile
+with zipfile.ZipFile("package.zip").open(sys.argv[1]) as src, open("rclone", "xb") as dst:
+    shutil.copyfileobj(src, dst)' "$name/rclone" || return 1
+  install -m 755 rclone /usr/local/bin/rclone.new || return 1
+  mv -f /usr/local/bin/rclone.new /usr/local/bin/rclone
+)
+
 RCLONE_MIN_VERSION="1.65.0"
 RCLONE_CURRENT=$(rclone version 2>/dev/null | head -1 | grep -oP 'v\K[0-9.]+' || echo "0.0.0")
 if [ "$(printf '%s\n' "$RCLONE_MIN_VERSION" "$RCLONE_CURRENT" | sort -V | head -1)" != "$RCLONE_MIN_VERSION" ]; then
   echo "Installing rclone from official source (current: v${RCLONE_CURRENT}, need >= v${RCLONE_MIN_VERSION})..."
-  curl -sL https://rclone.org/install.sh | bash 2>/dev/null || {
-    echo "Warning: rclone install from official source failed, falling back to apt"
-    apt-get install -y rclone 2>/dev/null || true
-  }
-  echo "  ✓ rclone $(rclone version 2>/dev/null | head -1 | grep -oP 'v[0-9.]+' || echo 'installed')"
+  if ! install_official_rclone && ! install_packages rclone; then
+    echo "Warning: rclone unavailable. Retry setup on trusted Wi-Fi before using cloud backups." >&2
+  fi
 else
   echo "rclone v${RCLONE_CURRENT} already meets minimum v${RCLONE_MIN_VERSION}"
 fi
+
+trap - EXIT
 
 # Ensure hostapd/dnsmasq don't auto-start outside our controller
 systemctl disable hostapd 2>/dev/null || true

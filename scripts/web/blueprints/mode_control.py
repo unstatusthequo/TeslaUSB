@@ -10,6 +10,7 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from config import GADGET_DIR
 from utils import get_base_context
+from services import network_policy
 from services.mode_service import mode_display
 from services.ap_service import ap_status, ap_force, get_ap_config, update_ap_config
 from services.wifi_service import get_current_wifi_connection, update_wifi_credentials, get_available_networks, get_wifi_status, clear_wifi_status, get_saved_networks, forget_network, reorder_networks, connect_to_network
@@ -649,6 +650,17 @@ def dismiss_wifi_status():
     """Dismiss the WiFi change status alert."""
     clear_wifi_status()
     return {"success": True}
+
+
+@mode_control_bp.get("/api/wifi/policy")
+def wifi_policy():
+    from services.recording_status import monitor
+
+    health = monitor.cached_health()
+    recording = {key: health.get(key) for key in ("state", "age_seconds", "gaps")} if health else None
+    response = jsonify(**network_policy.status(), recording=recording)
+    response.cache_control.no_store = True
+    return response
 
 
 @mode_control_bp.route("/api/wifi/saved")

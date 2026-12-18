@@ -8,8 +8,6 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from utils import parse_session_from_filename
-
 _DOMAIN = b'TeslaUSB incident v2\x00'
 CLOCK = dict(source='CLOCK_REALTIME', zone='UTC', synchronized='unknown', uncertainty_ns=None)
 
@@ -28,12 +26,12 @@ def public(seed: bytes) -> str:
     return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
 
 
-def sign(body: dict, seed: bytes) -> dict:
+def sign(body: dict, seed: bytes, *, domain: bytes = _DOMAIN) -> dict:
     key = Ed25519PrivateKey.from_private_bytes(seed)
-    return dict(body=body, signature=key.sign(_DOMAIN + encode(body)).hex())
+    return dict(body=body, signature=key.sign(domain + encode(body)).hex())
 
 
-def authenticate(raw: bytes, public_key: str) -> dict:
+def authenticate(raw: bytes, public_key: str, *, domain: bytes = _DOMAIN) -> dict:
     try:
         envelope = json.loads(raw)
         if not isinstance(envelope, dict) or envelope.keys() != {'body', 'signature'}:
@@ -46,7 +44,7 @@ def authenticate(raw: bytes, public_key: str) -> dict:
         if not re.fullmatch('[0-9a-f]{64}', public_key) or not re.fullmatch('[0-9a-f]{128}', signature):
             raise ValueError
         key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key))
-        key.verify(bytes.fromhex(signature), _DOMAIN + encode(body))
+        key.verify(bytes.fromhex(signature), domain + encode(body))
         return body
     except (InvalidSignature, ValueError, TypeError, RecursionError):
         raise ValueError('invalid signed incident record') from None
@@ -57,6 +55,8 @@ def digest(envelope: dict) -> str:
 
 
 def source(name: str, angles) -> dict:
+    from utils import parse_session_from_filename
+
     path = PurePosixPath(name)
     info = parse_session_from_filename(path.name)
     angle = info['camera'] if info else path.stem

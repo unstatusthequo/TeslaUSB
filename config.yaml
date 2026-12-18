@@ -256,6 +256,13 @@ archive:
   # button on the Storage & Retention card still cleans up already-archived
   # stationary RecentClips from before this default was in effect.
 
+# Local incident requests. Match the timezone to the camera filenames.
+incident:
+  before_seconds: 120
+  after_seconds: 60
+  timezone: UTC
+  expected_cameras: [front, back, left_repeater, right_repeater]
+
 # ============================================================================
 # Archive Queue Configuration (issue #76)
 # ============================================================================

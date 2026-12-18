@@ -438,6 +438,14 @@ def test_boot_policy_survives_interrupted_config_update(tmp_path, monkeypatch, p
     assert boot_settings() == 'false test.img'
 
 
+@pytest.mark.parametrize("state", ["home", "phone", "offline", "auth-failed"])
+def test_no_network_dependency_before_usb_bind(present, tmp_path, state):
+    for probe in ("nmcli", "iw", "ip", "ping"):
+        command(tmp_path / probe, f'echo {state} >> "$TRACE"; exit 1')
+    trace, _ = present("--boot", previous="orderly")
+    assert trace == ["bind"]
+
+
 def test_boot_does_not_depend_on_second_interpreter(present, tmp_path):
     session = tmp_path / 'scripts/web/helpers/session.py'
     session.write_text("""
