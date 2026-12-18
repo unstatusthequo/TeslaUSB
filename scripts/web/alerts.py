@@ -49,6 +49,8 @@ def main():
             unavailable = collect(queue)
             if unavailable:
                 print('Unavailable alert sources', *unavailable, file=sys.stderr)
+            if _settings() != settings:
+                return 0
             queue.deliver(owner)
             if not owner.active:
                 print('Alert access changed or denied. Check settings.', file=sys.stderr)

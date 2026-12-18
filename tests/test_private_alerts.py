@@ -50,7 +50,8 @@ def capture():
     return Subscription(send), messages
 
 
-def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
+@pytest.mark.parametrize('mount_first', [True, False])
+def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch, mount_first):
     import config
     from services import alert_sources, file_safety, incident_vault, recording_status
 
@@ -94,6 +95,12 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     sub, messages = capture()
     assert not alert_sources.collect(queue)
     assert [e.source for e in alert_sources._archive() if e.kind == 'sentry'] == ['park']
+    mount = tmp_path / 'mount/part1-ro'
+    monkeypatch.setattr('os.path.ismount', lambda p: p == mount)
+    (mount / 'TeslaCam/SentryClips/new').mkdir(parents=True)
+    if mount_first:
+        assert not alert_sources.collect(queue)
+        queue = AlertQueue(queue.path, clock=clock)
     with closing(sqlite3.connect(local)) as db, db:
         db.execute("INSERT INTO archive_queue VALUES('/SentryClips/new/file.mp4','dead_letter','2020-01-01')")
     with closing(sqlite3.connect(cloud)) as db, db:
@@ -363,7 +370,10 @@ def test_recipient_change_during_delivery(tmp_path, monkeypatch, clock):
     monkeypatch.setattr(alerts, 'collect', collect)
     send = Mock()
     monkeypatch.setattr(alerts, 'webhook', lambda url: send)
-    assert alerts.main() == 1
+    reserve = Mock()
+    monkeypatch.setattr(network, 'reserve_upload', reserve)
+    assert alerts.main() == 0
+    reserve.assert_not_called()
     send.assert_not_called()
 
 
@@ -389,7 +399,7 @@ def test_source_writes_can_finish_during_send(tmp_path, clock, monkeypatch):
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     queue.record_many(alert_sources._incidents())
     assert queue.deliver(Subscription(send)) == 0
-    assert list(alert_sources._incidents()) == [Event('incident', '1:10', 'collecting')]
+    assert list(alert_sources._incidents()) == [Event('incident', '1:10', 'collecting', 10)]
 
 
 def test_outbox_does_not_adopt_another_database(tmp_path, clock):
@@ -509,19 +519,28 @@ def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, 
     assert messages == [dict(id=key, kind='incident', state='partial', delayed=True)]
 
 
-def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch):
+@pytest.fixture
+def incident_root(tmp_path, monkeypatch):
     import config
-    from services import alert_sources, file_safety, incident_vault, recording_status
+    from services import file_safety, incident_vault, recording_status
 
     monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
     monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
     monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
     monkeypatch.setattr(config, 'MAPPING_DB_PATH', str(tmp_path / 'absent'))
     monkeypatch.setattr(config, 'CLOUD_ARCHIVE_DB_PATH', str(tmp_path / 'none'))
-    monkeypatch.setattr(recording_status.monitor, 'snapshot',
-                        lambda: dict(state='active', observation_age_seconds=1))
+    monkeypatch.setattr(recording_status.monitor, 'snapshot', lambda: None)
     root = file_safety.incident_requests()
     root.mkdir(mode=0o700)
+    return root
+
+
+def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch, incident_root):
+    from services import alert_sources, recording_status
+
+    root = incident_root
+    monkeypatch.setattr(recording_status.monitor, 'snapshot',
+                        lambda: dict(state='active', observation_age_seconds=1))
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     with closing(sqlite3.connect(root / 'requests.db', isolation_level=None)) as db:
@@ -536,3 +555,32 @@ def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch):
             assert alert_sources.collect(queue) == ['recording']
             assert queue.deliver(sub) == 1
     assert messages[0]['id'] != messages[1]['id']
+
+
+def test_clock_rollback(tmp_path, clock):
+    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+    key = queue.record(Event('sentry', 'park', 'detected'))
+    assert queue.deliver(Subscription(Mock(return_value=500))) == 0
+    clock.return_value -= 86400
+    sub, messages = capture()
+    assert queue.deliver(sub) == 1
+    assert messages[0]['id'] == key and messages[0]['delayed']
+
+
+def test_late_incident_database(tmp_path, clock, incident_root):
+    from services import alert_sources
+
+    root = incident_root
+    path = tmp_path / 'alerts.db'
+    alert_sources.collect(AlertQueue(path, clock=clock))
+    with closing(sqlite3.connect(root / 'requests.db')) as db, db:
+        db.execute('CREATE TABLE requests(id INTEGER PRIMARY KEY, start INTEGER, state TEXT)')
+        db.executemany("INSERT INTO requests(start,state) VALUES(?, 'failed')",
+                       [(clock() - 86400,), (clock() + 25,)])
+    clock.return_value += 30
+    sub, messages = capture()
+    for _ in range(2):
+        queue = AlertQueue(path, clock=clock)
+        alert_sources.collect(queue)
+        queue.deliver(sub)
+    assert [(m['kind'], m['state']) for m in messages] == [('incident', 'failed')]

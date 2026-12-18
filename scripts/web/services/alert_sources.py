@@ -32,7 +32,7 @@ def _incidents():
         if type(key) is not int or type(start) is not int:
             continue
         try:
-            yield Event('incident', f'{key}:{start}', state)
+            yield Event('incident', f'{key}:{start}', state, start)
         except ValueError:
             continue
 
@@ -104,5 +104,5 @@ def collect(queue):
                 if baseline:
                     queue.finish_baseline(name)
                 break
-            queue.record_many(events, baseline=baseline)
+            queue.record_many(events, baseline=baseline, source=name)
     return unavailable

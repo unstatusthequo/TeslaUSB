@@ -40,6 +40,11 @@ class Event:
         if not self.source or self.state not in _STATES.get(self.kind, ()):
             raise ValueError('Invalid alert event')
 
+    def current_at(self, started):
+        return self.kind == 'recording' or (self.kind == 'incident' and (
+            self.state in ('received', 'collecting') or
+            self.observed_at is not None and self.observed_at >= started))
+
 
 def webhook(url):
     """Build a sender for a private HTTPS receiver that deduplicates by key."""
@@ -158,19 +163,24 @@ class AlertQueue:
         with closing(self._connect()) as db, db:
             if db.execute("""
                 SELECT 1 FROM sqlite_master
-                WHERE type='table' AND name NOT IN ('alerts', 'identity', 'baselines')
+                WHERE type='table' AND name NOT IN ('alerts', 'identity', 'baselines', 'sentry_history', 'installation')
             """).fetchone():
                 raise ValueError('Use a dedicated alert database')
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, salt BLOB);
                 INSERT OR IGNORE INTO identity VALUES (1, randomblob(32));
                 CREATE TABLE IF NOT EXISTS baselines (source TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS sentry_history (
+                    source TEXT, id TEXT, PRIMARY KEY(source, id)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS alerts (
                     id TEXT PRIMARY KEY, kind TEXT, state TEXT, first_seen INTEGER,
                     due INTEGER, attempts INTEGER DEFAULT 0, delayed INTEGER DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS pending ON alerts(due) WHERE due IS NOT NULL;
             """)
+            db.execute('CREATE TABLE IF NOT EXISTS installation AS SELECT ? AS started', (int(clock()),))
+            self.started = db.execute('SELECT started FROM installation').fetchone()[0]
             self._salt = db.execute('SELECT salt FROM identity WHERE id=1').fetchone()[0]
 
     def _connect(self):
@@ -198,16 +208,25 @@ class AlertQueue:
         with closing(self._connect()) as db, db:
             db.execute('INSERT OR IGNORE INTO baselines VALUES (?)', (source,))
 
-    def record_many(self, events, *, baseline=False):
+    def record_many(self, events, *, baseline=False, source=None):
         now = int(self.clock())
         keys = []
         with closing(self._connect()) as db, db:
             for event in events:
-                source = f'{event.kind}:{event.source}'.encode()
-                key = hmac.new(self._salt, source, hashlib.sha256).hexdigest()[:32]
-                current = event.kind == 'recording' or event.state in ('received', 'collecting')
-                due = None if baseline and not current else now
-                first = min(now, event.observed_at) if event.observed_at is not None else now
+                identity = f'{event.kind}:{event.source}'.encode()
+                key = hmac.new(self._salt, identity, hashlib.sha256).hexdigest()[:32]
+                keys.append(key)
+                if event.kind == 'sentry' and source:
+                    if baseline:
+                        db.execute('INSERT OR IGNORE INTO sentry_history VALUES (?,?)', (source, key))
+                        continue
+                    if db.execute('SELECT 1 FROM sentry_history WHERE source=? AND id=?',
+                                  (source, key)).fetchone():
+                        continue
+                due = None if baseline and not event.current_at(self.started) else now
+                first = now
+                if event.kind == 'sentry' and event.observed_at is not None:
+                    first = min(now, event.observed_at)
                 db.execute("""
                     INSERT INTO alerts(id, kind, state, first_seen, due) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET state=excluded.state,
@@ -215,7 +234,6 @@ class AlertQueue:
                     WHERE alerts.due IS NOT NULL AND
                         (alerts.state != excluded.state OR alerts.first_seen > excluded.first_seen)
                 """, (key, event.kind, event.state, first, due))
-                keys.append(key)
         return keys
 
     def _attempt(self, db, subscription, key):
@@ -269,9 +287,12 @@ class AlertQueue:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'r+b') as lock, closing(self._connect()) as db:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = int(self.clock())
+            with db:
+                db.execute('UPDATE alerts SET due=?, delayed=1 WHERE due>?', (now, now + 3600))
             keys = db.execute("""
                 SELECT id FROM alerts WHERE due <= ? ORDER BY due, rowid LIMIT ?
-            """, (int(self.clock()), limit)).fetchall()
+            """, (now, limit)).fetchall()
             sent = 0
             for key, in keys:
                 accepted = self._attempt(db, subscription, key)
