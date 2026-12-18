@@ -1,7 +1,7 @@
 import json
 import sqlite3
-from contextlib import closing, nullcontext
-from unittest.mock import Mock
+from contextlib import closing
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -14,6 +14,11 @@ def clock(monkeypatch, tmp_path):
     monkeypatch.setattr(network, 'LEDGER', tmp_path / 'usage.sqlite')
     monkeypatch.setattr(network, 'current', lambda: network.Link('unmetered'))
     return Mock(return_value=1704067200)
+
+
+@pytest.fixture
+def queue(tmp_path, clock):
+    return AlertQueue(tmp_path / 'alerts.db', clock=clock)
 
 
 def test_restart_after_lost_ack(tmp_path, clock):
@@ -185,8 +190,7 @@ def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypa
     assert not (tmp_path / 'cloud.db').exists()
 
 
-def test_burst_offline_quiet_then_budget(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_burst_offline_quiet_then_budget(queue, clock, monkeypatch):
     sub, messages = capture()
     keys = queue.record_many([Event('incident', str(i), 'received') for i in range(19)])
     for kind in ('offline', 'restricted'):
@@ -207,8 +211,7 @@ def test_burst_offline_quiet_then_budget(tmp_path, clock, monkeypatch):
     assert all(m['delayed'] for m in messages)
 
 
-def test_network_change_at_reservation(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_network_change_at_reservation(queue, monkeypatch):
     queue.record(Event('incident', '1', 'protected'))
     sub, messages = capture()
     monkeypatch.setattr(network, 'current', Mock(side_effect=[
@@ -218,8 +221,7 @@ def test_network_change_at_reservation(tmp_path, clock, monkeypatch):
 
 
 @pytest.mark.parametrize('code', [301, 401, 403, 429, 500])
-def test_failure_is_not_success_and_spends_budget(code, tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_failure_is_not_success_and_spends_budget(queue, code, clock, monkeypatch):
     key = queue.record(Event('archive', 'file', 'failed'))
     monkeypatch.setattr(network, 'current', lambda: network.Link('metered', 'test', 1024))
     send = Mock(return_value=code)
@@ -235,8 +237,7 @@ def test_failure_is_not_success_and_spends_budget(code, tmp_path, clock, monkeyp
 
 
 @pytest.mark.parametrize('location,thumbnail', [(True, None), (False, b'image'), (True, b'image')])
-def test_private_links_and_revocation(tmp_path, clock, location, thumbnail):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_private_links_and_revocation(queue, location, thumbnail):
     key = queue.record(Event('sentry', 'park', 'detected'))
     sub, messages = capture()
     grant = dict(position=(10, 20), private_zones=[(35, 40, 200)], ttl_seconds=60)
@@ -268,8 +269,7 @@ def test_hidden_position_withholds_all_details(position):
     assert sub.resolve(link, token) is None
 
 
-def test_expiry_and_revocation_during_admission(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_expiry_and_revocation_during_admission(queue, clock, monkeypatch):
     key = queue.record(Event('sentry', 'park', 'detected'))
     send = Mock(return_value=200)
     sub = Subscription(send, clock=clock)
@@ -306,7 +306,15 @@ def test_foreground_command(tmp_path, monkeypatch, capsys, clock):
     storage = tmp_path / 'state'
     monkeypatch.setattr(alerts, 'SETTINGS', settings)
     monkeypatch.setattr(alerts, 'STORAGE', storage)
-    monkeypatch.setattr(alerts, 'collect', lambda q: q.record(Event('incident', '1', 'received')) and [])
+
+    def collect(q):
+        with monkeypatch.context() as patch:
+            patch.setattr(alerts, 'collect', lambda _: pytest.fail('second worker collected'))
+            assert alerts.main() == 1
+        q.record(Event('incident', '1', 'received'))
+        return []
+
+    monkeypatch.setattr(alerts, 'collect', collect)
     sender = Mock(return_value=403)
     monkeypatch.setattr(alerts, 'webhook', lambda url: sender)
     assert alerts.main() == 0
@@ -321,8 +329,7 @@ def test_foreground_command(tmp_path, monkeypatch, capsys, clock):
     assert 'example.invalid' not in str(capsys.readouterr())
 
 
-def test_late_quiet_hours_and_competing_worker(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_late_quiet_hours_and_competing_worker(queue, clock, monkeypatch):
     queue.record(Event('recording', 'stamp', 'gap'))
     clock.return_value += 3599
     send = Mock(return_value=204)
@@ -362,8 +369,7 @@ def test_interrupt_between_acceptance_and_local_commit(tmp_path, clock):
     assert messages == [dict(id=key, kind='incident', state='collecting', delayed=True)]
 
 
-def test_untrusted_payload_never_reaches_receiver(tmp_path, clock):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_untrusted_payload_never_reaches_receiver(queue):
     with pytest.raises(ValueError):
         queue.record(Event('incident', 'request', 'private exception'))
     sub, messages = capture()
@@ -395,7 +401,7 @@ def test_recipient_change_during_delivery(tmp_path, monkeypatch, clock):
     send.assert_not_called()
 
 
-def test_source_writes_can_finish_during_send(tmp_path, clock, sources):
+def test_source_writes_can_finish_during_send(queue, sources):
     path = sources / 'requests.db'
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""
@@ -408,7 +414,6 @@ def test_source_writes_can_finish_during_send(tmp_path, clock, sources):
             db.execute("UPDATE requests SET state='collecting'")
         return 500
 
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     queue.record_many(alert_sources._incidents())
     assert queue.deliver(Subscription(send)) == 0
     assert list(alert_sources._incidents()) == [Event('incident', '1:10', 'collecting', 10)]
@@ -425,8 +430,7 @@ def test_outbox_does_not_adopt_another_database(tmp_path, clock):
     assert path.read_bytes() == before
 
 
-def test_outbox_full_aborts_before_network(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_outbox_full_aborts_before_network(queue, tmp_path, clock, monkeypatch):
     queue.record(Event('incident', '1', 'partial'))
     original = queue._connect
 
@@ -444,8 +448,7 @@ def test_outbox_full_aborts_before_network(tmp_path, clock, monkeypatch):
     assert messages[0]['state'] == 'partial'
 
 
-def test_grants_release_expired_media_without_link_access(tmp_path, clock):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_grants_release_expired_media_without_link_access(queue, clock):
     owner = Subscription(Mock(), clock=clock)
     grant = dict(position=(1, 2), private_zones=[], ttl_seconds=1)
     for i in range(100):
@@ -461,7 +464,7 @@ def test_grants_release_expired_media_without_link_access(tmp_path, clock):
     assert owner.links('a') == owner.links('b') == {}
 
 
-def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monkeypatch, sources):
+def test_history_paged_and_source_unlocked_between_batches(queue, tmp_path, clock, monkeypatch, sources):
     history = tmp_path / 'mapping.db'
     with closing(sqlite3.connect(history)) as db, db:
         db.execute('CREATE TABLE archive_queue(source_path TEXT, status TEXT, enqueued_at TEXT)')
@@ -469,7 +472,6 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
                        [(f'/SentryClips/park{i}/front.mp4',) for i in range(3000)])
         db.execute("INSERT INTO archive_queue VALUES('/SentryClips/last/file.mp4','copied',NULL)")
 
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     record = queue.record_many
     batches = []
 
@@ -492,8 +494,7 @@ def test_history_paged_and_source_unlocked_between_batches(tmp_path, clock, monk
     assert messages[0]['kind'] == 'sentry'
 
 
-def test_later_alert_uses_latest_state_after_earlier_send(tmp_path, clock):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_later_alert_uses_latest_state_after_earlier_send(queue):
     first = queue.record(Event('sentry', 'first', 'detected'))
     later = queue.record(Event('incident', 'later', 'received'))
     messages = []
@@ -510,8 +511,7 @@ def test_later_alert_uses_latest_state_after_earlier_send(tmp_path, clock):
     assert queue.deliver(receiver) == 0
 
 
-def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, monkeypatch):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_update_during_budget_reservation_defers_stale_payload(queue, monkeypatch):
     key = queue.record(Event('incident', 'later', 'collecting'))
     sub, messages = capture()
     with monkeypatch.context() as patch:
@@ -523,10 +523,9 @@ def test_update_during_budget_reservation_defers_stale_payload(tmp_path, clock, 
     assert messages == [dict(id=key, kind='incident', state='partial', delayed=True)]
 
 
-def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch, sources):
+def test_bad_source_and_reused_request_id(queue, monkeypatch, sources):
     monkeypatch.setattr(recording_status.monitor, 'snapshot',
                         lambda: dict(state='active', observation_age_seconds=1))
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     with closing(sqlite3.connect(sources / 'requests.db', isolation_level=None)) as db:
         db.executescript("""
@@ -542,8 +541,7 @@ def test_bad_source_and_reused_request_id(tmp_path, clock, monkeypatch, sources)
     assert messages[0]['id'] != messages[1]['id']
 
 
-def test_clock_rollback(tmp_path, clock):
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
+def test_clock_rollback(queue, clock):
     key = queue.record(Event('sentry', 'park', 'detected'))
     assert queue.deliver(Subscription(Mock(return_value=500))) == 0
     clock.return_value -= 86400
@@ -570,11 +568,10 @@ def test_late_incident_database(tmp_path, clock, sources):
 
 @pytest.mark.parametrize('reopen', [False, True])
 @pytest.mark.parametrize('failure', ['stat', 'is_dir'])
-def test_interrupted_drive_scan(tmp_path, clock, monkeypatch, sources, reopen, failure):
+def test_interrupted_drive_scan(queue, clock, monkeypatch, sources, reopen, failure):
     monkeypatch.setattr('os.path.ismount', lambda p: True)
     archive = []
     monkeypatch.setattr(alert_sources, '_archive', lambda: iter(archive))
-    queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
 
     def poll():
@@ -586,8 +583,11 @@ def test_interrupted_drive_scan(tmp_path, clock, monkeypatch, sources, reopen, f
     entry.name = 'old'
     getattr(entry, failure).side_effect = FileNotFoundError
     with monkeypatch.context() as patch:
-        patch.setattr('os.scandir', lambda p: nullcontext(iter([entry])))
+        scan = MagicMock()
+        scan.__iter__.return_value = [entry]
+        patch.setattr('os.scandir', lambda p: scan)
         assert poll() == 0
+        getattr(entry, failure).assert_called_once()
     old = Event('sentry', 'old', 'detected', clock() - 7200)
     new = Event('sentry', 'new', 'detected', clock() + 20)
     clock.return_value += 30
