@@ -44,7 +44,13 @@ def _sentry():
         raise FileNotFoundError(mount)
     if directory.parent.is_symlink() or directory.is_symlink():
         raise OSError('Unexpected Sentry directory link')
-    with os.scandir(directory) as entries:
+    try:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
+        if not os.path.ismount(mount):
+            raise
+        return
+    with entries:
         for item in entries:
             if item.is_dir(follow_symlinks=False):
                 yield Event('sentry', item.name, 'detected', int(item.stat().st_mtime))
@@ -88,7 +94,8 @@ def collect(queue):
             try:
                 events = list(islice(source, _BATCH))
             except FileNotFoundError:
-                # Optional sources may appear later. Leave their first poll pending.
+                if not baseline:
+                    unavailable.append(name)
                 break
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 unavailable.append(name)

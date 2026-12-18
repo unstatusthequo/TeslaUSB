@@ -36,7 +36,7 @@ The panel compares up to four timestamps from the last five minutes by file modi
 
 ## Receive private alerts
 
-[Run the optional alert command](docs/operator/ALERTS.md) to send Sentry detections, incident status, confirmed camera gaps and terminal archive failures to your own HTTPS receiver. Alerts are off by default. Each source starts with its first successful poll. Only open incidents and confirmed recording gaps alert on that poll. The command sends an opaque ID, the observed state, the type of event and a delay flag. Delivery runs separately from recording and preservation. Keep checking the original clips and incident status when an alert needs attention.
+[Run the optional alert command](docs/operator/ALERTS.md) to send Sentry detections, incident status, confirmed camera gaps and terminal archive failures to your own HTTPS receiver. Alerts are off by default. Each source skips history on its first successful poll except open incidents and confirmed gaps. A mounted drive can alert on its first Sentry folder. The command sends an opaque ID, the observed state, the type of event and a delay flag. Delivery runs separately from recording and preservation. Keep checking the original clips and incident status when an alert needs attention.
 
 ## Read status from a local client
 

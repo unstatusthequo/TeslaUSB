@@ -111,6 +111,9 @@ def test_poll_and_refresh_before_delivery(tmp_path, clock, monkeypatch):
     assert not alert_sources.collect(queue)
     assert queue.deliver(sub) == 0
 
+    local.unlink()
+    assert alert_sources.collect(queue) == ['archive']
+
 
 @pytest.mark.parametrize('state,age', [('sleeping', 0), ('stale', 0), ('inaccessible', 0),
                                        ('active', 151), ('active', None)])
@@ -123,7 +126,8 @@ def test_no_unconfirmed_gaps(state, age, monkeypatch):
     assert list(alert_sources._recording()) == []
 
 
-def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypatch):
+@pytest.mark.parametrize('fresh', [True, False])
+def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypatch, fresh):
     import config
     from services import alert_sources, file_safety, recording_status
 
@@ -136,17 +140,22 @@ def test_sentry_without_archive_and_unavailable_source(tmp_path, clock, monkeypa
     assert not alert_sources.collect(AlertQueue(tmp_path / 'alerts.db', clock=clock))
     monkeypatch.setattr('os.path.ismount', lambda p: p == tmp_path / 'part1-ro')
     directory = tmp_path / 'part1-ro/TeslaCam/SentryClips'
-    (directory / 'park').mkdir(parents=True)
-    (directory / 'link').symlink_to(directory / 'park')
+    directory.parent.mkdir(parents=True)
+    if not fresh:
+        (directory / 'park').mkdir(parents=True)
+        (directory / 'link').symlink_to(directory / 'park')
     (tmp_path / 'broken').write_bytes(b'invalid')
     queue = AlertQueue(tmp_path / 'alerts.db', clock=clock)
     sub, messages = capture()
     assert alert_sources.collect(queue) == ['archive']
     assert queue.deliver(sub) == 0
-    (directory / 'new').mkdir()
+    (directory / 'new').mkdir(parents=True)
     assert alert_sources.collect(queue) == ['archive']
     assert queue.deliver(sub) == 1
     assert messages[0]['kind'] == 'sentry'
+    monkeypatch.setattr('os.path.ismount', lambda p: False)
+    assert alert_sources.collect(queue) == ['sentry', 'archive']
+    assert queue.deliver(sub) == 0
     assert (tmp_path / 'broken').read_bytes() == b'invalid'
     assert not (tmp_path / 'absent').exists()
 

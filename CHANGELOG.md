@@ -4,7 +4,7 @@
 
 ### Private alerts
 
-- [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [optional owner alerts](docs/operator/ALERTS.md) for Sentry events, incident requests, recording gaps and archive failures. The foreground command skips historical alerts even when a source appears late. It queues text alerts across restarts and respects quiet hours and metered limits. A trusted Python client can request separate, revocable access to event details.
+- [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [optional owner alerts](docs/operator/ALERTS.md) for Sentry events, incident requests, recording gaps and archive failures. The command skips history when a source appears late, alerts on the first Sentry folder on an empty mounted drive and reports lost sources. It queues text alerts across restarts and respects quiet hours and metered limits. A trusted Python client can request separate, revocable access to event details.
 
 ### Offline trip search
 
