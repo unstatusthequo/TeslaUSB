@@ -63,6 +63,36 @@ Publish a new pair of samples together as soon as they are available. Polls read
 | `queue` | Pending local archive files and bytes, including jobs in progress or under review. |
 | `storage` | Free archive bytes and estimated seconds of recording headroom. |
 
+## Read the last recorded position
+
+**This is a historical clip location.** A parked car can move after the last recording. Check the recorded time and age before using the coordinates. Location sharing starts off and resets to off on restart.
+
+Use the same trusted `StatusService` owner and client as above. The owner supplies an existing `SeiSidecar` from `services.sei_parser` for the latest clip, or `None` when telemetry is unavailable. The example uses a synthetic private zone. Replace it with your own zones before enabling access. Each tuple holds latitude and longitude in degrees and a radius in meters.
+
+```python
+owner.position.enable(retention_seconds=3600, private_zones=[(10.0, 20.0, 250)])
+handle, token = owner.pair(scope='location', ttl_seconds=900)
+owner.position.publish(sidecar)
+response = client.get('/v1/position', headers={
+    'Authorization': f'Bearer {token}',
+    'Accept': 'text/plain',
+})
+print(response.text if response.status_code == 200 else 'Position unavailable')
+owner.revoke(handle)
+```
+
+Only a `location` grant can read `GET /v1/position`. Local clients use the same check as remote clients. Keep the owner, token and display private. The service opens no listener, sends no alerts and makes no map requests. Status responses never include a position.
+
+Omit `Accept` for JSON. The source is `clip_sei` and `live` is always false. `recorded_at` uses the MP4 creation time in UTC plus the latest GPS frame offset. Offsets outside 0 to 60 seconds invalidate the sample. `observed_at` is when the owner first supplied that fix. `age_seconds` counts from recording. At five minutes the state changes from `recorded` to `stale`. Polling and replaying a clip cannot refresh it.
+
+The owner keeps one position in memory for 1 to 86,400 seconds from recording. The service uses a conservative [WGS 84](https://earth-info.nga.mil/?action=wgs84&dir=wgs84) distance bound and adds one meter for rounding. It hides fixes inside the zone and may hide some just outside it. Choose a radius that also accounts for GPS error. Missing GPS, unusable times, a clock rollback, private locations and expired positions all give a paired reader the same HTTP 503 response as disabled sharing. Discard any previous display on failure. Responses use `Cache-Control: no-store`.
+
+- Call `owner.position.pause()` to clear the position and stop accepting samples. Call `owner.position.resume()` to accept only fixes recorded after resuming.
+- Call `owner.position.purge()` to clear the position and reject earlier fixes while keeping the sharing settings.
+- Call `owner.position.disable()` to clear the position and zones. Supply all zones again when enabling. Each `enable()` replaces the policy and clears the position. Revoke each client grant separately with `owner.revoke(handle)`.
+
+These controls cover the shared position only. Original clips, sidecars, the map index and copies already received by clients remain unchanged.
+
 ## Check storage health
 
 Open **Settings** > **Storage Health**. The panel takes a snapshot when you open it. Select **Refresh** to check again. The heading shows your browser's local time. Ages describe the observations at refresh. Check **Recording Status** for individual camera gaps and **Storage forecast** for recording headroom and archive delays.
@@ -334,6 +364,10 @@ Replace `incident.zip` with the copied filename. Before opening the ZIP, require
 The checker reads the ZIP without extracting files. It authenticates the exact ZIP bytes, then checks the member list, lengths, and SHA-256 hashes against `manifest.json`. Numbered files in `originals/` map to source names through `items[].member`. A changed signature, file, or inventory fails verification. Repacking the ZIP also invalidates it. A valid signature establishes what the key holder packaged. It cannot prove vehicle identity, capture time, fault, or legal admissibility.
 
 **After an interruption**, run `status` and compare the history with your saved checkpoint. If the head is unchanged, retry the same command. Linux discards the unnamed partial file. If the ZIP reached disk before its receipt, the retry verifies the existing package and records it only if it matches. If the head changed, check the latest numbered export receipt and digest before updating your checkpoint. Investigate unexplained differences. If an unrelated file blocks the export, preserve it separately before retrying. Each successful export with a new head creates a separate ZIP. Completed ZIPs remain after vault release and use space until you remove them. Verify your off-device copy first.
+
+### Keep an optional off-device copy
+
+On a trusted computer, [preview write-once retention and recover a signed ZIP](docs/INCIDENT_RETENTION.md). Preview runs offline. Confirming can create a paid Amazon S3 compliance lock that even the account owner cannot shorten. Save the exact version ID outside the Pi. Only a verified restore with matching retention evidence earns `immutable`. Local protection and ordinary cloud uploads carry no such guarantee.
 
 ### Incident record format
 
