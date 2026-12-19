@@ -134,7 +134,11 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   # Unbind UDC FIRST - this disconnects the gadget from USB before touching mounts
   if [ -f "$CONFIGFS_GADGET/UDC" ]; then
     echo "  Unbinding UDC..."
+    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" cancel >/dev/null ||
+      echo "WARNING: USB stability timer was not cancelled." >&2
     echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
+    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
+      echo "WARNING: USB activation was not invalidated after unbind." >&2
     # Brief settle time (reduced from 2s - unbind is synchronous)
     sleep 0.5
   fi
@@ -220,9 +224,13 @@ elif lsmod | grep -q '^g_mass_storage'; then
       if [ -e "$udc" ]; then
         UDC_NAME=$(basename "$udc")
         echo "  Unbinding UDC: $UDC_NAME"
+        python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" cancel >/dev/null ||
+          echo "WARNING: USB stability timer was not cancelled." >&2
         echo "" | sudo tee /sys/kernel/config/usb_gadget/*/UDC 2>/dev/null || true
       fi
     done
+    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
+      echo "WARNING: USB activation was not invalidated after unbind." >&2
     sleep 1
   fi
 

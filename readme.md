@@ -501,7 +501,7 @@ Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings 
 | `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
 | `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
 
-**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules, and the watchdog, and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
+**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules and [legacy watchdog settings](#check-the-hardware-watchdog), and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
 
 ```bash
 cd ~/TeslaUSB
@@ -563,16 +563,34 @@ The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explic
 
 If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 
-After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
+After a successful USB start, TeslaUSB records an activation and schedules `stable N && commit N` 95 seconds later. `stable` writes the primary record. That write, its directory sync, and exit 0 must finish strictly before 150 seconds of boot clock. `commit` then writes `boot_commit` only if `stable` exited 0 and boot time is still before 150 seconds. The marker records `observed_boot_s`. The marker's own directory sync may finish at or after 150 seconds. The next boot resolves the boot only when the marker matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing or lost marker leaves recovery in place. Revert unlinks the marker only. These tests do not prove SD-card durability after power loss. Unlinking the marker before its directory sync can let the marker reappear after power loss. Recording need not wait for the timer. A USB loss or rebind starts a new activation. A shorter power cycle can still count as an interrupted start. This signal checks the USB controller binding. It does not check that the LUN is writable or that the vehicle recorded a clip. The ten-minute timer is a fallback recovery release, not primary success. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together. A helper-only upgrade leaves the old units calling `stable` with no generation. That bare call does not release recovery before 600 seconds. After 600 seconds it is treated as the fallback.
 
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
 ```bash
 ls /sys/class/udc
 df -h
-sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
-sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
+sudo systemctl status gadget_web.service present_usb_on_boot.service
+sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service
 ```
+
+### Check the hardware watchdog
+
+Run these read-only checks from the checkout before setup, after setup and after the next normal reboot. Never open a watchdog device to test it. Opening it can arm the reset timer.
+
+```bash
+sudo python3 -I scripts/hardware_watchdog.py
+sudo systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+sudo journalctl -b --grep='watchdog|wd_keepalive'
+```
+
+Avoid editing `/etc/watchdog.conf` or changing the watchdog owner during setup. Setup locks the configuration directory against other TeslaUSB migrations. An editor that ignores the lock or a change of owner can still race the final checks.
+
+On the reference Trixie Pi, systemd (PID 1) held the active Broadcom watchdog at 60 seconds. The helper compares the open descriptor's device number with sysfs. If setup finds a recognized Broadcom watchdog with no holder, it writes `/etc/systemd/system.conf.d/teslausb-watchdog.conf` with `RuntimeWatchdogSec=60s` and then fails until a later check sees a verified owner. Reboot and rerun the checks. If another process already holds the device, setup leaves the configuration alone. Use the observed timeout for your device. The late reboot timeout is separate. A running service can report a busy device and still perform load checks. The 95-second USB stability delay starts after successful presentation. It cannot detect a stalled application while systemd keeps feeding the watchdog.
+
+- **Systemd owns the device.** Setup leaves PID 1 in control. It no longer installs a second daemon or runs package autoremove. For a recognized legacy TeslaUSB configuration only, setup comments out the daemon's device and 90-second timeout in `/etc/watchdog.conf`. It preserves load checks and leaves running services alone. Verify the next boot has no new busy errors. Updating the checkout alone leaves the original configuration in place. If setup warns that verification or a write failed, check the file and rerun the read-only checks before rebooting.
+- **The daemon owns the device.** Setup leaves its settings and priority intact. Check the reported timeout. If `wd_keepalive` holds the device, investigate why the daemon failed before making changes.
+- **Ownership is unclear or the device is unavailable.** Do not assume automatic recovery. If setup wrote the systemd drop-in, reboot and confirm PID 1 holds the device. Otherwise inspect the journal, OS watchdog settings and local overrides. For a custom conflict, confirm PID 1 holds the active device before removing a redundant daemon device request on a backed-up spare card. Check the service's actual config file and fallback settings. Never stop a working owner to free the device. If protection is missing after reboot, restore the known working card.
 
 ## Upstream comparison
 

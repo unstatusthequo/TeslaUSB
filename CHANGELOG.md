@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Hardware watchdog
+
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
+- Primary USB stability records an activation generation and requires 95 continuous seconds. The `stable` helper must finish the record write, its directory sync, and exit 0 strictly before 150 seconds of boot clock. A separate `commit` process then writes `boot_commit` only if `stable` exited 0 and boot time is still before 150 seconds. The marker records `observed_boot_s`. Its own directory sync may finish at or after 150 seconds. The next boot resolves the boot only when the marker matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing or lost marker leaves recovery in place. Revert unlinks the marker only. A callback from an earlier presentation does not clear recovery. The 600-second timer remains a labeled fallback. Refs [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61). The stability signal does not verify a recorded clip. Fresh setup writes `RuntimeWatchdogSec=60s` when no owner is verified, then fails until a later check sees that owner. Hardware confirmation on a fresh Trixie or Bookworm image is still required.
+
 ### Private alerts
 
 - [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [private alerts](docs/operator/ALERTS.md) for Sentry, incident requests, camera gaps and archive failures. The drive and archive share initial Sentry history. A late mount still allows new archive detections. Alerts survive restarts and respect quiet hours and metered limits.

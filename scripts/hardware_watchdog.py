@@ -1,0 +1,218 @@
+"""Inspect the Pi watchdog without opening it. Setup may retire a legacy claim."""
+import argparse
+import fcntl
+import os
+import stat
+import tempfile
+from pathlib import Path
+
+
+RUNTIME_DROPIN = "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+RUNTIME_DROPIN_TEXT = "[Manager]\nRuntimeWatchdogSec=60s\n"
+
+LEGACY_SETTINGS = [
+    "watchdog-device = /dev/watchdog",
+    "watchdog-timeout = 90",
+    "max-load-1 = 24",
+    "max-load-5 = 16",
+    "realtime = yes",
+    "priority = 1",
+]
+
+
+def path_only(fdinfo):
+    # O_PATH creates a link in /proc without opening the watchdog driver.
+    for line in fdinfo.read_text().splitlines():
+        if line.startswith("flags:"):
+            return bool(int(line.split(":", 1)[1], 8) & getattr(os, "O_PATH", 0))
+    raise OSError("watchdog descriptor flags unavailable")
+
+
+def descriptor_number(fd):
+    info = fd.stat()
+    if stat.S_ISCHR(info.st_mode):
+        return f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+    return None
+
+
+def watchdog_fd(fd, root):
+    try:
+        target = os.readlink(fd)
+        if target == "/dev/watchdog0":
+            device = root / "sys/class/watchdog/watchdog0/dev"
+        elif target == "/dev/watchdog":
+            device = root / "sys/class/misc/watchdog/dev"
+        else:
+            return False
+        if path_only(fd.parent.parent / "fdinfo" / fd.name):
+            return False
+        return descriptor_number(fd) == device.read_text().strip()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def holders(root):
+    """The legacy device and watchdog0 share one exclusive open."""
+    for process in (root / "proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            for fd in (process / "fd").iterdir():
+                if watchdog_fd(fd, root):
+                    yield int(process.name), (process / "comm").read_text().strip(), fd
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # A process exited during enumeration.
+
+
+def observe(root):
+    device = root / "sys/class/watchdog/watchdog0"
+    if not device.is_dir():
+        print("WARNING: watchdog0 unavailable. Check OS support.")
+        return None
+    owners = list(holders(root))
+    if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
+        print("WARNING: Unrecognized watchdog0. Check the device and owner manually.")
+        return None
+    if (device / "state").read_text().strip() != "active":
+        print("WARNING: watchdog0 is not active.")
+        return None
+
+    timeout = int((device / "timeout").read_text())
+    if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2], root):
+        print("WARNING: watchdog0 active but owner or timeout unverified.")
+        return None
+    pid, name, fd = owners[0]
+    return pid, name, timeout, fd
+
+
+def configure_runtime_watchdog(root):
+    device = root / "sys/class/watchdog/watchdog0"
+    if not device.is_dir():
+        return False
+    if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
+        return False
+    if list(holders(root)):
+        return False
+    path = root / RUNTIME_DROPIN
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(RUNTIME_DROPIN_TEXT)
+    print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
+    return True
+
+
+def check(root, *, setup=False):
+    observed = observe(root)
+    if observed is None:
+        if setup and configure_runtime_watchdog(root):
+            print("ERROR: no verified watchdog owner. Rerun setup after reboot.")
+        return False
+    pid, name, timeout, _ = observed
+    print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")
+    if timeout >= 95:
+        print("WARNING: Timeout meets or exceeds the 95 s USB stability delay.")
+    if (pid, name) == (1, "systemd"):
+        print("systemd owns the device. Keeping OS settings.")
+        return check_claim(root, setup, observed)
+    if name == "watchdog":
+        print("Existing watchdog daemon owns the device. Settings unchanged.")
+        return True
+    if name == "wd_keepalive":
+        print("WARNING: wd_keepalive fallback owns the device. Check daemon failure.")
+    else:
+        print("WARNING: Device busy with an unknown owner. Settings unchanged.")
+    return False
+
+
+def check_claim(root, setup, observed):
+    config = root / "etc/watchdog.conf"
+    try:
+        info = config.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(info.st_mode):
+        print("WARNING: Unexpected watchdog.conf file type.")
+        return False
+    original = config.read_bytes().decode("utf-8")
+    settings = [
+        line.strip() for line in original.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    claimed = any(line.startswith("watchdog-device") for line in settings)
+    if claimed:
+        print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
+    if not (
+        setup and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+        and info.st_nlink == 1
+        and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+        and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+    ):
+        return not claimed
+
+    if claimed and settings != LEGACY_SETTINGS:
+        print("Configuration unchanged. Review watchdog.conf and the service journal.")
+        return False
+    if not claimed:
+        disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
+        if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
+            return True
+
+    directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Serialize cooperating installers. An editor can still race the last lstat.
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if claimed:
+            replace_claim(config, original, info, root, observed)
+        else:
+            verify_config(config, info, original)
+        # Repeat this barrier if the last run stopped after the rename.
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    if claimed:
+        print("Commented out the legacy device and timeout. Load checks remain configured.")
+        print("Verify ownership after the next normal reboot.")
+    return True
+
+
+def verify_config(config, info, original):
+    current = config.lstat()
+    if (
+        not os.path.samestat(info, current)
+        or current.st_ctime_ns != info.st_ctime_ns
+        or config.read_bytes().decode("utf-8") != original
+    ):
+        raise OSError("watchdog.conf changed during setup")
+
+
+def replace_claim(config, original, info, root, observed):
+    updated = "".join(
+        "# " + line if line.strip() in LEGACY_SETTINGS[:2] else line
+        for line in original.splitlines(keepends=True)
+    )
+    out = tempfile.NamedTemporaryFile(
+        dir=config.parent, prefix=".watchdog.conf.", mode="w", encoding="utf-8", delete=False
+    )
+    try:
+        with out:
+            out.write(updated)
+            out.flush()
+            os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(out.fileno())
+        if observe(root) != observed:
+            raise OSError("watchdog owner, state or timeout changed during setup")
+        verify_config(config, info, original)
+        os.replace(out.name, config)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--setup", action="store_true", help="migrate TeslaUSB's old daemon config")
+    try:
+        ok = check(Path("/"), setup=parser.parse_args().setup)
+    except (OSError, ValueError) as error:
+        print(f"WARNING: Watchdog check incomplete: {error}")
+        ok = False
+    raise SystemExit(0 if ok else 1)

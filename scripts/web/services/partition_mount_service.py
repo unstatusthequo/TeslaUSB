@@ -9,6 +9,7 @@ import fcntl
 from functools import wraps
 import os
 import subprocess
+import sys
 import time
 import logging
 import threading
@@ -1095,6 +1096,21 @@ def rebind_usb_gadget(delay_seconds=1):
         udc_file = result.stdout.strip()
         logger.info(f"Found gadget UDC file: {udc_file}")
 
+        helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
+
+        def note_stability(args):
+            try:
+                return subprocess.run(
+                    [sys.executable, helper, *args],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+            except (subprocess.TimeoutExpired, OSError) as error:
+                logger.warning("USB stability bookkeeping failed: %s", error)
+                return None
+
+        note_stability(["cancel"])
+        note_stability(["drop"])
+
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
         result = subprocess.run(
@@ -1136,6 +1152,12 @@ def rebind_usb_gadget(delay_seconds=1):
             timeout=5
         )
 
+        if result.returncode == 0:
+            armed = note_stability(["arm"])
+            current = note_stability(["current"]) if armed and armed.returncode == 0 else None
+            activation = (current.stdout or "").strip() if current else ""
+            if current and current.returncode == 0 and activation.isdigit():
+                note_stability(["schedule"])
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

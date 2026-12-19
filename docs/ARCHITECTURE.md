@@ -61,7 +61,7 @@ flowchart TB
         WEB[gadget_web.service]
         CHIMES[chime_scheduler.timer]
         WIFIMON[wifi-monitor.service]
-        WATCHDOG[watchdog.service]
+        WATCHDOG[OS watchdog owner]
         DEFERRED[teslausb-deferred-tasks.service]
     end
 
@@ -163,12 +163,12 @@ The Pi-side services that drive everything:
 | `gadget_web.service`                 | The Flask web app + ALL background workers                         |
 | `chime_scheduler.timer` + `.service` | Periodic chime schedule check (every 60 s)                         |
 | `wifi-monitor.service`               | STA-loss detection + AP fallback                                   |
-| `watchdog.service`                   | Userspace ping for the hardware watchdog (90 s timeout)            |
+| System watchdog owner                | PID 1 on Trixie or an existing watchdog daemon                     |
 | `network-optimizations.service`      | Power-save off for WiFi (roaming responsiveness)                   |
 | `teslausb-deferred-tasks.service`    | Post-boot cleanup + random chime selection (runs after gadget bind) |
 | `teslausb-safe-mode.service`         | Gates USB and the web app on the third unresolved boot in ten minutes |
 
-The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID in `/var/lib/teslausb/boot_count`. It discards legacy counters that also counted successful sessions. A successful USB start schedules a stability mark 95 seconds later. This covers the configured 90-second watchdog interval without delaying USB. A second timer marks the boot stable after ten minutes even in recovery. Both marks apply to the next boot. The current recovery flag lives in `/run`.
+The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID in `/var/lib/teslausb/boot_count`. It discards legacy counters that also counted successful sessions. A successful USB start records an activation generation and schedules `stable N && commit N` 95 seconds later. `stable` must finish the record write, its directory sync, and exit 0 strictly before 150 seconds of boot clock. `commit` writes `boot_commit` only after that success and only while boot time is still before 150 seconds. The marker records `observed_boot_s`, and its directory sync may finish later. The next boot resolves a primary boot only when the marker matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. This exceeds both the observed Trixie interval of 60 seconds and the legacy request of 90 seconds. A USB startup timeout does not imply missed watchdog pings. A second timer is a fallback that can release recovery after ten minutes. Both marks apply to the next boot. The current recovery flag lives in `/run`.
 
 Power loss before the first mark can resemble a failed startup. A reset after that mark can resemble a normal power cycle. Neither timer records shutdown cause or verifies camera activity.
 
@@ -407,8 +407,7 @@ These shaped the architecture and are worth knowing:
 2. **SDIO bus saturation.** Heavy archive copies + concurrent rclone
    uploads + Tesla writes can starve the kernel `mmc1` driver and
    the userspace watchdog. Mitigations: `_atomic_copy` chunk-pause,
-   per-file time budget, load-pause guard, single-rclone constraint,
-   watchdog priority drop-in.
+   per-file time budget, load-pause guard and single-rclone constraint.
 3. **Tesla onboard-clock drift.** Tesla can write a clip with a
    wildly wrong filename timestamp when GPS time-sync is lost. The
    indexer reads the MP4 `mvhd` atom (GPS-derived UTC) instead of
@@ -417,11 +416,9 @@ These shaped the architecture and are worth knowing:
    a chime change without a USB re-enumeration. After replacing
    `LockChime.wav`, the gadget is unbound and rebound to force a
    re-scan.
-5. **Watchdog reset during heavy load.** The hardware watchdog
-   resets the Pi if the userspace daemon stops pinging. The
-   `watchdog.service` systemd drop-in (`teslausb-priority.conf`)
-   gives the daemon `Nice=-5 IOSchedulingClass=realtime` so it
-   keeps its tick under load.
+5. **Watchdog reset during heavy load.** [Check the owner and timeout](../readme.md#check-the-hardware-watchdog).
+   The legacy priority drop-in only affects the daemon. A daemon that
+   cannot open the device can still request a reboot on excessive load.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

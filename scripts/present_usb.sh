@@ -21,6 +21,27 @@ log_timing() {
   echo "[TIMING] ${label}: ${elapsed}ms ($(date '+%H:%M:%S.%3N'))"
 }
 
+record_usb_activation() {
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" arm >/dev/null ||
+    echo "WARNING: USB activation was not recorded for stability." >&2
+}
+
+cancel_usb_stability() {
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" cancel >/dev/null ||
+    echo "WARNING: USB stability timer was not cancelled." >&2
+}
+
+invalidate_usb_activation() {
+  cancel_usb_stability
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
+    echo "WARNING: USB activation was not invalidated after unbind." >&2
+}
+
+schedule_primary_stability() {
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" schedule >/dev/null ||
+    echo "WARNING: USB stability timer was not scheduled." >&2
+}
+
 # Smart wait with verification - replaces fixed sleeps for safety with speed
 # Usage: wait_until <check_command> <max_seconds> <description>
 wait_until() {
@@ -104,6 +125,9 @@ if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
   if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
     echo "USB already bound. Skipping image checks and presentation."
+    cancel_usb_stability
+    record_usb_activation
+    schedule_primary_stability
     exit 0
   fi
   echo "Boot mode: skipping Samba/unmount/loop cleanup (nothing mounted yet)"
@@ -274,7 +298,9 @@ if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
 
     # Unbind UDC first
     if [ -f "$CONFIGFS_GADGET/UDC" ]; then
+      cancel_usb_stability
       echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
+      invalidate_usb_activation
       # Brief settle time (reduced from 1s - unbind is synchronous)
       sleep 0.3
     fi
@@ -419,6 +445,8 @@ fi
 
 echo "Binding to UDC: $UDC_DEVICE"
 echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
+record_usb_activation
+schedule_primary_stability
 
 log_timing "USB bound to controller"
 
