@@ -38,7 +38,7 @@ Skip extra reviews for routine changes.
 
 ### Run a review on the project Mac mini
 
-Prepare one sanitized UTF-8 request (up to 64 KiB) in `sanitized-review.txt`.
+Prepare one sanitized UTF-8 request (up to 128 KiB) in `sanitized-review.txt`.
 Include the review question, relevant context, diff, and test results.
 For a pre-merge review, include the full diff and the review criteria above.
 If the full request exceeds the limit, report the gap and hold the merge.
