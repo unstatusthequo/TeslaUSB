@@ -886,3 +886,84 @@ def test_unreadable_revocation_is_preserved(run, tmp_path):
     record.mkdir()
     assert run(2, 120) == (0, False)
     assert record.is_dir() and safe._poisoned()
+
+
+@pytest.mark.parametrize("name", ["boot_commit", "boot_revoked"])
+def test_interrupted_token_is_reclaimed_only_on_a_later_boot(run, tmp_path, monkeypatch, name):
+    assert run(1, 0) == (0, False)
+    path = tmp_path / name
+    backup = tmp_path / (name + ".backup")
+    backup.write_text("keep")
+    # Leave the same on-disk state as a kill immediately before replace.
+    with monkeypatch.context() as patch:
+        def interrupt(src, dst):
+            raise InterruptedError
+
+        patch.setattr(os, "replace", interrupt)
+        patch.setattr(os, "unlink", lambda tmp: None)
+        with pytest.raises(InterruptedError):
+            safe._write_token(str(path), {"boot_id": safe._boot_id()})
+    pending, = set(tmp_path.glob(name + ".*")) - {backup}
+    assert run(1, 10) == (0, False)
+    assert pending.exists()
+    assert run(2, 120) == (0, False)
+    assert not pending.exists()
+    assert backup.read_text() == "keep"
+    assert safe._read_state()["count"] == 2
+
+
+def test_overlapping_revocations_publish_independently(run, tmp_path, monkeypatch):
+    assert run(1, 0) == (0, False)
+    path = str(tmp_path / "boot_revoked")
+    token = {"boot_id": safe._boot_id()}
+    replace = os.replace
+
+    def overlap(src, dst):
+        monkeypatch.setattr(os, "replace", replace)
+        assert safe._write_token(path, token)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", overlap)
+    assert safe._write_token(path, token)
+    assert safe._revoked(token["boot_id"])
+
+
+def test_quick_edit_cannot_restore_camera_backing(monkeypatch):
+    from services import partition_mount_service as mounts
+
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("Quick edit reached a device command for the camera LUN")
+
+    monkeypatch.setattr(mounts.subprocess, "run", unexpected_command)
+    assert not mounts._restore_lun_backing("synthetic.img", lun_number=0)
+
+
+def test_managed_disconnect_inventory():
+    """Flag new direct writes for the same continuity checks as existing paths."""
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    writes = {}
+    target = re.compile(r'\bUDC\b|udc_file|lun\.0/(ro|file)|\$lun/file')
+    write = re.compile(r'\btee\b|>\s*\{udc_file\}|\.write_(text|bytes)\(|>\s*"?\S*/UDC')
+    for directory in ("scripts", "templates"):
+        for path in (root / directory).rglob("*"):
+            if path.suffix not in {".py", ".sh", ".service"}:
+                continue
+            lines = path.read_text().splitlines()
+            for i, line in enumerate(lines):
+                if not target.search(line) or not write.search(line):
+                    continue
+                name = str(path.relative_to(root))
+                writes[name] = writes.get(name, 0) + 1
+                if path.suffix == ".sh" and 'echo ""' in line:
+                    assert "deactivate_usb_stability" in "\n".join(lines[max(0, i - 7):i])
+                if path.name == "partition_mount_service.py":
+                    assert 'note_stability(["deactivate", "--unless-pending"])' in "\n".join(lines[:i])
+    # Shutdown detaches and flushes first. The session tests check that order.
+    assert writes == {
+        "scripts/edit_usb.sh": 3,
+        "scripts/present_usb.sh": 5,
+        "scripts/web/helpers/session.py": 1,
+        "scripts/web/services/partition_mount_service.py": 4,
+    }

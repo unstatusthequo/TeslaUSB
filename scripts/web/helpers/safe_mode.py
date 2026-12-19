@@ -10,6 +10,7 @@ streak. It never counts as primary success.
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -133,7 +134,8 @@ def _write_token(path, token, can_publish=None):
     parent = os.path.dirname(path)
     directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fd, tmp = tempfile.mkstemp(dir=parent, prefix=os.path.basename(path) + ".")
+        prefix = f"{os.path.basename(path)}.{UUID(token['boot_id']).hex}."
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=prefix, suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(token, f)
@@ -151,6 +153,20 @@ def _write_token(path, token, can_publish=None):
                 pass
     finally:
         os.close(directory)
+
+
+def _discard_abandoned_tokens(boot_id):
+    # Revocation writers need not hold boot_count.lock. Only a different
+    # Linux boot ID proves the writer can no longer publish its file.
+    current = UUID(boot_id).hex
+    try:
+        with os.scandir(STATE_DIR) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"boot_(?:commit|revoked)\.([0-9a-f]{32})\.[a-z0-9_]+\.tmp", entry.name)
+                if match and match[1] != current and entry.is_file(follow_symlinks=False):
+                    os.unlink(entry.path)
+    except OSError as error:
+        print(f"Cannot clean up interrupted boot writes: {error}", file=sys.stderr)
 
 
 def _clear_commit():
@@ -303,6 +319,7 @@ def check_and_increment():
         count = len(recent)
         current = _fresh_boot_state(boot_id, count, recent[0])
         current["boot_times"] = recent
+        _discard_abandoned_tokens(boot_id)
         _write_state(current)
         # Only a new boot can retire damaged evidence, after counting the
         # previous attempt as unresolved. Same-boot retries return above.

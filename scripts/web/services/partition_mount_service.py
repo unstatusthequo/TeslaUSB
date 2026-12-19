@@ -181,6 +181,10 @@ def _restore_lun_backing(img_path, max_retries=3, lun_number=1):
     Returns:
         bool: True if successful, False otherwise
     """
+    if lun_number not in (1, 2):
+        logger.error("Quick edit cannot restore LUN %s", lun_number)
+        return False
+
     for attempt in range(max_retries):
         try:
             if attempt > 0:

@@ -195,7 +195,8 @@ def _check_stability_access(directory, runner=subprocess.run):
 
 
 if __name__ == "__main__":
-    if not _check_stability_access(GADGET_DIR):
+    app.config["STABILITY_ACCESS_FAILED"] = not _check_stability_access(GADGET_DIR)
+    if app.config["STABILITY_ACCESS_FAILED"]:
         print("ERROR: Cannot verify USB stability permissions. Rerun setup_usb.sh before changing USB mode.")
     print(f"Starting Tesla USB Gadget Web Control")
     print(f"Gadget directory: {GADGET_DIR}")

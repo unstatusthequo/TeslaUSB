@@ -882,3 +882,15 @@ deactivate_usb_stability
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
     assert result.returncode == 0, result.stderr
     assert "Poisoned" in result.stderr
+
+
+def test_missing_stability_permissions_are_visible_until_restart(monkeypatch):
+    from flask import render_template
+    from web_control import app
+
+    with app.test_request_context("/"):
+        for missing in (True, False):
+            monkeypatch.setitem(app.config, "STABILITY_ACCESS_FAILED", missing)
+            for _ in range(2):
+                html = render_template("base.html")
+                assert ("Rerun setup_usb.sh before changing USB mode" in html) is missing

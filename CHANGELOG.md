@@ -4,6 +4,8 @@
 
 ### Hardware watchdog
 
+- The dashboard warns when the web service cannot verify USB helper permissions at startup. The boot check removes interrupted marker writes from earlier boots without disturbing concurrent writers.
+
 - Startup and shutdown now use a separate lock for boot records. Shutdown detaches and flushes USB before cancelling the timer. Recovery counts unresolved boots in a rolling ten-minute window and rejects late or poisoned commits.
 - Setup checks the runtime watchdog setting and stops on uncertain service status. It keeps the working daemon enabled until PID 1 takes over and cleans up only its own configuration migration file. Rerun setup after upgrading to install the isolated Python helper permissions. Setup reports success only after watchdog verification. The fallback removes its recovery marker on a failed sync. Boot retries can confirm a saved poison flag after a helper timeout. Activation now checks the cutoff after reading the camera, and the timer rechecks eligibility before publishing a marker. Setup preserves custom monitoring and rechecks watchdog ownership before disabling the legacy daemon. A damaged revocation record counts against the previous boot without poisoning every subsequent boot.
 
