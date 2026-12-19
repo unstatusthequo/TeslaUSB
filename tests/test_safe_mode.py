@@ -177,7 +177,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert "ExecStartPost" not in usb["Service"]
     present = (Path(__file__).resolve().parents[1] / "scripts/present_usb.sh").read_text()
     lock_at = present.index("\nlock_usb_mode\n")
-    assert lock_at < present.index("\n    activate_usb_stability\n")
+    assert lock_at < present.index("\n    activate_usb_stability --keep-live\n")
     assert lock_at < present.index("\nactivate_usb_stability\n")
     assert present.count("activate_usb_stability") >= 3
     fallback = check["ExecStartPost"]

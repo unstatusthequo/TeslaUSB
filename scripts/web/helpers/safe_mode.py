@@ -596,14 +596,14 @@ def _pending_window():
     )
 
 
-def activate():
-    """Keep a live generation, or cancel, arm, and schedule a new one."""
+def activate(keep_live=False):
+    """Only the already-bound boot path may retain the existing clock."""
     with _locked():
         if _poisoned():
             return False
         state = _same_boot_state()
         if (
-            state
+            keep_live and state
             and not _legacy(state)
             and state.get("bound")
             and _continuous(state, state.get("activation"))
@@ -612,6 +612,8 @@ def activate():
             return True
         now = _boot_seconds()
         if now >= ARM_CUTOFF_S:
+            if not keep_live and state and state.get("bound"):
+                _invalidate_locked(state)
             print(
                 f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
                 f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
@@ -723,7 +725,9 @@ def main():
         return 0 if cancel_primary_timer() else 1
 
     if action == "activate":
-        return 0 if activate() else 1
+        if sys.argv[2:] not in ([], ["--keep-live"]):
+            return 1
+        return 0 if activate(keep_live=bool(sys.argv[2:])) else 1
 
     if action == "deactivate":
         extra = sys.argv[2:]

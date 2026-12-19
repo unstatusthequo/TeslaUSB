@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
 REBIND_DEFERRED = "deferred"
+SESSION_DIR = "/var/lib/teslausb"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
 
@@ -1040,6 +1041,22 @@ def quick_edit_part3(operation_callback, timeout=10):
 
 @_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):
+    """Exclude session.finish from the whole disconnect and reconnect."""
+    try:
+        fd = os.open(SESSION_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False, "Cannot verify the USB session."
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False, "USB session is closing."
+        return _rebind_in_session(delay_seconds)
+    finally:
+        os.close(fd)
+
+
+def _rebind_in_session(delay_seconds):
     """
     Unbind and rebind the USB gadget to force Tesla to re-enumerate the device.
 

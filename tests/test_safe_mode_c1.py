@@ -174,6 +174,7 @@ def rebind_with(monkeypatch, tmp_path, helper, sleep=None):
     gadget = tmp_path / "gadget"
     gadget.mkdir(exist_ok=True)
     monkeypatch.setattr(mounts, "GADGET_DIR", str(gadget))
+    monkeypatch.setattr(mounts, "SESSION_DIR", str(tmp_path))
     monkeypatch.setattr(mounts.time, "sleep", sleep or (lambda *_: None))
     monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
     udc = gadget / "UDC"
@@ -743,3 +744,18 @@ def test_oversized_timestamp_keeps_recovery(run, tmp_path, field):
     data[field] = 10**400
     path.write_text(json.dumps(data))
     assert next_boot(run) == (2, True, 3)
+
+
+def test_web_rebind_refuses_during_shutdown(monkeypatch, tmp_path):
+    import fcntl
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        import subprocess
+        (ok, message), calls = rebind_with(
+            monkeypatch, tmp_path, lambda cmd: subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        assert not ok and "session" in message.lower()
+        assert not calls
+    finally:
+        os.close(fd)

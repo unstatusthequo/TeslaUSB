@@ -333,7 +333,7 @@ def test_late_activate_keeps_the_armed_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
-    assert run(1, 80, "activate") == (1, False)
+    assert run(1, 80, "activate --keep-live") == (1, False)
     assert cancelled == []
     assert safe._read_state()["activation"] == generation
     assert safe._read_state()["bound"] is True
@@ -587,7 +587,7 @@ def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     cancelled.clear()
-    assert run(1, 54.9, "activate") == (0, False)
+    assert run(1, 54.9, "activate --keep-live") == (0, False)
     assert cancelled == []
     assert safe._read_state()["activation"] == generation
     assert safe._read_state()["bound"] is True
@@ -837,3 +837,23 @@ def test_failed_refresh_reports_reconnect(monkeypatch):
     from services import partition_mount_service, wrap_service
     monkeypatch.setattr(partition_mount_service, "rebind_usb_gadget", lambda: (False, "busy"))
     assert wrap_service.safe_rebind_usb_gadget() == "applies on next reconnect"
+
+
+def test_fresh_bind_does_not_reuse_interleaved_activation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 5)
+    assert run(1, 20, "deactivate") == (0, False)
+    assert run(1, 20, "activate") == (0, False)
+    stale = safe._read_state()["activation"]
+    run.usb["bound"] = False
+    assert run(1, 21, "check") == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 25, "activate") == (0, False)
+    fresh = safe._read_state()["activation"]
+    assert fresh > stale
+    assert run(1, 115, f"stable {stale}")[0] == 1
+    assert run(1, 115, f"stable {fresh}")[0] == 1
+    assert run(1, 120, f"stable {fresh}")[0] == 0

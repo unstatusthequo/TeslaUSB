@@ -35,7 +35,7 @@ run_safe_mode() {
 }
 
 activate_usb_stability() {
-  run_safe_mode activate >/dev/null ||
+  run_safe_mode activate "$@" >/dev/null ||
     echo "WARNING: USB activation was not recorded for stability." >&2
 }
 
@@ -154,7 +154,7 @@ if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
   if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
     echo "USB already bound. Skipping image checks and presentation."
-    activate_usb_stability
+    activate_usb_stability --keep-live
     exit 0
   fi
   echo "Boot mode: skipping Samba/unmount/loop cleanup (nothing mounted yet)"
