@@ -1102,14 +1102,13 @@ def rebind_usb_gadget(delay_seconds=1):
             try:
                 return subprocess.run(
                     [sys.executable, helper, *args],
-                    capture_output=True, text=True, check=False, timeout=5,
+                    capture_output=True, text=True, check=False, timeout=30,
                 )
             except (subprocess.TimeoutExpired, OSError) as error:
                 logger.warning("USB stability bookkeeping failed: %s", error)
                 return None
 
-        note_stability(["cancel"])
-        note_stability(["drop"])
+        note_stability(["deactivate"])
 
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
@@ -1153,11 +1152,7 @@ def rebind_usb_gadget(delay_seconds=1):
         )
 
         if result.returncode == 0:
-            armed = note_stability(["arm"])
-            current = note_stability(["current"]) if armed and armed.returncode == 0 else None
-            activation = (current.stdout or "").strip() if current else ""
-            if current and current.returncode == 0 and activation.isdigit():
-                note_stability(["schedule"])
+            note_stability(["activate"])
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

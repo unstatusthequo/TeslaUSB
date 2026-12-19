@@ -56,6 +56,8 @@ def _boot_seconds():
 
 
 def _udc_path():
+    if os.path.exists(UDC_FILE):
+        return UDC_FILE
     try:
         names = [
             name for name in os.listdir(GADGET_ROOT)
@@ -263,11 +265,17 @@ def _same_boot_state():
     return state
 
 
-def current_activation():
-    state = _same_boot_state()
-    if not state or _legacy(state) or not state.get("bound") or state["activation"] < 1:
-        return None
-    return state["activation"]
+def _invalidate_locked(state):
+    state["activation"] = int(state.get("activation") or 0) + 1
+    state["armed_boot_s"] = None
+    state["bound"] = False
+    if not state.get("complete"):
+        state["stable"] = False
+    try:
+        _write_state(state)
+        return True
+    except OSError:
+        return False
 
 
 def arm():
@@ -275,6 +283,7 @@ def arm():
         state = _same_boot_state()
         if not state or _legacy(state) or not _usb_bound():
             return None
+        previous = dict(state)
         # Every accepted bind starts a new activation. Reusing a generation
         # after a failed drop would credit the previous presentation.
         state["activation"] = int(state.get("activation") or 0) + 1
@@ -282,7 +291,11 @@ def arm():
         state["bound"] = True
         if not state.get("complete"):
             state["stable"] = False
-        _write_state(state)
+        try:
+            _write_state(state)
+        except OSError:
+            _invalidate_locked(previous)
+            return None
         return state["activation"]
 
 
@@ -290,14 +303,23 @@ def drop():
     with _locked():
         state = _same_boot_state()
         if not state or _legacy(state):
-            return
+            return True
         if not state.get("bound"):
-            _sync_published_state()
-            return
+            try:
+                _sync_published_state()
+            except OSError:
+                return False
+            return True
+        previous = dict(state)
         state["bound"] = False
         if not state.get("complete"):
             state["stable"] = False
-        _write_state(state)
+        try:
+            _write_state(state)
+        except OSError:
+            _invalidate_locked(previous)
+            return False
+        return True
 
 
 def _continuous(state, generation):
@@ -388,22 +410,28 @@ def mark_fallback():
 PRIMARY_TIMER = "teslausb-primary-stable"
 
 
+def _systemctl_done(result):
+    if result.returncode == 0:
+        return True
+    text = f"{result.stdout or ''}{result.stderr or ''}".lower()
+    return "not loaded" in text or "not found" in text or "could not be found" in text
+
+
 def cancel_primary_timer():
     """Stop a pending primary timer before USB is unbound."""
-    subprocess.run(
-        ["systemctl", "stop", "--no-block", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+    stopped = subprocess.run(
+        ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
         capture_output=True, text=True, check=False,
     )
-    subprocess.run(
+    reset = subprocess.run(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
         capture_output=True, text=True, check=False,
     )
+    return _systemctl_done(stopped) and _systemctl_done(reset)
 
 
-def schedule_primary_timer():
-    """Replace any pending primary timer with one for the current activation."""
-    cancel_primary_timer()
-    generation = current_activation()
+def schedule_primary_timer(generation):
+    """Schedule the primary timer for one accepted activation."""
     if generation is None:
         return False
     helper = shlex.quote(os.path.abspath(__file__))
@@ -423,6 +451,25 @@ def schedule_primary_timer():
     return result.returncode == 0
 
 
+def activate():
+    """Cancel any old timer, arm this bind, and schedule only that generation."""
+    if not cancel_primary_timer():
+        return False
+    generation = arm()
+    if generation is None:
+        return False
+    if _boot_seconds() + STABILITY_SECONDS >= PRIMARY_DEADLINE:
+        return False
+    return schedule_primary_timer(generation)
+
+
+def deactivate():
+    """Cancel the primary timer and drop the current activation."""
+    cancelled = cancel_primary_timer()
+    dropped = drop()
+    return cancelled and dropped
+
+
 def enter_safe_mode():
     """Create the safe-mode flag file so other services know to skip."""
     with open(SAFE_MODE_FLAG, "w") as f:
@@ -434,9 +481,12 @@ def enter_safe_mode():
 
 
 def main():
+    if os.geteuid() != 0:
+        print("safe_mode.py must run as root.", file=sys.stderr)
+        return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|arm|drop|current|cancel|schedule|stable|commit|fallback|clear]",
+            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|schedule|stable|commit|fallback|clear]",
             file=sys.stderr,
         )
         return 1
@@ -460,22 +510,25 @@ def main():
         return 0
 
     if action == "drop":
-        drop()
-        return 0
+        return 0 if drop() else 1
 
     if action == "cancel":
-        cancel_primary_timer()
-        return 0
+        return 0 if cancel_primary_timer() else 1
+
+    if action == "activate":
+        return 0 if activate() else 1
+
+    if action == "deactivate":
+        return 0 if deactivate() else 1
 
     if action == "schedule":
-        return 0 if schedule_primary_timer() else 1
-
-    if action == "current":
-        generation = current_activation()
-        if generation is None:
+        if len(sys.argv) < 3:
             return 1
-        print(generation)
-        return 0
+        try:
+            generation = int(sys.argv[2])
+        except ValueError:
+            return 1
+        return 0 if schedule_primary_timer(generation) else 1
 
     if action == "stable":
         if len(sys.argv) < 3:

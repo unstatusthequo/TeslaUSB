@@ -28,6 +28,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(safe_mode, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(safe_mode, "STATE_FILE", str(tmp_path / "boot_count"))
     monkeypatch.setattr(safe_mode, "_usb_bound", lambda: usb["bound"])
+    monkeypatch.setattr(safe_mode.os, "geteuid", lambda: 0)
 
     def invoke(boot, seconds, action="check"):
         boot_id.write_text(f"{UUID(int=boot)}\n")
@@ -164,18 +165,19 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert usb["Service"]["Type"] == "oneshot"
     assert usb["Service"]["ExecStart"] == "/bin/bash __GADGET_DIR__/scripts/present_usb.sh --boot"
     usb_post = usb["Service"]["ExecStartPost"]
-    assert f"{helper} schedule" in usb_post
+    assert f"{helper} activate" in usb_post
     assert "is-active --quiet teslausb-primary-stable.timer" in usb_post
     present = Path(__file__).resolve().parents[1] / "scripts" / "present_usb.sh"
     present_text = present.read_text()
     helper_text = (Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py").read_text()
-    assert "schedule_primary_stability" in present_text
-    assert "cancel_usb_stability" in present_text
+    assert "activate_usb_stability" in present_text
+    assert "deactivate_usb_stability" in present_text
     assert "--on-active=95s" in helper_text
     assert "stable" in helper_text and "commit" in helper_text and "&&" in helper_text
     assert "--timer-property=AccuracySec=1s" in helper_text
     assert "reset-failed" in helper_text
-    assert "stop\", \"--no-block\"" in helper_text
+    assert "stop\", \"--no-block\"" not in helper_text
+    assert '["systemctl", "stop", f"{PRIMARY_TIMER}.timer"' in helper_text
     fallback = check["ExecStartPost"]
     fallback_cmd = shlex.split(fallback)
     assert fallback_cmd[0] == "-/usr/bin/systemd-run"

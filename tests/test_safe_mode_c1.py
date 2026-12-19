@@ -185,7 +185,7 @@ def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_pa
                 return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
             return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
         if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
-            if "arm" in cmd:
+            if "activate" in cmd:
                 raise subprocess.TimeoutExpired(cmd, 5)
             return subprocess.CompletedProcess(cmd, 0, "1\n", "")
         if isinstance(cmd, list) and cmd[:1] == ["cat"]:
@@ -242,7 +242,7 @@ def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_
                 return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
             return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
         if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
-            if "drop" in cmd or "arm" in cmd:
+            if "deactivate" in cmd or "activate" in cmd:
                 return subprocess.CompletedProcess(cmd, 1, "", "bookkeeping failed")
             return subprocess.CompletedProcess(cmd, 0, "1\n", "")
         if isinstance(cmd, list) and cmd[:1] == ["cat"]:
@@ -261,12 +261,12 @@ def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_
                 return position
         return None
 
-    cancel_at = index(lambda cmd: any(str(part).endswith("safe_mode.py") for part in cmd) and "cancel" in cmd)
+    deactivate_at = index(lambda cmd: any(str(part).endswith("safe_mode.py") for part in cmd) and "deactivate" in cmd)
     unbind_at = index(lambda cmd: cmd and cmd[0] == "sudo" and any(
         isinstance(part, str) and 'echo ""' in part for part in cmd
     ))
-    assert cancel_at is not None and unbind_at is not None
-    assert cancel_at < unbind_at
+    assert deactivate_at is not None and unbind_at is not None
+    assert deactivate_at < unbind_at
     assert not any(
         any(str(part).endswith("safe_mode.py") for part in cmd) and "schedule" in cmd
         for cmd in calls

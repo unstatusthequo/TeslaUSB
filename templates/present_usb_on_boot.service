@@ -18,7 +18,7 @@ Type=oneshot
 ExecStart=/bin/bash __GADGET_DIR__/scripts/present_usb.sh --boot
 # Allow for both the 60 s Trixie and 90 s legacy watchdog intervals.
 # Capture the activation generation now so a later rebind cannot reuse this timer.
-ExecStartPost=-/bin/bash -c '/bin/systemctl is-active --quiet teslausb-primary-stable.timer && exit 0; exec /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py schedule'
+ExecStartPost=-/bin/bash -c '/bin/systemctl is-active --quiet teslausb-primary-stable.timer && exit 0; exec /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py activate'
 RemainAfterExit=yes
 User=root
 

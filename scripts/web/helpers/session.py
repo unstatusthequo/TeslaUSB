@@ -152,19 +152,20 @@ def finish():
         if bound:
             try:
                 subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'cancel'],
-                    capture_output=True, text=True, check=False, timeout=5,
+                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
+                    capture_output=True, text=True, check=False, timeout=30,
                 )
             except (subprocess.TimeoutExpired, OSError):
                 pass
             UDC.write_text('\n')
-        try:
-            subprocess.run(
-                [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'drop'],
-                capture_output=True, text=True, check=False, timeout=5,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        else:
+            try:
+                subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         os.sync()
         data['phase'] = 'orderly'
         _write(data, directory)
