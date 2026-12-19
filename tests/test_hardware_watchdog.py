@@ -85,6 +85,7 @@ def pi(tmp_path, monkeypatch):
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda root: True)
     return tmp_path
 
 
@@ -153,6 +154,7 @@ def test_dropin_write_is_atomic_and_synced(pi, monkeypatch):
     assert watchdog.check(pi, setup=True) is False
     dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
     assert dropin.read_text() == watchdog.RUNTIME_DROPIN_TEXT
+    assert dropin.stat().st_mode & 0o777 == 0o644
     assert synced
     assert not list(dropin.parent.glob(".teslausb-watchdog.conf.*"))
 
@@ -257,11 +259,34 @@ def test_failed_migration_preserves_original_and_allows_retry(pi, monkeypatch, o
     assert watchdog.check(pi)
 
 
-def test_long_timeout_reports_stability_risk(pi, capsys):
-    process(pi, 1, "systemd", "/dev/watchdog")
-    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("120")
-    assert watchdog.check(pi)
-    assert "95 s USB stability delay" in capsys.readouterr().out
+@pytest.mark.parametrize("timeout,ok", [(15, True), (60, True), (61, False), (120, False)])
+def test_pid1_timeout_must_be_at_most_60(pi, capsys, timeout, ok):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text(str(timeout))
+    assert watchdog.check(pi, setup=True) is ok
+    output = capsys.readouterr().out
+    assert f"timeout {timeout} s" in output
+    assert "95 s USB stability delay" not in output
+
+
+def test_daemon_owner_fails_setup(pi, capsys):
+    process(pi, 1, "systemd")
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
+    assert watchdog.check(pi, setup=True) is False
+    assert "daemon owns" in capsys.readouterr().out
+
+
+def test_setup_disables_watchdog_service_without_stopping_it(monkeypatch):
+    calls = []
+
+    def runner(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(watchdog.subprocess, "run", runner)
+    assert watchdog.retire_watchdog_daemon("/")
+    assert calls == [["systemctl", "disable", "watchdog.service"]]
 
 
 @pytest.mark.parametrize("change", ["owner", "inactive", "timeout", "config"])

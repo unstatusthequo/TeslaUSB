@@ -119,6 +119,7 @@ def write_runtime_dropin(path):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".teslausb-watchdog.conf.")
     try:
         with os.fdopen(fd, "w") as out:
+            os.fchmod(out.fileno(), 0o644)
             out.write(RUNTIME_DROPIN_TEXT)
             out.flush()
             os.fsync(out.fileno())
@@ -132,12 +133,11 @@ def write_runtime_dropin(path):
         Path(tmp).unlink(missing_ok=True)
 
 
-def retire_watchdog_daemon(root):
-    """Stop the legacy daemon so PID 1 can open the device after reboot."""
-    if Path(root) != Path("/"):
-        return True
-    result = subprocess.run(
-        ["systemctl", "disable", "--now", "watchdog.service"],
+def retire_watchdog_daemon(root, runner=None):
+    """Disable the legacy daemon without stopping a working owner."""
+    runner = subprocess.run if runner is None else runner
+    result = runner(
+        ["systemctl", "disable", "watchdog.service"],
         capture_output=True, text=True, check=False,
     )
     return result.returncode == 0
@@ -163,9 +163,10 @@ def check(root, *, setup=False):
         return False
     pid, name, timeout, _ = observed
     print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")
-    if timeout >= 95:
-        print("WARNING: Timeout meets or exceeds the 95 s USB stability delay.")
     if (pid, name) == (1, "systemd"):
+        if timeout > 60:
+            print("ERROR: Observed watchdog timeout is above 60 s.")
+            return False
         print("systemd owns the device. Keeping OS settings.")
         return check_claim(root, setup, observed)
     if name == "watchdog":
