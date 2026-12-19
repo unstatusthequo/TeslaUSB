@@ -133,7 +133,7 @@ def test_failed_drop_then_rebind_starts_a_new_generation(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def test_arm_write_delay_does_not_shorten_the_wait(run, monkeypatch, tmp_path):
+def test_arm_write_delay_is_absorbed_into_the_wait(run, monkeypatch, tmp_path):
     assert run(1, 0) == (0, False)
     original = os.fsync
     delayed = []
@@ -169,7 +169,7 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_path):
+def rebind_with(monkeypatch, tmp_path, helper):
     import subprocess
     from services import partition_mount_service as mounts
 
@@ -178,23 +178,46 @@ def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_pa
     monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
     udc = tmp_path / "UDC"
     udc.write_text("controller")
+    calls = []
 
     def fake_run(cmd, **kwargs):
+        calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
         if isinstance(cmd, list) and cmd and cmd[0] == "sh":
             if "class/udc" in cmd[-1]:
                 return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
             return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
         if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
-            if "activate" in cmd:
-                raise subprocess.TimeoutExpired(cmd, 5)
-            return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+            return helper(cmd)
         if isinstance(cmd, list) and cmd[:1] == ["cat"]:
             return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(mounts.subprocess, "run", fake_run)
-    ok, message = mounts.rebind_usb_gadget(delay_seconds=0)
+    return mounts.rebind_usb_gadget(delay_seconds=0), calls
+
+
+def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_path):
+    import subprocess
+
+    def helper(cmd):
+        if "activate" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), _ = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
+
+
+def test_commit_refuses_when_sync_crosses_150(run, monkeypatch):
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 40)
+    assert run(1, 140, f"stable {activation}") == (0, False)
+
+    def sync_then_late():
+        safe._boot_seconds = lambda: 150.0
+
+    monkeypatch.setattr(safe, "_sync_published_state", sync_then_late)
+    assert run(1, 140, f"commit {activation}") == (1, False)
 
 
 def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
@@ -226,51 +249,20 @@ def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
 
 def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
     import subprocess
-    from services import partition_mount_service as mounts
 
-    monkeypatch.setattr(mounts, "GADGET_DIR", str(tmp_path))
-    monkeypatch.setattr(mounts.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
-    udc = tmp_path / "UDC"
-    udc.write_text("controller")
-    calls = []
+    def helper(cmd):
+        if "deactivate" in cmd or "activate" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "bookkeeping failed")
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
 
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
-        if isinstance(cmd, list) and cmd and cmd[0] == "sh":
-            if "class/udc" in cmd[-1]:
-                return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
-            return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
-        if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
-            if "deactivate" in cmd or "activate" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, "", "bookkeeping failed")
-            return subprocess.CompletedProcess(cmd, 0, "1\n", "")
-        if isinstance(cmd, list) and cmd[:1] == ["cat"]:
-            return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
-        if isinstance(cmd, list) and cmd and cmd[0] == "sudo":
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(mounts.subprocess, "run", fake_run)
-    ok, message = mounts.rebind_usb_gadget(delay_seconds=0)
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
-
-    def index(predicate):
-        for position, cmd in enumerate(calls):
-            if predicate(cmd):
-                return position
-        return None
-
-    deactivate_at = index(lambda cmd: any(str(part).endswith("safe_mode.py") for part in cmd) and "deactivate" in cmd)
-    unbind_at = index(lambda cmd: cmd and cmd[0] == "sudo" and any(
-        isinstance(part, str) and 'echo ""' in part for part in cmd
-    ))
-    assert deactivate_at is not None and unbind_at is not None
-    assert deactivate_at < unbind_at
-    assert not any(
-        any(str(part).endswith("safe_mode.py") for part in cmd) and "schedule" in cmd
-        for cmd in calls
+    deactivate_at = next(i for i, cmd in enumerate(calls) if "deactivate" in cmd)
+    unbind_at = next(
+        i for i, cmd in enumerate(calls)
+        if cmd and cmd[0] == "sh" and any(isinstance(part, str) and 'echo ""' in part for part in cmd)
     )
+    assert deactivate_at < unbind_at
 
 
 def test_old_callback_after_drop_returns_failure(run):

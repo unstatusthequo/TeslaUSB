@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
 """Enter recovery on the third unresolved boot in ten minutes.
 
-Primary completion is the record write, its directory sync, and exit 0,
-all strictly before 150 seconds of boot clock. A separate `commit` process
-then writes boot_commit only if that helper exited 0 and boot time is still
-before 150 seconds. The marker records observed_boot_s. Its own directory
-sync may finish at or after 150 seconds. The next boot resolves a primary
-boot only when the marker matches boot_id and activation and
-0 <= observed_boot_s < 150. A missing or lost marker leaves recovery in
-place. Revert unlinks the marker only. The 600-second fallback is a
-separate recovery release. Only a reboot clears /run.
-
-Physical media durability stays unproven. Unlinking the marker before the
-directory sync can let the marker reappear after power loss.
+`stable` must finish before 150 seconds. `commit` then writes the marker.
+The next boot resolves only a matching marker. A missing marker leaves
+recovery in place. The 600-second fallback is a separate release.
 """
 
 import fcntl
@@ -32,7 +23,8 @@ STATE_FILE = os.path.join(STATE_DIR, "boot_count")
 SAFE_MODE_FLAG = "/run/teslausb-safe-mode"
 GADGET_ROOT = "/sys/kernel/config/usb_gadget"
 UDC_FILE = "/sys/kernel/config/usb_gadget/teslausb/UDC"
-CAMERA_RO = "/sys/kernel/config/usb_gadget/teslausb/functions/mass_storage.usb0/lun.0/ro"
+CAMERA_RO = None
+CAMERA_FILE = None
 
 MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
@@ -79,10 +71,26 @@ def _usb_bound():
         return False
 
 
+def _camera_path(name):
+    override = CAMERA_RO if name == "ro" else CAMERA_FILE
+    if override:
+        return override
+    gadget = os.path.dirname(_udc_path())
+    return os.path.join(gadget, "functions/mass_storage.usb0/lun.0", name)
+
+
 def _camera_writable():
     try:
-        with open(CAMERA_RO) as f:
+        with open(_camera_path("ro")) as f:
             return f.read().strip() == "0"
+    except OSError:
+        return False
+
+
+def _camera_backed():
+    try:
+        with open(_camera_path("file")) as f:
+            return bool(f.read().strip())
     except OSError:
         return False
 
@@ -284,44 +292,58 @@ def _invalidate_locked(state):
         return False
 
 
+def _arm():
+    state = _same_boot_state()
+    if (
+        not state
+        or _legacy(state)
+        or not _usb_bound()
+        or not _camera_writable()
+        or not _camera_backed()
+    ):
+        return None
+    previous = dict(state)
+    # Every accepted bind starts a new activation. Reusing a generation
+    # after a failed drop would credit the previous presentation.
+    state["activation"] = int(state.get("activation") or 0) + 1
+    state["armed_boot_s"] = _boot_seconds()
+    state["bound"] = True
+    try:
+        _write_state(state)
+    except OSError:
+        _invalidate_locked(previous)
+        return None
+    return state["activation"]
+
+
 def arm():
     with _locked():
-        state = _same_boot_state()
-        if not state or _legacy(state) or not _usb_bound() or not _camera_writable():
-            return None
-        previous = dict(state)
-        # Every accepted bind starts a new activation. Reusing a generation
-        # after a failed drop would credit the previous presentation.
-        state["activation"] = int(state.get("activation") or 0) + 1
-        state["armed_boot_s"] = _boot_seconds()
-        state["bound"] = True
+        return _arm()
+
+
+def _drop():
+    state = _same_boot_state()
+    if not state or _legacy(state):
+        return True
+    if not state.get("bound"):
         try:
-            _write_state(state)
+            _sync_published_state()
         except OSError:
-            _invalidate_locked(previous)
-            return None
-        return state["activation"]
+            return False
+        return True
+    previous = dict(state)
+    state["bound"] = False
+    try:
+        _write_state(state)
+    except OSError:
+        _invalidate_locked(previous)
+        return False
+    return True
 
 
 def drop():
     with _locked():
-        state = _same_boot_state()
-        if not state or _legacy(state):
-            return True
-        if not state.get("bound"):
-            try:
-                _sync_published_state()
-            except OSError:
-                return False
-            return True
-        previous = dict(state)
-        state["bound"] = False
-        try:
-            _write_state(state)
-        except OSError:
-            _invalidate_locked(previous)
-            return False
-        return True
+        return _drop()
 
 
 def _continuous(state, generation):
@@ -329,6 +351,8 @@ def _continuous(state, generation):
         state.get("bound")
         and state.get("activation") == generation
         and _usb_bound()
+        and _camera_writable()
+        and _camera_backed()
         and type(state.get("armed_boot_s")) in (int, float)
     )
 
@@ -370,10 +394,10 @@ def commit_primary(generation):
             or not _continuous(state, generation)
         ):
             return False
+        _sync_published_state()
         now = _boot_seconds()
         if now >= PRIMARY_DEADLINE:
             return False
-        _sync_published_state()
         _write_commit({
             "boot_id": state["boot_id"],
             "kind": "primary",
@@ -435,8 +459,7 @@ def schedule_primary_timer(generation):
     )
     result = subprocess.run(
         [
-            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect",
-            "--property=CollectMode=inactive-or-failed", "--no-block",
+            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect", "--no-block",
             "--on-active=95s", "--timer-property=AccuracySec=1s",
             "/bin/sh", "-c", command,
         ],
@@ -445,16 +468,47 @@ def schedule_primary_timer(generation):
     return result.returncode == 0
 
 
+def primary_timer_active():
+    result = subprocess.run(
+        ["systemctl", "is-active", "--quiet", f"{PRIMARY_TIMER}.timer"],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0
+
+
 def activate():
     """Cancel any old timer, arm this bind, and schedule only that generation."""
-    if not cancel_primary_timer():
-        return False
-    generation = arm()
-    if generation is None:
-        return False
-    if _boot_seconds() + STABILITY_SECONDS >= PRIMARY_DEADLINE:
-        return False
-    return schedule_primary_timer(generation)
+    with _locked():
+        state = _same_boot_state()
+        if (
+            state
+            and not _legacy(state)
+            and state.get("bound")
+            and _usb_bound()
+            and _camera_writable()
+            and _camera_backed()
+            and primary_timer_active()
+        ):
+            return True
+        if not cancel_primary_timer():
+            print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
+            return False
+        generation = _arm()
+        if generation is None:
+            print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
+            return False
+        now = _boot_seconds()
+        if now + STABILITY_SECONDS >= PRIMARY_DEADLINE:
+            print(
+                f"USB activation was not scheduled: arm at {now:.3f}s leaves less than "
+                f"{STABILITY_SECONDS}s before {PRIMARY_DEADLINE}s.",
+                file=sys.stderr,
+            )
+            return False
+        if not schedule_primary_timer(generation):
+            print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
+            return False
+        return True
 
 
 def deactivate():
@@ -480,7 +534,7 @@ def main():
         return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|schedule|stable|commit|fallback|clear]",
+            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|stable|commit|fallback|clear]",
             file=sys.stderr,
         )
         return 1
@@ -514,15 +568,6 @@ def main():
 
     if action == "deactivate":
         return 0 if deactivate() else 1
-
-    if action == "schedule":
-        if len(sys.argv) < 3:
-            return 1
-        try:
-            generation = int(sys.argv[2])
-        except ValueError:
-            return 1
-        return 0 if schedule_primary_timer(generation) else 1
 
     if action == "stable":
         if len(sys.argv) < 3:

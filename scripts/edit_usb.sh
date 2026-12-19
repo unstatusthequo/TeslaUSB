@@ -13,6 +13,15 @@ log_timing() {
   echo "[TIMING] ${label}: ${elapsed}ms ($(date '+%H:%M:%S.%3N'))"
 }
 
+run_safe_mode() {
+  local helper="$SCRIPT_DIR/web/helpers/safe_mode.py"
+  if [ "$(id -u)" -eq 0 ]; then
+    timeout 30 python3 "$helper" "$@"
+  else
+    timeout 30 sudo -n /usr/bin/python3 "$helper" "$@"
+  fi
+}
+
 # Smart wait: polls until condition is true or timeout (much faster than fixed sleep)
 # Usage: wait_until "test -condition" 5 "description"
 wait_until() {
@@ -134,7 +143,7 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   # Unbind UDC FIRST - this disconnects the gadget from USB before touching mounts
   if [ -f "$CONFIGFS_GADGET/UDC" ]; then
     echo "  Unbinding UDC..."
-    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" deactivate >/dev/null ||
+    run_safe_mode deactivate >/dev/null ||
       echo "WARNING: USB activation was not invalidated after unbind." >&2
     echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
     # Brief settle time (reduced from 2s - unbind is synchronous)
@@ -144,6 +153,8 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   # Clear LUN backing files BEFORE removing functions
   # This releases the kernel's file references to the image files
   echo "  Clearing LUN backing files..."
+  run_safe_mode deactivate >/dev/null ||
+    echo "WARNING: USB activation was not invalidated after unbind." >&2
   for lun in "$CONFIGFS_GADGET"/functions/mass_storage.usb0/lun.*; do
     if [ -f "$lun/file" ]; then
       echo "" | sudo tee "$lun/file" > /dev/null 2>&1 || true
@@ -218,7 +229,7 @@ elif lsmod | grep -q '^g_mass_storage'; then
   # Try to unbind the UDC (USB Device Controller) first to cleanly disconnect
   UDC_DIR="/sys/class/udc"
   if [ -d "$UDC_DIR" ]; then
-    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" deactivate >/dev/null ||
+    run_safe_mode deactivate >/dev/null ||
       echo "WARNING: USB activation was not invalidated after unbind." >&2
     for udc in "$UDC_DIR"/*; do
       if [ -e "$udc" ]; then

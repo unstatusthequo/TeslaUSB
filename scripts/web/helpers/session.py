@@ -149,23 +149,17 @@ def finish():
             bound = UDC.read_text().strip()
         except FileNotFoundError:
             bound = False
+        try:
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            if result.returncode != 0:
+                print('USB stability bookkeeping failed:', result.stderr or result.returncode, file=sys.stderr)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            print('USB stability bookkeeping failed:', error, file=sys.stderr)
         if bound:
-            try:
-                subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
-                    capture_output=True, text=True, check=False, timeout=30,
-                )
-            except (subprocess.TimeoutExpired, OSError):
-                pass
             UDC.write_text('\n')
-        else:
-            try:
-                subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
-                    capture_output=True, text=True, check=False, timeout=30,
-                )
-            except (subprocess.TimeoutExpired, OSError):
-                pass
         os.sync()
         data['phase'] = 'orderly'
         _write(data, directory)

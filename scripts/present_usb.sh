@@ -21,13 +21,22 @@ log_timing() {
   echo "[TIMING] ${label}: ${elapsed}ms ($(date '+%H:%M:%S.%3N'))"
 }
 
+run_safe_mode() {
+  local helper="$SCRIPT_DIR/web/helpers/safe_mode.py"
+  if [ "$(id -u)" -eq 0 ]; then
+    timeout 30 python3 "$helper" "$@"
+  else
+    timeout 30 sudo -n /usr/bin/python3 "$helper" "$@"
+  fi
+}
+
 activate_usb_stability() {
-  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" activate >/dev/null ||
+  run_safe_mode activate >/dev/null ||
     echo "WARNING: USB activation was not recorded for stability." >&2
 }
 
 deactivate_usb_stability() {
-  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" deactivate >/dev/null ||
+  run_safe_mode deactivate >/dev/null ||
     echo "WARNING: USB activation was not invalidated after unbind." >&2
 }
 
@@ -292,6 +301,7 @@ if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
     fi
 
     # Clear LUN backing files to release kernel file references
+    deactivate_usb_stability
     for lun in "$CONFIGFS_GADGET"/functions/mass_storage.usb0/lun.*; do
       if [ -f "$lun/file" ]; then
         echo "" | sudo tee "$lun/file" > /dev/null 2>&1 || true
@@ -393,6 +403,7 @@ echo 1 | sudo tee functions/mass_storage.usb0/stall > /dev/null
 echo 1 | sudo tee functions/mass_storage.usb0/lun.0/removable > /dev/null
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/ro > /dev/null  # Read-write for Tesla to record
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/cdrom > /dev/null
+deactivate_usb_stability
 echo "$IMG_CAM" | sudo tee functions/mass_storage.usb0/lun.0/file > /dev/null
 
 # Configure LUN 1: Lightshow (READ-ONLY)
@@ -430,6 +441,7 @@ if [ -z "$UDC_DEVICE" ]; then
 fi
 
 echo "Binding to UDC: $UDC_DEVICE"
+deactivate_usb_stability
 echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
 activate_usb_stability
 
