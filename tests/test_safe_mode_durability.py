@@ -43,8 +43,8 @@ def test_same_boot_retries_directory_sync(tmp_path, monkeypatch, stable):
         action()
     published = path.stat()
     if stable:
-        assert safe._read_state()["stable"] is True
-        assert safe._read_state()["complete"] is True
+        assert safe._read_state()["primary_activation"] == 1
+        assert safe._read_state()["stable"] is False
     else:
         assert safe._read_state()["stable"] is False
     with pytest.raises(OSError, match="directory sync"):

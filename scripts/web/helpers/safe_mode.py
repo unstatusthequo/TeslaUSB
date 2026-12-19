@@ -147,7 +147,7 @@ def _clear_commit():
 
 
 def _resolved(state):
-    if not state:
+    if not state or state.get("unresolved"):
         return False
     if _legacy(state):
         return bool(state.get("stable"))
@@ -161,7 +161,7 @@ def _resolved(state):
         marker.get("kind") == "primary"
         and type(marker.get("activation")) is int
         and marker["activation"] >= 1
-        and marker.get("activation") == state.get("stable_activation")
+        and marker.get("activation") == state.get("primary_activation")
         and type(observed) in (int, float)
         and math.isfinite(observed)
         and 0 <= observed < PRIMARY_DEADLINE
@@ -187,7 +187,6 @@ def _read_state():
             type(data.get("activation")) is int
             and data["activation"] >= 0
             and isinstance(data.get("bound"), bool)
-            and isinstance(data.get("complete"), bool)
             and (
                 data.get("armed_boot_s") is None
                 or (
@@ -197,7 +196,7 @@ def _read_state():
                 )
             )
         ):
-            return None
+            data["unresolved"] = True
         return data
     except (FileNotFoundError, ValueError):
         pass
@@ -239,7 +238,7 @@ def _fresh_boot_state(boot_id, count, first_ts):
         activation=0,
         armed_boot_s=None,
         bound=False,
-        complete=False,
+        primary_activation=None,
     )
 
 
@@ -269,7 +268,7 @@ def check_and_increment():
 
 def _same_boot_state():
     state = _read_state()
-    if not state or state["boot_id"] != _boot_id():
+    if not state or state["boot_id"] != _boot_id() or state.get("unresolved"):
         return None
     return state
 
@@ -278,8 +277,6 @@ def _invalidate_locked(state):
     state["activation"] = int(state.get("activation") or 0) + 1
     state["armed_boot_s"] = None
     state["bound"] = False
-    if not state.get("complete"):
-        state["stable"] = False
     try:
         _write_state(state)
         return True
@@ -298,8 +295,6 @@ def arm():
         state["activation"] = int(state.get("activation") or 0) + 1
         state["armed_boot_s"] = _boot_seconds()
         state["bound"] = True
-        if not state.get("complete"):
-            state["stable"] = False
         try:
             _write_state(state)
         except OSError:
@@ -321,8 +316,6 @@ def drop():
             return True
         previous = dict(state)
         state["bound"] = False
-        if not state.get("complete"):
-            state["stable"] = False
         try:
             _write_state(state)
         except OSError:
@@ -357,18 +350,10 @@ def mark_primary(generation):
             or now >= PRIMARY_DEADLINE
         ):
             return False
-        if (
-            state.get("complete")
-            and state.get("stable_kind") == "primary"
-            and state.get("stable_activation") == generation
-        ):
+        if state.get("primary_activation") == generation:
             _sync_published_state()
             return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
-        state["stable"] = True
-        state["complete"] = True
-        state["stable_kind"] = "primary"
-        state["stable_activation"] = generation
-        state["stable_boot_s"] = now
+        state["primary_activation"] = generation
         _write_state(state)
         return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
 
@@ -381,15 +366,14 @@ def commit_primary(generation):
             not state
             or _legacy(state)
             or generation is None
-            or state.get("stable_kind") != "primary"
-            or state.get("stable_activation") != generation
-            or not state.get("complete")
+            or state.get("primary_activation") != generation
             or not _continuous(state, generation)
         ):
             return False
         now = _boot_seconds()
         if now >= PRIMARY_DEADLINE:
             return False
+        _sync_published_state()
         _write_commit({
             "boot_id": state["boot_id"],
             "kind": "primary",
@@ -400,20 +384,21 @@ def commit_primary(generation):
 
 
 def mark_fallback():
+    if _boot_seconds() < WINDOW_SECONDS:
+        return False
     with _locked():
         state = _same_boot_state()
         if not state:
-            return
+            return False
         if _resolved(state):
             _sync_published_state()
-            return
-        state["stable"] = True
-        state["complete"] = True
-        state["stable_kind"] = "fallback"
-        _write_state(state)
+            return True
         if _legacy(state):
-            return
+            state["stable"] = True
+            _write_state(state)
+            return True
         _write_commit({"boot_id": state["boot_id"], "kind": "fallback"})
+        return True
 
 
 PRIMARY_TIMER = "teslausb-primary-stable"
@@ -544,8 +529,7 @@ def main():
             # The old 600 s unit calls bare stable. The old 95 s unit does too,
             # so bare stable is a fallback only after the 600 s window.
             if _boot_seconds() >= WINDOW_SECONDS:
-                mark_fallback()
-                return 0
+                return 0 if mark_fallback() else 1
             print(
                 "stable requires the activation generation. "
                 "Upgrade present_usb_on_boot.service and teslausb-safe-mode.service together.",
@@ -570,8 +554,7 @@ def main():
     if action in ("fallback", "clear"):
         if action == "clear":
             time.sleep(WINDOW_SECONDS)
-        mark_fallback()
-        return 0
+        return 0 if mark_fallback() else 1
 
     print(f"Unknown action: {action}", file=sys.stderr)
     return 1

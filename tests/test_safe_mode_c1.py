@@ -2,6 +2,7 @@
 import os
 import stat
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -24,8 +25,8 @@ def test_failed_revert_after_late_check_keeps_recovery(run, monkeypatch, tmp_pat
         if not stat.S_ISDIR(os.fstat(fd).st_mode):
             return
         state = safe._read_state()
-        seen.append((state.get("stable"), state.get("complete")))
-        if (state.get("stable"), state.get("complete")) == (True, True) and not seen[1:]:
+        seen.append(state.get("primary_activation"))
+        if state.get("primary_activation") == activation and not seen[1:]:
             safe._boot_seconds = lambda: 150.0
 
     with monkeypatch.context() as patch:
@@ -62,7 +63,7 @@ def test_exit_immediately_after_complete_replace_keeps_recovery(run, monkeypatch
     def exit_after_complete(src, dst):
         real_replace(src, dst)
         state = safe._read_state()
-        if state and state.get("complete") and state.get("stable"):
+        if state and state.get("primary_activation") == activation:
             raise SystemExit("exited after replace")
 
     with monkeypatch.context() as patch:
@@ -97,7 +98,7 @@ def test_drop_during_primary_write_cannot_restore_the_old_generation(run, monkey
 
     def racing_write(state):
         nonlocal worker
-        if state.get("stable") and state.get("complete") and worker is None:
+        if state.get("primary_activation") == activation and worker is None:
             started.set()
             worker = threading.Thread(target=rebind)
             worker.start()
@@ -158,8 +159,7 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     assert run(1, 0) == run(2, 60) == (0, False)
     state = safe._read_state()
     state.update(
-        stable=True, complete=True, stable_kind="primary",
-        stable_activation=1, stable_boot_s=-1, activation=1, bound=True,
+        primary_activation=1, activation=1, bound=True, armed_boot_s=40.0,
     )
     Path(safe.STATE_FILE).write_text(json.dumps(state))
     Path(safe.STATE_DIR, "boot_commit").write_text(json.dumps({
@@ -345,7 +345,29 @@ def test_nonfinite_armed_boot_s_is_rejected(run):
     state = safe._read_state()
     state["armed_boot_s"] = float("inf")
     Path(safe.STATE_FILE).write_text(json.dumps(state))
-    assert safe._read_state() is None
+    kept = safe._read_state()
+    assert kept is not None
+    assert kept["count"] == 1
+    assert kept.get("unresolved") is True
+
+
+def test_corrupt_armed_boot_s_keeps_the_unresolved_streak(run):
+    from pathlib import Path
+    import json
+
+    assert run(1, 0) == run(2, 60) == (0, False)
+    state = safe._read_state()
+    assert state["count"] == 2
+    state["armed_boot_s"] = "nope"
+    Path(safe.STATE_FILE).write_text(json.dumps(state))
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_fallback_before_600s_does_not_release_recovery(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert run(2, 200, "fallback")[0] == 1
+    assert not (Path(safe.STATE_DIR) / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
 
 
 @pytest.mark.parametrize("finish_ms", [140000, 149999, 150000, 150001])
@@ -361,7 +383,7 @@ def test_completion_sync(run, monkeypatch, tmp_path, finish_ms):
             return
         assert os.path.samestat(os.fstat(fd), tmp_path.stat())
         state = safe._read_state()
-        if (state.get("stable"), state.get("complete")) == (True, True) and not delayed:
+        if state.get("primary_activation") == activation and not delayed:
             safe._boot_seconds = lambda: finish_ms / 1000
             delayed.append(True)
 

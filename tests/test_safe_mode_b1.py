@@ -59,7 +59,7 @@ def test_final_sync(two_unresolved, monkeypatch, tmp_path, finish_ms):
         if result[0] == 0:
             result = two_unresolved(2, 60 + finish_ms / 1000, f"commit {generation}")
     assert completed
-    stable = safe._read_state().get("complete") and safe._read_state()["stable"]
+    stable = safe._read_state().get("primary_activation") is not None
     outcome = next_boot(two_unresolved, 240)
     if finish_ms < 150000:
         assert (result, bool(stable), outcome) == ((0, False), True, (0, False, 1))
@@ -79,7 +79,7 @@ def test_stale_same_boot_callback(run):
     new = run.arm(2, 160 + 70)
     assert new != old
     result = run(2, 160 + 126, f"stable {old}")
-    stable = bool(safe._read_state().get("complete") and safe._read_state()["stable"])
+    stable = safe._read_state().get("primary_activation") is not None
     outcome = next_boot(run, 300)  # reset at +140, before +70 + 95
     assert outcome == (2, True, 3), (
         f"stale callback after only 56s erased recovery: {result=} {stable=} {outcome=}"
@@ -93,7 +93,7 @@ def test_continuity_boundary(run, elapsed, expect_stable):
     result = run(2, 60 + 40 + elapsed, f"stable {generation}")
     if result[0] == 0:
         assert run(2, 60 + 40 + elapsed, f"commit {generation}") == (0, False)
-    resolved = bool(safe._read_state().get("complete") and safe._read_state()["stable"])
+    resolved = safe._read_state().get("primary_activation") is not None
     if expect_stable:
         assert resolved is True
         assert next_boot(run, 240) == (0, False, 1)
@@ -107,7 +107,7 @@ def test_late_arm_budget_already_impossible(run):
     assert run(1, 0) == run(2, 60) == (0, False)
     generation = run.arm(2, 60 + 55)
     run(2, 60 + 150, f"stable {generation}")
-    assert not (safe._read_state().get("complete") and safe._read_state()["stable"])
+    assert safe._read_state().get("primary_activation") is None
     assert next_boot(run, 240) == (2, True, 3)
 
 
@@ -116,7 +116,7 @@ def test_disconnect_during_wait_refuses_primary(run):
     generation = run.arm(2, 60 + 30)
     run.drop(2, 60 + 60)
     run(2, 60 + 126, f"stable {generation}")
-    assert not (safe._read_state().get("complete") and safe._read_state()["stable"])
+    assert safe._read_state().get("primary_activation") is None
     assert next_boot(run, 240) == (2, True, 3)
 
 
@@ -126,7 +126,7 @@ def test_duplicate_callback_is_idempotent(run):
     assert finish_primary(run, 1, 135, generation) == (0, False)
     first = dict(safe._read_state())
     assert finish_primary(run, 1, 136, generation) == (0, False)
-    assert safe._read_state()["complete"] is True
+    assert safe._read_state()["primary_activation"] == generation
     assert safe._read_state()["count"] == first["count"]
     assert run(2, 240) == (0, False)
 
@@ -147,8 +147,8 @@ def test_interruption_after_publication_does_not_clear_recovery(run, monkeypatch
         with pytest.raises(OSError, match="directory sync interrupted"):
             run(2, 200, f"stable {generation}")
     published = safe._read_state()
-    assert published["stable"] is True
-    assert published.get("complete") is True
+    assert published.get("primary_activation") == generation
+    assert published["stable"] is False
     assert next_boot(run, 240) == (2, True, 3)
 
 
