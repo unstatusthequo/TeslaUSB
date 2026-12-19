@@ -213,6 +213,84 @@ def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_pa
     assert ok, message
 
 
+def test_commit_sync_failure_on_retry_keeps_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    sync = os.fsync
+    directory_syncs = []
+
+    def fail_second_state_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            directory_syncs.append("state")
+            if len(directory_syncs) == 2:
+                raise OSError("directory sync interrupted")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_second_state_sync)
+        with pytest.raises(OSError, match="directory sync interrupted"):
+            run(2, 200, f"stable {activation}")
+
+    def fail_commit_sync(fd):
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and (tmp_path / "boot_commit").exists()
+        ):
+            raise OSError("commit directory sync interrupted")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_commit_sync)
+        try:
+            run(2, 180, f"stable {activation}")
+        except OSError:
+            pass
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_fresh_commit_directory_sync_failure_keeps_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    sync = os.fsync
+
+    def fail_commit_sync(fd):
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and (tmp_path / "boot_commit").exists()
+        ):
+            raise OSError("commit directory sync interrupted")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_commit_sync)
+        with pytest.raises(OSError, match="commit directory sync interrupted"):
+            run(2, 200, f"stable {activation}")
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_crossing_150_at_commit_sync_keeps_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    original = os.fsync
+    crossed = []
+
+    def late_commit_sync(fd):
+        original(fd)
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and (tmp_path / "boot_commit").exists()
+            and not crossed
+        ):
+            crossed.append(True)
+            safe._boot_seconds = lambda: 150.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", late_commit_sync)
+        run(2, 200, f"stable {activation}")
+    assert crossed
+    assert next_boot(run) == (2, True, 3)
+
+
 def test_bare_stable_does_not_release_recovery(run):
     assert run(1, 0) == run(2, 60) == (0, False)
     assert run(2, 200, "stable") == (1, False)
