@@ -225,6 +225,8 @@ elif lsmod | grep -q '^g_mass_storage'; then
         echo "" | sudo tee /sys/kernel/config/usb_gadget/*/UDC 2>/dev/null || true
       fi
     done
+    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
+      echo "WARNING: USB activation was not invalidated after unbind." >&2
     sleep 1
   fi
 

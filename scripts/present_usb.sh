@@ -34,11 +34,14 @@ invalidate_usb_activation() {
 schedule_primary_stability() {
   local activation
   activation="$(python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" current 2>/dev/null)" || return 0
+  systemctl reset-failed teslausb-primary-stable.timer teslausb-primary-stable.service >/dev/null 2>&1 || true
   systemctl stop teslausb-primary-stable.timer teslausb-primary-stable.service >/dev/null 2>&1 || true
-  systemd-run --unit=teslausb-primary-stable --no-block --on-active=95s \
-    --timer-property=AccuracySec=1s \
+  if ! systemd-run --unit=teslausb-primary-stable --collect --property=CollectMode=inactive-or-failed \
+    --no-block --on-active=95s --timer-property=AccuracySec=1s \
     /usr/bin/python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" stable "$activation" \
-    >/dev/null 2>&1 || true
+    >/dev/null 2>&1; then
+    echo "WARNING: USB stability timer was not scheduled." >&2
+  fi
 }
 
 # Smart wait with verification - replaces fixed sleeps for safety with speed

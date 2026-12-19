@@ -6,4 +6,7 @@ cd "$root"
 python3 -m pytest -vv --tb=short \
   tests/test_safe_mode_b1.py \
   tests/test_safe_mode.py \
-  tests/test_safe_mode_durability.py
+  tests/test_safe_mode_durability.py \
+  tests/test_safe_mode_c1.py \
+  tests/test_qa_interruption.py \
+  tests/test_qa_completion.py

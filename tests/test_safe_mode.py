@@ -164,6 +164,9 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     present_text = present.read_text()
     assert "schedule_primary_stability" in present_text
     assert "teslausb-primary-stable" in present_text
+    assert "reset-failed" in present_text
+    assert "reset-failed" in usb_post
+    assert "is-active --quiet teslausb-primary-stable.timer" in usb_post
     fallback = check["ExecStartPost"]
     fallback_cmd = shlex.split(fallback)
     assert fallback_cmd[0] == "-/usr/bin/systemd-run"

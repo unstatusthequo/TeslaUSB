@@ -5,7 +5,7 @@
 ### Hardware watchdog
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) keeps the existing watchdog owner and reports the observed timeout. Setup retires the old TeslaUSB daemon device request only when systemd owns the active Broadcom watchdog. It skips package autoremove. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
-- Primary USB stability now records an activation generation, requires 95 continuous seconds, and accepts completion only strictly before 150 seconds of boot clock. A callback from an earlier presentation cannot clear recovery. The 600-second timer remains a labeled fallback.
+- Primary USB stability records an activation generation and requires 95 continuous seconds. The next boot clears recovery only when a commit marker matches a completed record whose boot time is strictly before 150 seconds. A callback from an earlier presentation does not clear recovery. The 600-second timer remains a labeled fallback. The stability signal does not verify a recorded clip, and fresh installs still need an operator check that a watchdog owner is active.
 
 ### Private alerts
 

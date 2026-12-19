@@ -1097,10 +1097,18 @@ def rebind_usb_gadget(delay_seconds=1):
         logger.info(f"Found gadget UDC file: {udc_file}")
 
         helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
-        subprocess.run(
-            [sys.executable, helper, "drop"],
-            capture_output=True, text=True, check=False, timeout=5,
-        )
+
+        def note_stability(args):
+            try:
+                return subprocess.run(
+                    [sys.executable, helper, *args],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+            except (subprocess.TimeoutExpired, OSError) as error:
+                logger.warning("USB stability bookkeeping failed: %s", error)
+                return None
+
+        note_stability(["drop"])
 
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
@@ -1144,27 +1152,30 @@ def rebind_usb_gadget(delay_seconds=1):
         )
 
         if result.returncode == 0:
-            subprocess.run(
-                [sys.executable, helper, "arm"],
-                capture_output=True, text=True, check=False, timeout=5,
-            )
-            current = subprocess.run(
-                [sys.executable, helper, "current"],
-                capture_output=True, text=True, check=False, timeout=5,
-            )
-            activation = (current.stdout or "").strip()
-            if current.returncode == 0 and activation.isdigit():
-                subprocess.run(
-                    ["systemctl", "stop", "teslausb-primary-stable.timer",
-                     "teslausb-primary-stable.service"],
-                    capture_output=True, text=True, check=False, timeout=5,
-                )
-                subprocess.run(
-                    ["systemd-run", "--unit=teslausb-primary-stable", "--no-block",
-                     "--on-active=95s", "--timer-property=AccuracySec=1s",
-                     sys.executable, helper, "stable", activation],
-                    capture_output=True, text=True, check=False, timeout=5,
-                )
+            armed = note_stability(["arm"])
+            current = note_stability(["current"]) if armed and armed.returncode == 0 else None
+            activation = (current.stdout or "").strip() if current else ""
+            if current and current.returncode == 0 and activation.isdigit():
+                try:
+                    subprocess.run(
+                        ["systemctl", "reset-failed", "teslausb-primary-stable.timer",
+                         "teslausb-primary-stable.service"],
+                        capture_output=True, text=True, check=False, timeout=5,
+                    )
+                    subprocess.run(
+                        ["systemctl", "stop", "teslausb-primary-stable.timer",
+                         "teslausb-primary-stable.service"],
+                        capture_output=True, text=True, check=False, timeout=5,
+                    )
+                    subprocess.run(
+                        ["systemd-run", "--unit=teslausb-primary-stable", "--collect",
+                         "--property=CollectMode=inactive-or-failed", "--no-block",
+                         "--on-active=95s", "--timer-property=AccuracySec=1s",
+                         sys.executable, helper, "stable", activation],
+                        capture_output=True, text=True, check=False, timeout=5,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as error:
+                    logger.warning("USB stability timer was not scheduled: %s", error)
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

@@ -151,6 +151,13 @@ def finish():
             bound = False
         if bound:
             UDC.write_text('\n')
+        try:
+            subprocess.run(
+                [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'drop'],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
         os.sync()
         data['phase'] = 'orderly'
         _write(data, directory)
