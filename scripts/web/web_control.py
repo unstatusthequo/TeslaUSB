@@ -184,7 +184,7 @@ def _check_stability_access(directory, runner=subprocess.run):
     for args in (["activate"], ["deactivate"], ["deactivate", "--unless-pending"]):
         try:
             result = runner(
-                ["sudo", "-n", "-l", "/usr/bin/python3", helper, *args],
+                ["sudo", "-n", "-l", "/usr/bin/python3", "-I", helper, *args],
                 capture_output=True, timeout=2, check=False,
             )
         except (OSError, subprocess.TimeoutExpired):

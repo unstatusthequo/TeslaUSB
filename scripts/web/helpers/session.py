@@ -153,9 +153,9 @@ def finish():
             UDC.write_text('\n')
         os.sync()
         helper = str(Path(__file__).with_name('safe_mode.py'))
-        command = [sys.executable, helper, 'deactivate']
+        command = [sys.executable, '-I', helper, 'deactivate']
         if os.geteuid() != 0:
-            command = ['sudo', '-n', '/usr/bin/python3', helper, 'deactivate']
+            command = ['sudo', '-n', '/usr/bin/python3', '-I', helper, 'deactivate']
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, check=False, timeout=5,

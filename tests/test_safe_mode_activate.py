@@ -292,7 +292,7 @@ def test_rebind_uses_sudo_when_not_root(monkeypatch, tmp_path):
     assert ok, message
     helper_calls = [cmd for cmd in calls if any(str(part).endswith("safe_mode.py") for part in cmd)]
     assert helper_calls
-    assert all(cmd[:3] == ["sudo", "-n", "/usr/bin/python3"] for cmd in helper_calls)
+    assert all(cmd[:4] == ["sudo", "-n", "/usr/bin/python3", "-I"] for cmd in helper_calls)
 
 
 def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, caplog):
@@ -558,6 +558,7 @@ def test_schedule_primary_timer_passes_both_generations(monkeypatch):
     monkeypatch.setattr(safe.subprocess, "run", fake_run)
     assert safe.schedule_primary_timer(7) is True
     command = seen[0][-1]
+    assert command.count("/usr/bin/python3 -I ") == 2
     assert "stable 7 &&" in command
     assert "commit 7" in command
 
@@ -780,7 +781,7 @@ def test_web_startup_checks_exact_sudo_commands(monkeypatch):
     setup = (REPO / "setup_usb.sh").read_text().replace("$GADGET_DIR", str(REPO))
     assert len(checked) == 3
     for cmd in checked:
-        assert cmd[:3] == ["sudo", "-n", "-l"]
+        assert cmd[:5] == ["sudo", "-n", "-l", "/usr/bin/python3", "-I"]
         assert "NOPASSWD: " + " ".join(cmd[3:]) + "\n" in setup
 
 
@@ -857,3 +858,27 @@ def test_fresh_bind_does_not_reuse_interleaved_activation(run, monkeypatch):
     assert run(1, 115, f"stable {stale}")[0] == 1
     assert run(1, 115, f"stable {fresh}")[0] == 1
     assert run(1, 120, f"stable {fresh}")[0] == 0
+
+
+def test_retry_after_helper_timeout_requires_current_boot_flag(tmp_path, monkeypatch, run):
+    import json
+
+    flag = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(flag))
+    assert run(1, 0) == (0, False)
+    current = safe._boot_id()
+    for contents, expected in (("{", 1), ("[]", 1), ('{"boot_id":"stale"}', 1),
+                               (json.dumps({"boot_id": current}), 0)):
+        flag.write_text(contents)
+        assert run(1, 20, "confirm-poison")[0] == expected
+
+
+def test_retry_can_confirm_flag_after_both_writers_time_out():
+    script = _present_functions() + """
+BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic
+timeout() { [[ "$*" == *" confirm-poison" ]] && return 0; return 124; }
+deactivate_usb_stability
+"""
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
+    assert result.returncode == 0, result.stderr
+    assert "Poisoned" in result.stderr

@@ -1504,9 +1504,9 @@ $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/lsof
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/kill
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/sync
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/timeout
-$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 $GADGET_DIR/scripts/web/helpers/safe_mode.py activate
-$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 $GADGET_DIR/scripts/web/helpers/safe_mode.py deactivate
-$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 $GADGET_DIR/scripts/web/helpers/safe_mode.py deactivate --unless-pending
+$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 -I $GADGET_DIR/scripts/web/helpers/safe_mode.py activate
+$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 -I $GADGET_DIR/scripts/web/helpers/safe_mode.py deactivate
+$TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/python3 -I $GADGET_DIR/scripts/web/helpers/safe_mode.py deactivate --unless-pending
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/nsenter
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/sed
 $TARGET_USER ALL=(ALL) NOPASSWD: /usr/bin/pkill
@@ -1981,8 +1981,7 @@ if [ ! -d /sys/class/udc ] || [ -z "$(ls -A /sys/class/udc 2>/dev/null)" ]; then
     echo "  2. After reboot, the USB gadget will be automatically enabled"
     echo "  3. Access the web interface at: http://$(hostname -I | awk '{print $1}'):$WEB_PORT/"
     echo ""
-    echo "The system is configured and ready, but requires a reboot to activate"
-    echo "the USB gadget hardware support."
+    echo "Reboot to activate USB gadget hardware support."
     echo "============================================"
     if [ "${watchdog_status:-0}" -ne 0 ]; then
         echo "ERROR: Setup finished without a verified watchdog owner."
@@ -1994,8 +1993,8 @@ fi
 echo "USB gadget hardware detected. Switching to present mode..."
 "$GADGET_DIR/scripts/present_usb.sh"
 echo
-echo "Setup complete! The Pi is now in present mode."
 if [ "${watchdog_status:-0}" -ne 0 ]; then
     echo "ERROR: Setup finished without a verified watchdog owner."
     exit 1
 fi
+echo "Setup complete! The Pi is now in present mode."

@@ -633,3 +633,20 @@ def test_setup_preserves_operator_dropin_and_priority(pi):
     assert not watchdog.check(pi, setup=True)
     assert dropin.read_text() == custom
     assert "rm -f /etc/systemd/system/watchdog.service.d/teslausb-priority.conf" not in (REPO / "cleanup.sh").read_text()
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_setup_only_announces_success_with_a_verified_owner(tmp_path, status):
+    setup = (REPO / "setup_usb.sh").read_text()
+    script = tmp_path / "scripts/present_usb.sh"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\necho presented\n")
+    script.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-ec", setup[setup.index('echo "USB gadget hardware detected.'):]],
+        env=dict(os.environ, GADGET_DIR=str(tmp_path), watchdog_status=str(status)),
+        capture_output=True, text=True,
+    )
+    assert "presented" in result.stdout
+    assert result.returncode == status
+    assert ("Setup complete!" in result.stdout) == (status == 0)

@@ -23,14 +23,14 @@ log_timing() {
 
 run_safe_mode() {
   local helper="$SCRIPT_DIR/web/helpers/safe_mode.py" budget=30
-  # Leave time for binding even if both boot retry commands stall.
+  # Leave time for binding even if boot retry bookkeeping stalls.
   if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "$1" != activate ]; then
     budget=5
   fi
   if [ "$(id -u)" -eq 0 ]; then
-    timeout "$budget" /usr/bin/python3 "$helper" "$@"
+    timeout "$budget" /usr/bin/python3 -I "$helper" "$@"
   else
-    timeout "$budget" sudo -n /usr/bin/python3 "$helper" "$@"
+    timeout "$budget" sudo -n /usr/bin/python3 -I "$helper" "$@"
   fi
 }
 
@@ -53,7 +53,8 @@ deactivate_usb_stability() {
       return 0
     fi
     # Python also exits 2 for a missing script. Confirm poison explicitly.
-    if run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null; then
+    if run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null ||
+       run_safe_mode confirm-poison >/dev/null; then
       echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
       POISONED=1
       return 0

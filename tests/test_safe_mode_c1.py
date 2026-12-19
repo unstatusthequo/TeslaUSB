@@ -759,3 +759,21 @@ def test_web_rebind_refuses_during_shutdown(monkeypatch, tmp_path):
         assert not calls
     finally:
         os.close(fd)
+
+
+def test_failed_fallback_sync_does_not_release_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == (0, False)
+    sync = os.fsync
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and (tmp_path / "boot_commit").exists():
+            raise OSError("fallback sync")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_directory_sync)
+        with pytest.raises(OSError, match="fallback sync"):
+            run(1, 600, "fallback")
+    assert not safe._resolved(safe._read_state())
+    assert run(1, 601, "fallback") == (0, False)
+    assert safe._resolved(safe._read_state())

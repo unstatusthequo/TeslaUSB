@@ -1117,9 +1117,9 @@ def _rebind_in_session(delay_seconds):
         helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
 
         def note_stability(args):
-            command = [sys.executable, helper, *args]
+            command = [sys.executable, "-I", helper, *args]
             if os.geteuid() != 0:
-                command = ["sudo", "-n", "/usr/bin/python3", helper, *args]
+                command = ["sudo", "-n", "/usr/bin/python3", "-I", helper, *args]
             try:
                 result = subprocess.run(
                     command,

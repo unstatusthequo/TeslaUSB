@@ -167,7 +167,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     check = unit("teslausb-safe-mode")["Service"]
     usb = unit("present_usb_on_boot")
     helper = "__GADGET_DIR__/scripts/web/helpers/safe_mode.py"
-    assert check["ExecStart"] == f"/usr/bin/python3 {helper} check"
+    assert check["ExecStart"] == f"/usr/bin/python3 -I {helper} check"
     assert check["SuccessExitStatus"] == "2"
     assert usb["Unit"]["ConditionPathExists"] == "!/run/teslausb-safe-mode"
     assert "teslausb-safe-mode.service" in usb["Unit"]["After"].split()
@@ -187,7 +187,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert "--no-block" in fallback_cmd
     assert "--on-active=600s" in fallback_cmd
     assert "--timer-property=AccuracySec=1s" in fallback_cmd
-    assert fallback_cmd[-3:] == ["/usr/bin/python3", helper, "fallback"]
+    assert fallback_cmd[-4:] == ["/usr/bin/python3", "-I", helper, "fallback"]
 
 
 @pytest.mark.parametrize("reset", [15, 60], ids=["bcm2835-clamp", "trixie"])

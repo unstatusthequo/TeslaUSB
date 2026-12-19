@@ -390,19 +390,22 @@ def _continuous(state, generation):
     )
 
 
-def _poisoned():
-    if _revoked(_boot_id()):
-        return True
+def _runtime_poison():
+    """An unreadable flag blocks credit but cannot authorize a boot retry."""
     try:
         with open(POISON_FILE) as handle:
             data = json.load(handle)
+        if not isinstance(data, dict) or not isinstance(data.get("boot_id"), str):
+            return None
+        return data["boot_id"] == _boot_id()
     except FileNotFoundError:
         return False
     except (ValueError, OSError):
-        return True
-    if not isinstance(data, dict) or not isinstance(data.get("boot_id"), str):
-        return True
-    return data["boot_id"] == _boot_id()
+        return None
+
+
+def _poisoned():
+    return _revoked(_boot_id()) or _runtime_poison() is not False
 
 
 def poison_primary(reason):
@@ -473,21 +476,12 @@ def commit_primary(generation):
         now = _boot_seconds()
         if now >= PRIMARY_DEADLINE:
             return False
-        try:
-            _write_commit({
-                "boot_id": state["boot_id"],
-                "kind": "primary",
-                "activation": generation,
-                "observed_boot_s": now,
-            })
-            if not _poisoned() and _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE:
-                return True
-        except OSError:
-            # A failed directory sync can leave the rename visible.
-            _clear_commit()
-            raise
-        _clear_commit()
-        return False
+        return _publish_commit(state, {
+            "boot_id": state["boot_id"],
+            "kind": "primary",
+            "activation": generation,
+            "observed_boot_s": now,
+        })
 
 
 def mark_fallback():
@@ -507,11 +501,23 @@ def mark_fallback():
             state["stable"] = True
             _write_state(state)
             return True
-        _write_commit({"boot_id": state["boot_id"], "kind": "fallback"})
-        if _poisoned():
-            _clear_commit()
-            return False
-        return True
+        return _publish_commit(state, {"boot_id": state["boot_id"], "kind": "fallback"})
+
+
+def _publish_commit(state, token):
+    try:
+        _write_commit(token)
+        if not _poisoned() and (
+            token["kind"] == "fallback"
+            or (_continuous(state, token["activation"]) and _boot_seconds() < PRIMARY_DEADLINE)
+        ):
+            return True
+    except OSError:
+        # A failed directory sync can leave the rename visible.
+        _clear_commit()
+        raise
+    _clear_commit()
+    return False
 
 
 PRIMARY_TIMER = "teslausb-primary-stable"
@@ -554,8 +560,8 @@ def schedule_primary_timer(generation):
         return False
     helper = shlex.quote(os.path.abspath(__file__))
     command = (
-        f"/usr/bin/python3 {helper} stable {int(generation)} && "
-        f"exec /usr/bin/python3 {helper} commit {int(generation)}"
+        f"/usr/bin/python3 -I {helper} stable {int(generation)} && "
+        f"exec /usr/bin/python3 -I {helper} commit {int(generation)}"
     )
     result = _run_timer_command(
         [
@@ -694,7 +700,7 @@ def main():
         return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison]\n"
+            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison|confirm-poison]\n"
             "Test-only: arm, drop, cancel",
             file=sys.stderr,
         )
@@ -737,6 +743,9 @@ def main():
             poison_on_failure=extra == ["--poison"],
             unless_pending=extra == ["--unless-pending"],
         )
+
+    if action == "confirm-poison":
+        return 0 if _runtime_poison() is True else 1
 
     if action == "poison":
         reason = sys.argv[2] if len(sys.argv) > 2 else "boot retry deactivate failed"
