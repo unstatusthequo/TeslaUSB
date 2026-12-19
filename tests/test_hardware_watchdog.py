@@ -85,7 +85,7 @@ def pi(tmp_path, monkeypatch):
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda root: True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: True)
     return tmp_path
 
 
@@ -125,13 +125,13 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     conf.write_text(LEGACY)
     conf.chmod(0o644)
     retired = []
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda root: retired.append(root) or True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: retired.append(True) or True)
     dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
     assert watchdog.check(pi, setup=True) is False
     output = capsys.readouterr().out
     assert "Settings unchanged" not in output
     assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
-    assert retired == [pi]
+    assert retired == [True]
 
 
 @pytest.mark.parametrize("missing", ["identity", "state", "timeout"])
@@ -285,7 +285,7 @@ def test_setup_disables_watchdog_service_without_stopping_it(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(watchdog.subprocess, "run", runner)
-    assert watchdog.retire_watchdog_daemon("/")
+    assert watchdog.retire_watchdog_daemon()
     assert calls == [["systemctl", "disable", "watchdog.service"]]
 
 

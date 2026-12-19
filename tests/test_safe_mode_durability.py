@@ -22,8 +22,10 @@ def test_same_boot_retries_directory_sync(tmp_path, monkeypatch, stable):
     camera_ro.write_text("0\n")
     camera_file = tmp_path / "lun0_file"
     camera_file.write_text("/backing.img\n")
-    monkeypatch.setattr(safe, "CAMERA_RO", str(camera_ro))
-    monkeypatch.setattr(safe, "CAMERA_FILE", str(camera_file))
+    monkeypatch.setattr(
+        safe, "_camera_path",
+        lambda name: str(camera_ro if name == "ro" else camera_file),
+    )
     safe._write_state(safe._fresh_boot_state(
         boot if stable else str(uuid4()), safe.MAX_BOOTS, safe.time.time()
     ))

@@ -32,8 +32,10 @@ def run(tmp_path, monkeypatch):
     camera_ro.write_text("0\n")
     camera_file = tmp_path / "lun0_file"
     camera_file.write_text("/backing.img\n")
-    monkeypatch.setattr(safe_mode, "CAMERA_RO", str(camera_ro))
-    monkeypatch.setattr(safe_mode, "CAMERA_FILE", str(camera_file), raising=False)
+    monkeypatch.setattr(
+        safe_mode, "_camera_path",
+        lambda name: str(camera_ro if name == "ro" else camera_file),
+    )
     monkeypatch.setattr(safe_mode.os, "geteuid", lambda: 0)
     usb["camera_ro"] = camera_ro
     usb["camera_file"] = camera_file

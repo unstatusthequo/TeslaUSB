@@ -159,10 +159,8 @@ def finish():
             )
             if result.returncode != 0:
                 print('USB stability bookkeeping failed:', result.stderr or result.returncode, file=sys.stderr)
-                return
         except (subprocess.TimeoutExpired, OSError) as error:
             print('USB stability bookkeeping failed:', error, file=sys.stderr)
-            return
         if bound:
             UDC.write_text('\n')
         os.sync()

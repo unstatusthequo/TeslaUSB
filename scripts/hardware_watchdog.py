@@ -133,13 +133,17 @@ def write_runtime_dropin(path):
         Path(tmp).unlink(missing_ok=True)
 
 
-def retire_watchdog_daemon(root, runner=None):
+def retire_watchdog_daemon(runner=None):
     """Disable the legacy daemon without stopping a working owner."""
     runner = subprocess.run if runner is None else runner
-    result = runner(
-        ["systemctl", "disable", "watchdog.service"],
-        capture_output=True, text=True, check=False,
-    )
+    try:
+        result = runner(
+            ["systemctl", "disable", "watchdog.service"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        print("systemctl disable watchdog.service timed out.")
+        return False
     return result.returncode == 0
 
 
@@ -171,7 +175,7 @@ def check(root, *, setup=False):
         return check_claim(root, setup, observed)
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
-        if setup and configure_runtime_watchdog(root) and retire_watchdog_daemon(root):
+        if setup and configure_runtime_watchdog(root) and retire_watchdog_daemon():
             print("Disabled watchdog.service. Reboot, then verify that systemd owns watchdog0.")
         return False
     if name == "wd_keepalive":

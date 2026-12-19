@@ -24,7 +24,7 @@ log_timing() {
 run_safe_mode() {
   local helper="$SCRIPT_DIR/web/helpers/safe_mode.py"
   if [ "$(id -u)" -eq 0 ]; then
-    timeout 30 python3 "$helper" "$@"
+    timeout 30 /usr/bin/python3 "$helper" "$@"
   else
     timeout 30 sudo -n /usr/bin/python3 "$helper" "$@"
   fi
@@ -35,11 +35,27 @@ activate_usb_stability() {
     echo "WARNING: USB activation was not recorded for stability." >&2
 }
 
+DEACTIVATED=0
+POISONED=0
 deactivate_usb_stability() {
-  if ! run_safe_mode deactivate >/dev/null; then
-    echo "ERROR: USB activation was not invalidated. Leaving the gadget unchanged." >&2
+  if [ "$DEACTIVATED" -eq 1 ] || [ "$POISONED" -eq 1 ]; then
+    return 0
+  fi
+  if run_safe_mode deactivate >/dev/null; then
+    DEACTIVATED=1
+    return 0
+  fi
+  if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "${HAD_GADGET:-0}" -eq 1 ]; then
+    if run_safe_mode poison "boot retry deactivate failed" >/dev/null; then
+      echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
+      POISONED=1
+      return 0
+    fi
+    echo "ERROR: Boot retry could not record the poison flag. Leaving the gadget unchanged." >&2
     return 1
   fi
+  echo "ERROR: USB activation was not invalidated. Leaving the gadget unchanged." >&2
+  return 1
 }
 
 # Smart wait with verification - replaces fixed sleeps for safety with speed

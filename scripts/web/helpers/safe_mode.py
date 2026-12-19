@@ -22,10 +22,8 @@ BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 STATE_DIR = "/var/lib/teslausb"
 STATE_FILE = os.path.join(STATE_DIR, "boot_count")
 SAFE_MODE_FLAG = "/run/teslausb-safe-mode"
-GADGET_ROOT = "/sys/kernel/config/usb_gadget"
 UDC_FILE = "/sys/kernel/config/usb_gadget/teslausb/UDC"
-CAMERA_RO = None
-CAMERA_FILE = None
+POISON_FILE = "/run/teslausb/primary-poisoned"
 
 MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
@@ -50,17 +48,6 @@ def _boot_seconds():
 
 
 def _udc_path():
-    if os.path.exists(UDC_FILE):
-        return UDC_FILE
-    try:
-        names = [
-            name for name in os.listdir(GADGET_ROOT)
-            if os.path.exists(os.path.join(GADGET_ROOT, name, "UDC"))
-        ]
-    except OSError:
-        names = []
-    if len(names) == 1:
-        return os.path.join(GADGET_ROOT, names[0], "UDC")
     return UDC_FILE
 
 
@@ -73,9 +60,6 @@ def _usb_bound():
 
 
 def _camera_path(name):
-    override = CAMERA_RO if name == "ro" else CAMERA_FILE
-    if override:
-        return override
     gadget = os.path.dirname(_udc_path())
     return os.path.join(gadget, "functions/mass_storage.usb0/lun.0", name)
 
@@ -358,9 +342,44 @@ def _continuous(state, generation):
     )
 
 
+def _poisoned():
+    try:
+        with open(POISON_FILE) as handle:
+            data = json.load(handle)
+    except (FileNotFoundError, ValueError, OSError):
+        return False
+    return isinstance(data, dict) and data.get("boot_id") == _boot_id()
+
+
+def poison_primary(reason):
+    """Record that this boot must not earn primary credit."""
+    directory = os.path.dirname(POISON_FILE)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        tmp = POISON_FILE + ".tmp"
+        with open(tmp, "w") as handle:
+            json.dump({"boot_id": _boot_id(), "reason": reason}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, POISON_FILE)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as error:
+        print(f"Could not write the primary poison flag: {error}", file=sys.stderr)
+        return False
+    print(f"Primary credit poisoned for this boot: {reason}", file=sys.stderr)
+    return True
+
+
 def mark_primary(generation):
     """Write the primary record. Exit 0 only if the write finishes before 150 s."""
     with _locked():
+        if _poisoned():
+            print("Primary credit refused: this boot is poisoned.", file=sys.stderr)
+            return False
         state = _same_boot_state()
         if not state or _legacy(state) or generation is None:
             return False
@@ -386,6 +405,9 @@ def mark_primary(generation):
 def commit_primary(generation):
     """Write the marker only after stable exited 0 and boot time is still before 150 s."""
     with _locked():
+        if _poisoned():
+            print("Primary commit refused: this boot is poisoned.", file=sys.stderr)
+            return False
         state = _same_boot_state()
         if (
             not state
@@ -412,6 +434,9 @@ def mark_fallback():
     if _boot_seconds() < WINDOW_SECONDS:
         return False
     with _locked():
+        if _poisoned():
+            print("Fallback refused: this boot is poisoned.", file=sys.stderr)
+            return False
         state = _same_boot_state()
         if not state:
             return False
@@ -433,17 +458,28 @@ def _systemctl_done(result):
     return result.returncode in (0, 5)
 
 
+def _run_timer_command(command):
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"{command[0]} timed out.", file=sys.stderr)
+        return None
+
+
 def cancel_primary_timer():
-    """Stop a pending primary timer before USB is unbound."""
-    stopped = subprocess.run(
+    """Stop a pending primary timer. reset-failed is best effort."""
+    stopped = _run_timer_command(
         ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
-        capture_output=True, text=True, check=False, timeout=10,
     )
-    reset = subprocess.run(
+    reset = _run_timer_command(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
-        capture_output=True, text=True, check=False, timeout=10,
     )
-    return _systemctl_done(stopped) and _systemctl_done(reset)
+    if reset is None or reset.returncode != 0:
+        detail = "timed out" if reset is None else (reset.stderr or reset.returncode)
+        print(f"reset-failed did not clear the primary timer: {detail}", file=sys.stderr)
+    return stopped is not None and _systemctl_done(stopped)
 
 
 def schedule_primary_timer(generation):
@@ -455,34 +491,36 @@ def schedule_primary_timer(generation):
         f"/usr/bin/python3 {helper} stable {int(generation)} && "
         f"exec /usr/bin/python3 {helper} commit {int(generation)}"
     )
-    result = subprocess.run(
+    result = _run_timer_command(
         [
             "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect", "--no-block",
             "--on-active=95s", "--timer-property=AccuracySec=1s",
             "/bin/sh", "-c", command,
         ],
-        capture_output=True, text=True, check=False, timeout=10,
     )
-    return result.returncode == 0
+    return result is not None and result.returncode == 0
 
 
 def activate():
     """Cancel any old timer, arm this bind, and schedule only that generation."""
     with _locked():
         if not cancel_primary_timer():
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
             print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
-            return False
-        generation = _arm()
-        if generation is None:
-            print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
         now = _boot_seconds()
         if now + STABILITY_SECONDS >= PRIMARY_DEADLINE:
             print(
-                f"USB activation was not scheduled: arm at {now:.3f}s leaves less than "
+                f"USB activation was not scheduled: boot time {now:.3f}s leaves less than "
                 f"{STABILITY_SECONDS}s before {PRIMARY_DEADLINE}s.",
                 file=sys.stderr,
             )
+            return False
+        generation = _arm()
+        if generation is None:
+            print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
         if not schedule_primary_timer(generation):
             print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
@@ -491,10 +529,11 @@ def activate():
 
 
 def deactivate():
-    """Clear the activation, then cancel the primary timer."""
-    dropped = drop()
-    cancelled = cancel_primary_timer()
-    return dropped and cancelled
+    """Clear the activation and cancel the timer while holding the state lock."""
+    with _locked():
+        dropped = _drop()
+        cancelled = cancel_primary_timer()
+        return dropped and cancelled
 
 
 def enter_safe_mode():
@@ -513,7 +552,7 @@ def main():
         return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|stable|commit|fallback|clear]",
+            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|stable|commit|fallback|clear|poison]",
             file=sys.stderr,
         )
         return 1
@@ -547,6 +586,10 @@ def main():
 
     if action == "deactivate":
         return 0 if deactivate() else 1
+
+    if action == "poison":
+        reason = sys.argv[2] if len(sys.argv) > 2 else "boot retry deactivate failed"
+        return 0 if poison_primary(reason) else 1
 
     if action == "stable":
         if len(sys.argv) < 3:

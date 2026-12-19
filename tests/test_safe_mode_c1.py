@@ -287,8 +287,29 @@ def test_gadget_udc_path_matches_present_usb(tmp_path, monkeypatch):
     other = root / "other"
     other.mkdir(parents=True)
     (other / "UDC").write_text("controller\n")
-    monkeypatch.setattr(safe, "GADGET_ROOT", str(root))
-    assert safe._udc_path() == str(other / "UDC")
+    monkeypatch.setattr(safe, "UDC_FILE", str(tmp_path / "teslausb" / "UDC"))
+    assert safe._udc_path() == safe.UDC_FILE
+    assert safe._usb_bound() is False
+
+
+def test_poison_blocks_mark_and_commit(run, tmp_path, monkeypatch):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 10)
+    poison.write_text('{"boot_id": "%s", "reason": "boot retry"}\n' % safe._boot_id())
+    assert run(1, 120, f"stable {activation}") == (1, False)
+    assert run(1, 120, f"commit {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+
+
+def test_poison_for_another_boot_is_ignored(run, tmp_path, monkeypatch):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 10)
+    poison.write_text('{"boot_id": "00000000-0000-0000-0000-000000000000", "reason": "old"}\n')
+    assert finish_primary(run, 1, 120, activation) == (0, False)
 
 
 def test_bare_stable_does_not_release_recovery(run):

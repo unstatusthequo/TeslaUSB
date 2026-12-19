@@ -31,9 +31,19 @@ def test_cancel_blocks_and_returns_systemctl_status(monkeypatch):
     assert "--no-block" not in calls[0]
 
     def missing_unit(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 5, "", "Unit teslausb-primary-stable.timer not loaded.")
+        if cmd[:2] == ["systemctl", "stop"]:
+            return subprocess.CompletedProcess(cmd, 5, "", "Unit not loaded.")
+        return subprocess.CompletedProcess(cmd, 1, "", "Unit not loaded.")
 
     monkeypatch.setattr(safe.subprocess, "run", missing_unit)
+    assert safe.cancel_primary_timer() is True
+
+    def reset_failed(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "reset-failed"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "reset failed")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", reset_failed)
     assert safe.cancel_primary_timer() is True
 
 
@@ -87,6 +97,72 @@ def _present_functions():
     start = text.index("run_safe_mode()")
     end = text.index("# Smart wait with verification")
     return text[start:end]
+
+
+def _boot_retry_harness(tmp_path, poison_fails):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import sys\n"
+        "if sys.argv[1] == 'deactivate':\n"
+        "    sys.exit(1)\n"
+        f"sys.exit({1 if poison_fails else 0})\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=1\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    return subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+
+
+def test_boot_retry_presents_when_poison_write_succeeds(tmp_path):
+    result = _boot_retry_harness(tmp_path, poison_fails=False)
+    assert result.returncode == 0, result.stderr
+    assert "Poisoned" in result.stderr or "poison" in result.stderr.lower()
+
+
+def test_failed_poison_write_still_refuses_boot_retry(tmp_path):
+    result = _boot_retry_harness(tmp_path, poison_fails=True)
+    assert result.returncode != 0
+    assert "poison" in result.stderr.lower() or "unchanged" in result.stderr.lower()
+
+
+def test_non_boot_deactivate_failure_still_refuses(tmp_path):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("import sys\nsys.exit(1)\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=0\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    assert result.returncode != 0
 
 
 def test_present_usb_warns_when_activate_fails(tmp_path):
@@ -170,7 +246,7 @@ def test_activate_skips_impossible_deadline(run, monkeypatch):
     run.usb["bound"] = True
     code, _ = run(1, 55, "activate")
     assert code == 1
-    assert safe._read_state()["activation"] >= 1
+    assert safe._read_state().get("armed_boot_s") is None
     assert scheduled == []
 
 
@@ -185,32 +261,76 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
     assert scheduled == []
 
 
-def test_activate_after_a_gap_rejects_the_old_generation(run, monkeypatch):
+def test_failed_deactivate_then_bind_refuses_the_old_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 15, "deactivate")[0] == 1
     run.usb["bound"] = False
+    assert run(1, 130, f"stable {old}") == (1, False)
     run.usb["bound"] = True
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     assert run(1, 20, "activate") == (0, False)
     assert run(1, 130, f"stable {old}") == (1, False)
     assert safe._read_state()["activation"] != old
 
 
-def test_failed_deactivate_then_rebind_rejects_the_old_generation(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+def test_activate_cancel_failure_invalidates_the_live_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
-    # deactivate never ran, so the record still says bound and the timer is live.
-    assert safe._read_state()["bound"] is True
-    run.usb["bound"] = False
-    run.usb["bound"] = True
-    assert run(1, 20, "activate") == (0, False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 20, "activate") == (1, False)
+    assert safe._read_state()["bound"] is False
     assert run(1, 130, f"stable {old}") == (1, False)
-    assert safe._read_state()["activation"] != old
+
+
+def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    calls = {"n": 0}
+
+    def slow_cancel():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(2)
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+
+    def do_deactivate():
+        safe.deactivate()
+        finished.set()
+
+    worker = threading.Thread(target=do_deactivate)
+    worker.start()
+    assert entered.wait(2)
+    activated = []
+
+    def do_activate():
+        activated.append(safe.activate())
+
+    contender = threading.Thread(target=do_activate)
+    contender.start()
+    contender.join(0.2)
+    assert contender.is_alive()
+    assert activated == []
+    release.set()
+    worker.join(2)
+    contender.join(2)
+    assert finished.is_set()
+    assert activated == [True]
 
 
 def test_failed_cancel_still_clears_bound(run, monkeypatch):

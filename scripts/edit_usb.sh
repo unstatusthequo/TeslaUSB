@@ -16,7 +16,7 @@ log_timing() {
 run_safe_mode() {
   local helper="$SCRIPT_DIR/web/helpers/safe_mode.py"
   if [ "$(id -u)" -eq 0 ]; then
-    timeout 30 python3 "$helper" "$@"
+    timeout 30 /usr/bin/python3 "$helper" "$@"
   else
     timeout 30 sudo -n /usr/bin/python3 "$helper" "$@"
   fi
