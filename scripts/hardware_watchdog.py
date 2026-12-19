@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import os
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -65,20 +66,37 @@ def holders(root):
             continue  # A process exited during enumeration.
 
 
+def _sysfs_text(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
 def observe(root):
     device = root / "sys/class/watchdog/watchdog0"
     if not device.is_dir():
         print("WARNING: watchdog0 unavailable. Check OS support.")
         return None
     owners = list(holders(root))
-    if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
+    identity = _sysfs_text(device / "identity")
+    state = _sysfs_text(device / "state")
+    timeout_text = _sysfs_text(device / "timeout")
+    if identity is None or state is None or timeout_text is None:
+        print("WARNING: watchdog0 sysfs identity, state or timeout is unavailable.")
+        return None
+    if identity != "Broadcom BCM2835 Watchdog timer":
         print("WARNING: Unrecognized watchdog0. Check the device and owner manually.")
         return None
-    if (device / "state").read_text().strip() != "active":
+    if state != "active":
         print("WARNING: watchdog0 is not active.")
         return None
 
-    timeout = int((device / "timeout").read_text())
+    try:
+        timeout = int(timeout_text)
+    except ValueError:
+        print("WARNING: watchdog0 active but owner or timeout unverified.")
+        return None
     if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2], root):
         print("WARNING: watchdog0 active but owner or timeout unverified.")
         return None
@@ -86,17 +104,53 @@ def observe(root):
     return pid, name, timeout, fd
 
 
+def _recognized_or_unreadable(device):
+    identity = _sysfs_text(device / "identity")
+    return identity is None or identity == "Broadcom BCM2835 Watchdog timer"
+
+
+def _daemon_holds(root):
+    owners = list(holders(root))
+    return len(owners) == 1 and owners[0][1] == "watchdog"
+
+
+def write_runtime_dropin(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".teslausb-watchdog.conf.")
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(RUNTIME_DROPIN_TEXT)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def retire_watchdog_daemon(root):
+    """Stop the legacy daemon so PID 1 can open the device after reboot."""
+    if Path(root) != Path("/"):
+        return True
+    result = subprocess.run(
+        ["systemctl", "disable", "--now", "watchdog.service"],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0
+
+
 def configure_runtime_watchdog(root):
     device = root / "sys/class/watchdog/watchdog0"
-    if not device.is_dir():
+    if not device.is_dir() or not _recognized_or_unreadable(device):
         return False
-    if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
+    owners = list(holders(root))
+    if owners and not _daemon_holds(root):
         return False
-    if list(holders(root)):
-        return False
-    path = root / RUNTIME_DROPIN
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(RUNTIME_DROPIN_TEXT)
+    write_runtime_dropin(root / RUNTIME_DROPIN)
     print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
     return True
 
@@ -115,8 +169,10 @@ def check(root, *, setup=False):
         print("systemd owns the device. Keeping OS settings.")
         return check_claim(root, setup, observed)
     if name == "watchdog":
-        print("Existing watchdog daemon owns the device. Settings unchanged.")
-        return True
+        print("Existing watchdog daemon owns the device.")
+        if setup and configure_runtime_watchdog(root) and retire_watchdog_daemon(root):
+            print("Disabled watchdog.service. Reboot, then verify that systemd owns watchdog0.")
+        return False
     if name == "wd_keepalive":
         print("WARNING: wd_keepalive fallback owns the device. Check daemon failure.")
     else:

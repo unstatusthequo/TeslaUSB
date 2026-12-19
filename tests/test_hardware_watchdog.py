@@ -109,11 +109,52 @@ def test_named_descriptor_must_match_watchdog_device(pi, monkeypatch, kind):
 def test_setup_with_no_owner_configures_or_fails(pi):
     dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
     ok = watchdog.check(pi, setup=True)
-    configured = dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
-    assert configured or ok is False
+    assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
+    assert ok is False
     setup = (REPO / "setup_usb.sh").read_text()
     assert "ERROR: Check hardware watchdog ownership" in setup
     assert "WARNING: Check hardware watchdog ownership" not in setup
+
+
+def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
+    process(pi, 1, "systemd")
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("90")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    retired = []
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda root: retired.append(root) or True)
+    dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+    assert watchdog.check(pi, setup=True) is False
+    output = capsys.readouterr().out
+    assert "Settings unchanged" not in output
+    assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
+    assert retired == [pi]
+
+
+@pytest.mark.parametrize("missing", ["identity", "state", "timeout"])
+def test_missing_sysfs_does_not_abort_before_configuration(pi, missing):
+    (pi / "sys/class/watchdog/watchdog0" / missing).unlink()
+    dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+    assert watchdog.check(pi, setup=True) is False
+    assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
+
+
+def test_dropin_write_is_atomic_and_synced(pi, monkeypatch):
+    synced = []
+    real_fsync = os.fsync
+
+    def track(fd):
+        synced.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(watchdog.os, "fsync", track)
+    assert watchdog.check(pi, setup=True) is False
+    dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+    assert dropin.read_text() == watchdog.RUNTIME_DROPIN_TEXT
+    assert synced
+    assert not list(dropin.parent.glob(".teslausb-watchdog.conf.*"))
 
 
 def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):
@@ -144,7 +185,7 @@ def test_upgrade_with_running_but_busy_daemon(pi, capsys):
 
 
 @pytest.mark.parametrize("name,ok,message", [
-    ("watchdog", True, "daemon owns"),
+    ("watchdog", False, "daemon owns"),
     ("wd_keepalive", False, "fallback"),
     ("other", False, "busy"),
 ])
@@ -157,7 +198,8 @@ def test_existing_owner_is_never_reconfigured(pi, capsys, name, ok, message):
     assert watchdog.check(pi, setup=True) is ok
     output = capsys.readouterr().out
     assert message in output and "timeout 75 s" in output
-    assert conf.read_text() == LEGACY
+    if name != "watchdog":
+        assert conf.read_text() == LEGACY
 
 
 @pytest.mark.parametrize("case", ["missing", "inactive", "unknown", "duplicate",
@@ -357,7 +399,7 @@ def test_daemon_failure_then_recovery(pi, capsys):
     process(pi, 10, "watchdog", "/dev/watchdog")
     conf = pi / "etc/watchdog.conf"
     conf.write_text(LEGACY)
-    assert watchdog.check(pi, setup=True)
+    assert not watchdog.check(pi, setup=True)
     (pi / "proc/10/fd/9").unlink()
     assert not watchdog.check(pi, setup=True)
     assert "unverified" in capsys.readouterr().out
@@ -366,7 +408,7 @@ def test_daemon_failure_then_recovery(pi, capsys):
     assert "fallback" in capsys.readouterr().out
     (pi / "proc/11/fd/9").unlink()
     process(pi, 12, "watchdog", "/dev/watchdog")
-    assert watchdog.check(pi, setup=True)
+    assert not watchdog.check(pi, setup=True)
     assert conf.read_text() == LEGACY
 
 
