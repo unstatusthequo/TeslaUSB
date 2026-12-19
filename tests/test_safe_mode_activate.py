@@ -589,3 +589,113 @@ def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch
     assert cancelled == []
     assert safe._read_state()["activation"] == generation
     assert safe._read_state()["bound"] is True
+
+
+def test_activate_refuses_when_cancel_crosses_the_cutoff(run, monkeypatch):
+    clock = {"now": 44.0}
+
+    def slow_cancel():
+        clock["now"] = 46.0
+        safe._boot_seconds = lambda: clock["now"]
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 44, "activate") == (1, False)
+    state = safe._read_state()
+    assert state.get("bound") is not True
+    assert state.get("armed_boot_s") is None
+
+
+def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: False)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 10, "activate") == (1, False)
+    state = safe._read_state()
+    assert state.get("bound") is False
+    assert state.get("armed_boot_s") is None
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+
+
+def test_interleaved_activate_earns_no_credit_after_unbind(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 20, "deactivate")[0] == 0
+    run.usb["bound"] = True
+    assert run(1, 20, "activate") == (0, False)
+    interleaved = safe._read_state()["activation"]
+    run.usb["bound"] = False
+    assert run(1, 115, f"stable {interleaved}") == (1, False)
+    assert run(1, 115, f"commit {interleaved}") == (1, False)
+    assert run(2, 240) == (0, False)
+    assert safe._read_state()["count"] == 2
+
+
+def test_pending_window_ignores_poison_and_a_missing_timer(run, monkeypatch, tmp_path):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 3
+    poison.write_text('{"boot_id": "%s", "reason": "boot retry"}\n' % safe._boot_id())
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+    poison.unlink()
+    run.arm(1, 10)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+
+
+def test_unbound_drop_survives_a_directory_sync_error(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 15, "deactivate")[0] == 0
+
+    def fail_sync():
+        raise OSError("EROFS")
+
+    monkeypatch.setattr(safe, "_sync_published_state", fail_sync)
+    assert run(1, 16, "deactivate")[0] == 0
+
+
+def test_resolved_requires_an_integer_primary_activation(run, tmp_path):
+    import json
+
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 105, f"stable {generation}") == (0, False)
+    assert run(1, 105, f"commit {generation}") == (0, False)
+    state = safe._read_state()
+    state["primary_activation"] = True
+    tmp_path.joinpath("boot_count").write_text(json.dumps(state))
+    marker = json.loads(tmp_path.joinpath("boot_commit").read_text())
+    marker["activation"] = 1
+    tmp_path.joinpath("boot_commit").write_text(json.dumps(marker))
+    assert safe._resolved(safe._read_state()) is False
+
+
+def test_sudoers_lists_exact_deactivate_forms():
+    setup = (REPO / "setup_usb.sh").read_text()
+    assert "safe_mode.py deactivate *\n" not in setup
+    assert "safe_mode.py deactivate --unless-pending\n" in setup
+    assert "safe_mode.py deactivate\n" in setup
+    assert "safe_mode.py activate\n" in setup
+
+
+def test_non_boot_present_deactivates_before_configfs_writes():
+    text = PRESENT.read_text()
+    boot_guard = text.index('if [ "$BOOT_MODE" -eq 0 ]; then\n  deactivate_usb_stability')
+    mkdir_at = text.index('sudo mkdir -p "$CONFIGFS_GADGET"')
+    assert boot_guard < mkdir_at

@@ -142,15 +142,19 @@ def watchdog_service_enabled(runner=None):
         )
     except subprocess.TimeoutExpired:
         print("systemctl is-enabled watchdog.service timed out.")
-        return False
-    return (result.stdout or "").strip() == "enabled"
+        return None
+    return (result.stdout or "").strip() in ("enabled", "enabled-runtime")
 
 
 def retire_device_less_watchdog(runner=None):
     """Disable watchdog.service when it does not hold the device."""
-    if not watchdog_service_enabled(runner):
+    enabled = watchdog_service_enabled(runner)
+    if enabled is None:
+        print("ERROR: Could not check whether watchdog.service is enabled.")
+        return False
+    if not enabled:
         return True
-    if retire_watchdog_daemon():
+    if retire_watchdog_daemon(runner):
         print("Disabled device-less watchdog.service.")
         return True
     print("ERROR: Could not disable watchdog.service.")
@@ -215,57 +219,60 @@ def check(root, *, setup=False):
 
 
 def check_claim(root, setup, observed):
-    if setup:
-        for leftover in (root / "etc").glob(".watchdog.conf.*"):
-            leftover.unlink(missing_ok=True)
     config = root / "etc/watchdog.conf"
+    directory = None
     try:
-        info = config.lstat()
-    except FileNotFoundError:
-        return True
-    if not stat.S_ISREG(info.st_mode):
-        print("WARNING: Unexpected watchdog.conf file type.")
-        return False
-    original = config.read_bytes().decode("utf-8")
-    settings = [
-        line.strip() for line in original.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    claimed = any(line.startswith("watchdog-device") for line in settings)
-    if claimed:
-        print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
-    if not (
-        setup and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
-        and info.st_nlink == 1
-        and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
-        and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
-    ):
-        return not claimed
-
-    if claimed and settings != LEGACY_SETTINGS:
-        print("Configuration unchanged. Review watchdog.conf and the service journal.")
-        return False
-    if not claimed:
-        disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
-        if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
+        if config.parent.is_dir():
+            directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+            # Serialize cooperating installers. An editor can still race the last lstat.
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if setup and directory is not None:
+            for leftover in config.parent.glob(".watchdog.conf.*"):
+                leftover.unlink(missing_ok=True)
+        try:
+            info = config.lstat()
+        except FileNotFoundError:
             return True
+        if not stat.S_ISREG(info.st_mode):
+            print("WARNING: Unexpected watchdog.conf file type.")
+            return False
+        original = config.read_bytes().decode("utf-8")
+        settings = [
+            line.strip() for line in original.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        claimed = any(line.startswith("watchdog-device") for line in settings)
+        if claimed:
+            print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
+        if not (
+            setup and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+            and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+        ):
+            return not claimed
 
-    directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        # Serialize cooperating installers. An editor can still race the last lstat.
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if claimed and settings != LEGACY_SETTINGS:
+            print("Configuration unchanged. Review watchdog.conf and the service journal.")
+            return False
+        if not claimed:
+            disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
+            if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
+                return True
+
         if claimed:
             replace_claim(config, original, info, root, observed)
         else:
             verify_config(config, info, original)
         # Repeat this barrier if the last run stopped after the rename.
         os.fsync(directory)
+        if claimed:
+            print("Commented out the legacy device and timeout. Load checks remain configured.")
+            print("Verify ownership after the next normal reboot.")
+        return True
     finally:
-        os.close(directory)
-    if claimed:
-        print("Commented out the legacy device and timeout. Load checks remain configured.")
-        print("Verify ownership after the next normal reboot.")
-    return True
+        if directory is not None:
+            os.close(directory)
 
 
 def verify_config(config, info, original):

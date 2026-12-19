@@ -404,6 +404,11 @@ fi
 # Present dual-LUN gadget using configfs
 echo "Presenting USB gadget with dual LUNs (TeslaCam RW + Lightshow RO)..."
 
+# Non-boot presentation must invalidate credit before any configfs write.
+if [ "$BOOT_MODE" -eq 0 ]; then
+  deactivate_usb_stability || exit 1
+fi
+
 # Create gadget directory
 sudo mkdir -p "$CONFIGFS_GADGET"
 cd "$CONFIGFS_GADGET"

@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
+REBIND_DEFERRED = "deferred"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
 
@@ -1122,7 +1123,7 @@ def rebind_usb_gadget(delay_seconds=1):
             logger.warning(
                 "USB rebind deferred; the change applies on next reconnect."
             )
-            return True, "USB rebind deferred; applies on next reconnect"
+            return True, REBIND_DEFERRED
         if deactivated is None or deactivated.returncode != 0:
             return False, "USB stability bookkeeping failed before unbind"
 

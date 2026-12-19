@@ -269,12 +269,58 @@ def test_late_rebind_skips_unbind_during_the_primary_window(monkeypatch, tmp_pat
 
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
-    assert "next reconnect" in message
+    assert message == mounts.REBIND_DEFERRED
     assert any("--unless-pending" in cmd for cmd in calls)
     assert not any(
         any(isinstance(part, str) and 'echo ""' in part for part in cmd)
         for cmd in calls
     )
+
+
+@pytest.mark.parametrize("start, deferred", [(24.9, False), (25.0, True)])
+def test_rebind_deferral_starts_at_25s(run, monkeypatch, tmp_path, start, deferred):
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = start
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    unbound = any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    if deferred:
+        from services import partition_mount_service as mounts
+        assert message == mounts.REBIND_DEFERRED
+        assert not unbound
+        assert safe._read_state()["activation"] == generation
+        assert safe._read_state()["bound"] is True
+    else:
+        assert unbound
+        assert safe._read_state()["activation"] != generation
+
+
+def test_slow_rebind_at_24_9_can_miss_the_cutoff(run, monkeypatch, tmp_path):
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 24.9
+
+    def slow(_seconds):
+        clock["now"] = 46.0
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper, sleep=slow)
+    assert ok, message
+    assert any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    assert safe._read_state()["activation"] != generation or safe._read_state()["bound"] is False
+    assert finish_primary(run, 1, 141, safe._read_state().get("activation") or generation)[0] == 1
 
 
 def test_early_rebind_still_deactivates(monkeypatch, tmp_path):

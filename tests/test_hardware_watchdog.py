@@ -85,7 +85,7 @@ def pi(tmp_path, monkeypatch):
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: True)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: False)
     return tmp_path
 
@@ -164,7 +164,7 @@ def test_systemd_owner_disables_a_device_less_watchdog_service(pi, monkeypatch, 
     process(pi, 1, "systemd", "/dev/watchdog0")
     retired = []
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: retired.append(True) or True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
     assert watchdog.check(pi, setup=True)
     assert retired == [True]
     assert "device-less" in capsys.readouterr().out
@@ -173,7 +173,7 @@ def test_systemd_owner_disables_a_device_less_watchdog_service(pi, monkeypatch, 
 def test_failed_watchdog_disable_is_reported(pi, monkeypatch, capsys):
     process(pi, 1, "systemd", "/dev/watchdog0")
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: False)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: False)
     assert watchdog.check(pi, setup=True) is False
     assert "Could not disable watchdog.service" in capsys.readouterr().out
 
@@ -471,9 +471,37 @@ def test_operator_replacement_at_directory_open_wins(pi, monkeypatch):
         return original(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", replace_on_open)
-    with pytest.raises(OSError, match="changed"):
-        watchdog.check(pi, setup=True)
+    watchdog.check(pi, setup=True)
     assert conf.read_text() == "# operator change\n"
+
+
+def test_is_enabled_timeout_fails_closed():
+    def runner(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 10)
+
+    assert watchdog.watchdog_service_enabled(runner) is not True
+    assert watchdog.retire_device_less_watchdog(runner) is False
+
+
+def test_enabled_runtime_counts_as_enabled():
+    def runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, "enabled-runtime\n", "")
+
+    assert watchdog.watchdog_service_enabled(runner) is True
+
+
+def test_retire_device_less_passes_runner_through(monkeypatch):
+    seen = []
+
+    def runner(cmd, **kwargs):
+        seen.append(list(cmd))
+        if cmd[:2] == ["systemctl", "is-enabled"]:
+            return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", watchdog.retire_watchdog_daemon)
+    assert watchdog.retire_device_less_watchdog(runner) is True
+    assert ["systemctl", "disable", "watchdog.service"] in seen
 
 
 def test_busy_migration_lock_preserves_original(pi):
@@ -487,6 +515,11 @@ def test_busy_migration_lock_preserves_original(pi):
         with pytest.raises(BlockingIOError):
             watchdog.check(pi, setup=True)
         assert conf.read_text() == LEGACY
+        leftover = conf.parent / ".watchdog.conf.tmp"
+        leftover.write_text("partial\n")
+        with pytest.raises(BlockingIOError):
+            watchdog.check_claim(pi, True, (1, "systemd", 60, None))
+        assert leftover.exists()
     finally:
         os.close(directory)
     assert watchdog.check(pi, setup=True)

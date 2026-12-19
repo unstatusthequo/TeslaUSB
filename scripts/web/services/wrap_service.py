@@ -199,10 +199,10 @@ def safe_rebind_usb_gadget():
     otherwise ``None``. The disk write is the source of truth. A failed
     rebind is logged for operators.
     """
-    from services.partition_mount_service import rebind_usb_gadget
+    from services.partition_mount_service import REBIND_DEFERRED, rebind_usb_gadget
     try:
         success, msg = rebind_usb_gadget()
-        if success and "next reconnect" in msg:
+        if success and msg == REBIND_DEFERRED:
             logger.warning("USB rebind deferred; applies on next reconnect.")
             return "applies on next reconnect"
         if not success:

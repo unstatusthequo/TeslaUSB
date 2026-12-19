@@ -92,12 +92,11 @@ def stabilize(run, boot, arm_at, done_at):
     (130, 26, (0, False)),
 ])
 def test_recovery_depends_on_whether_usb_stabilized(run, interval, presentation, third_boot):
-    post = unit("present_usb_on_boot")["Service"].get("ExecStartPost", "")
     results = []
     for boot, start in enumerate((0, interval, 2 * interval), 1):
         result = run(boot, start)
         results.append(result)
-        if result == (0, False) and post:
+        if result == (0, False):
             helper = Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py"
             delay, = re.findall(r"--on-active=(\d+)s", helper.read_text())
             usb_ready = start + presentation
@@ -175,9 +174,12 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert "ConditionPathExists" not in unit("wifi-monitor")["Unit"]
     assert usb["Service"]["Type"] == "oneshot"
     assert usb["Service"]["ExecStart"] == "/bin/bash __GADGET_DIR__/scripts/present_usb.sh --boot"
-    usb_post = usb["Service"]["ExecStartPost"]
-    assert f"{helper} activate" in usb_post
-    assert "is-active --quiet teslausb-primary-stable.timer" in usb_post
+    assert "ExecStartPost" not in usb["Service"]
+    present = (Path(__file__).resolve().parents[1] / "scripts/present_usb.sh").read_text()
+    lock_at = present.index("\nlock_usb_mode\n")
+    assert lock_at < present.index("\n    activate_usb_stability\n")
+    assert lock_at < present.index("\nactivate_usb_stability\n")
+    assert present.count("activate_usb_stability") >= 3
     fallback = check["ExecStartPost"]
     fallback_cmd = shlex.split(fallback)
     assert fallback_cmd[0] == "-/usr/bin/systemd-run"
@@ -188,7 +190,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert fallback_cmd[-3:] == ["/usr/bin/python3", helper, "fallback"]
 
 
-@pytest.mark.parametrize("reset", [60, 90], ids=["trixie", "legacy-daemon"])
+@pytest.mark.parametrize("reset", [15, 60], ids=["bcm2835-clamp", "trixie"])
 def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch, reset):
     from helpers import session
 

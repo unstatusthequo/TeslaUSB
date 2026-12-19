@@ -171,6 +171,7 @@ def _resolved(state):
         marker.get("kind") == "primary"
         and type(marker.get("activation")) is int
         and marker["activation"] >= 1
+        and type(state.get("primary_activation")) is int
         and marker.get("activation") == state.get("primary_activation")
         and type(observed) in (int, float)
         and math.isfinite(observed)
@@ -331,7 +332,7 @@ def _drop():
         try:
             _sync_published_state()
         except OSError:
-            return False
+            pass
         return True
     previous = dict(state)
     state["bound"] = False
@@ -531,6 +532,8 @@ def primary_timer_active():
 
 
 def _pending_window():
+    if _poisoned():
+        return False
     state = _same_boot_state()
     return bool(
         state
@@ -539,6 +542,7 @@ def _pending_window():
         and type(state.get("activation")) is int
         and state["activation"] >= 1
         and not _resolved(state)
+        and primary_timer_active()
     )
 
 
@@ -568,11 +572,25 @@ def activate():
                 _invalidate_locked(state)
             print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
             return False
+        now = _boot_seconds()
+        if now >= ARM_CUTOFF_S:
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
+            print(
+                f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
+                f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
+                file=sys.stderr,
+            )
+            return False
         generation = _arm()
         if generation is None:
             print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
         if not schedule_primary_timer(generation):
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
             print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
             return False
         return True

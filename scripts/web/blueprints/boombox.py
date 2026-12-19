@@ -135,7 +135,7 @@ def upload():
 
     if successes:
         message = f"Uploaded {successes} file(s)"
-        if any("next reconnect" in r.get("message", "") for r in results):
+        if any(r.get("message", "").endswith("(applies on next reconnect)") for r in results):
             message += " (applies on next reconnect)"
         flash(message, "success")
     failures = [r for r in results if not r['success']]
