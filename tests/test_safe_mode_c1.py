@@ -291,6 +291,65 @@ def test_crossing_150_at_commit_sync_keeps_recovery(run, monkeypatch, tmp_path):
     assert next_boot(run) == (2, True, 3)
 
 
+def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
+    import subprocess
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts, "GADGET_DIR", str(tmp_path))
+    monkeypatch.setattr(mounts.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
+    udc = tmp_path / "UDC"
+    udc.write_text("controller")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
+        if isinstance(cmd, list) and cmd and cmd[0] == "sh":
+            if "class/udc" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
+            return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
+        if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
+            if "drop" in cmd or "arm" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "bookkeeping failed")
+            return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+        if isinstance(cmd, list) and cmd[:1] == ["cat"]:
+            return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
+        if isinstance(cmd, list) and cmd and cmd[0] == "sudo":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mounts.subprocess, "run", fake_run)
+    ok, message = mounts.rebind_usb_gadget(delay_seconds=0)
+    assert ok, message
+
+    def index(predicate):
+        for position, cmd in enumerate(calls):
+            if predicate(cmd):
+                return position
+        return None
+
+    stop_at = index(lambda cmd: cmd[:2] == ["systemctl", "stop"] or (
+        len(cmd) > 2 and cmd[0] == "systemctl" and "stop" in cmd
+    ))
+    reset_at = index(lambda cmd: cmd[:2] == ["systemctl", "reset-failed"] or (
+        cmd and cmd[0] == "systemctl" and "reset-failed" in cmd
+    ))
+    unbind_at = index(lambda cmd: cmd and cmd[0] == "sudo" and any(
+        isinstance(part, str) and 'echo ""' in part for part in cmd
+    ))
+    assert stop_at is not None and reset_at is not None and unbind_at is not None
+    assert stop_at < unbind_at and reset_at < unbind_at
+    assert not any(cmd and cmd[0] == "systemd-run" for cmd in calls)
+
+
+def test_old_callback_after_drop_returns_failure(run):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 40)
+    run.drop(1, 50)
+    run.usb["bound"] = True
+    assert run(1, 140, f"stable {generation}") == (1, False)
+
+
 def test_bare_stable_does_not_release_recovery(run):
     assert run(1, 0) == run(2, 60) == (0, False)
     assert run(2, 200, "stable") == (1, False)
