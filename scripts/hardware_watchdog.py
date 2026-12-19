@@ -260,9 +260,6 @@ def check_claim(root, setup, observed):
     config = root / "etc/watchdog.conf"
     directory = None
 
-    def retire_if_ready():
-        return not setup or retire_device_less_watchdog(root=root, observed=observed)
-
     def preserve_custom_service():
         if not setup or watchdog_service_enabled() is False:
             return True
@@ -289,7 +286,7 @@ def check_claim(root, setup, observed):
         try:
             info = config.lstat()
         except FileNotFoundError:
-            return retire_if_ready()
+            return not setup or retire_device_less_watchdog(root=root, observed=observed)
         if not stat.S_ISREG(info.st_mode):
             print("WARNING: Unexpected watchdog.conf file type.")
             return False
@@ -317,7 +314,12 @@ def check_claim(root, setup, observed):
             if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
                 return preserve_custom_service()
 
-        if not retire_if_ready():
+        enabled = watchdog_service_enabled()
+        if enabled is None:
+            print("ERROR: Cannot confirm watchdog.service state. Configuration unchanged.")
+            return False
+        if not runtime_minute_configured() or (enabled and observe(root) != observed):
+            print("ERROR: Cannot confirm PID 1 ownership before migrating watchdog.conf.")
             return False
         if claimed:
             replace_claim(config, original, info, root, observed)
@@ -326,8 +328,11 @@ def check_claim(root, setup, observed):
         # Repeat this barrier if the last run stopped after the rename.
         os.fsync(directory)
         if claimed:
-            print("Commented out the legacy device and timeout. The disabled service cannot provide load checks after reboot.")
-            print("Verify ownership after the next normal reboot.")
+            print("Commented out the legacy device and timeout.")
+        if enabled:
+            print("watchdog.service remains enabled for load checks. Verify the checks and PID 1 ownership after reboot.")
+        else:
+            print("watchdog.service is not enabled. Verify PID 1 ownership after reboot.")
         return True
     finally:
         if directory is not None:

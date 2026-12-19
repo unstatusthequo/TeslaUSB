@@ -419,10 +419,12 @@ These shaped the architecture and are worth knowing:
 5. **Watchdog reset during heavy load.** [Check the owner and timeout](../readme.md#check-the-hardware-watchdog).
    The legacy priority drop-in only affects the daemon. A daemon that
    cannot open the device can still request a reboot on excessive load
-   while that process is running. Setup disables `watchdog.service` when
-   PID 1 owns the device and the service does not hold it. When the
-   daemon owns the device, setup stages the systemd drop-in and keeps the
-   daemon enabled until setup verifies PID 1 ownership after reboot.
+   while that process is running. If the daemon owns the device,
+   setup stages the systemd drop-in and leaves the daemon running.
+   Once PID 1 owns the device, setup removes the device and timeout
+   from the recognized legacy configuration. It preserves the load
+   checks and the service's existing enablement. Only a missing
+   configuration triggers disabling the device-less service.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

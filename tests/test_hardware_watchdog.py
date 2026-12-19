@@ -136,7 +136,7 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     assert not retired
     assert not watchdog.check(pi, setup=True)
     assert not retired
-    # Successful handoff on a subsequent boot. Only now retire the daemon.
+    # After handoff only the hardware claim should be retired.
     (pi / "proc/10/fd/9").unlink()
     (pi / "proc/1/fd/9").symlink_to("/dev/watchdog0")
     (pi / "proc/1/fdinfo").mkdir()
@@ -145,7 +145,26 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
     monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
     assert watchdog.check(pi, setup=True)
-    assert retired == [True]
+    assert conf.read_text() == MIGRATED
+    assert not retired
+    assert watchdog.check(pi, setup=True)
+    assert not retired
+    assert "load checks" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_load_monitoring_preserves_service_state(pi, monkeypatch, enabled, capsys):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: enabled)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda *args: pytest.fail("disabled"))
+    assert watchdog.check(pi, setup=True) is (enabled is not None)
+    assert conf.read_text() == (LEGACY if enabled is None else MIGRATED)
+    if enabled is not None:
+        expected = "remains enabled" if enabled else "not enabled"
+        assert expected in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["identity", "state", "timeout"])
