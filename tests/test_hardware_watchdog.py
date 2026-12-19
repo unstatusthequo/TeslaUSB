@@ -241,6 +241,46 @@ def test_changes_during_migration_cancel_the_write(pi, monkeypatch, change):
     assert list(conf.parent.iterdir()) == [conf]
 
 
+def test_config_edit_is_detected_when_ctime_is_unchanged(pi, monkeypatch):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    real_lstat = Path.lstat
+    frozen = {}
+    edited = []
+
+    def frozen_lstat(path):
+        info = real_lstat(path)
+        if path != conf or not edited:
+            if path == conf and "ctime" not in frozen:
+                frozen["ctime"] = info.st_ctime_ns
+            return info
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_ino=info.st_ino,
+            st_dev=info.st_dev,
+            st_nlink=info.st_nlink,
+            st_uid=info.st_uid,
+            st_gid=info.st_gid,
+            st_ctime_ns=frozen["ctime"],
+        )
+
+    sync = watchdog.os.fsync
+
+    def edit_during_flush(fd):
+        sync(fd)
+        if not edited:
+            conf.write_text("# updated by operator\n")
+            edited.append(True)
+
+    monkeypatch.setattr(Path, "lstat", frozen_lstat)
+    monkeypatch.setattr(watchdog.os, "fsync", edit_during_flush)
+    with pytest.raises(OSError, match="changed"):
+        watchdog.check(pi, setup=True)
+    assert conf.read_text() == "# updated by operator\n"
+
+
 def test_directory_flush_failure_reports_uncertain_durability(pi, monkeypatch):
     process(pi, 1, "systemd", "/dev/watchdog0")
     conf = pi / "etc/watchdog.conf"
