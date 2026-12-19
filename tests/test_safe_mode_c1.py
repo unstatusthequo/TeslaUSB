@@ -300,6 +300,7 @@ def test_poison_blocks_mark_and_commit(run, tmp_path, monkeypatch):
     poison.write_text('{"boot_id": "%s", "reason": "boot retry"}\n' % safe._boot_id())
     assert run(1, 120, f"stable {activation}") == (1, False)
     assert run(1, 120, f"commit {activation}") == (1, False)
+    assert run(1, 660, "fallback") == (1, False)
     assert not (tmp_path / "boot_commit").exists()
 
 

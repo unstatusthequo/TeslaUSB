@@ -105,9 +105,9 @@ def _boot_retry_harness(tmp_path, poison_fails):
     helper.parent.mkdir(parents=True)
     helper.write_text(
         "import sys\n"
-        "if sys.argv[1] == 'deactivate':\n"
-        "    sys.exit(1)\n"
-        f"sys.exit({1 if poison_fails else 0})\n"
+        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
+        f"    sys.exit({1 if poison_fails else 2})\n"
+        "sys.exit(1)\n"
     )
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -331,6 +331,33 @@ def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
     contender.join(2)
     assert finished.is_set()
     assert activated == [True]
+
+
+def test_poison_deactivate_writes_the_flag_before_returning(run, monkeypatch, tmp_path):
+    import json
+
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 20, "deactivate --poison") == (2, False)
+    recorded = json.loads(poison.read_text())
+    assert recorded["boot_id"] == safe._boot_id()
+    assert recorded["reason"]
+    assert run(1, 120, f"stable {generation}") == (1, False)
+    assert run(1, 120, f"commit {generation}") == (1, False)
+
+
+def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(safe, "POISON_FILE", str(blocker / "primary-poisoned"))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 20, "deactivate --poison") == (1, False)
+    assert run(1, 20, "deactivate") == (1, False)
 
 
 def test_failed_cancel_still_clears_bound(run, monkeypatch):

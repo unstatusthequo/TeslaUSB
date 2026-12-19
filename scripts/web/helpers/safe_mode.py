@@ -346,9 +346,13 @@ def _poisoned():
     try:
         with open(POISON_FILE) as handle:
             data = json.load(handle)
-    except (FileNotFoundError, ValueError, OSError):
+    except FileNotFoundError:
         return False
-    return isinstance(data, dict) and data.get("boot_id") == _boot_id()
+    except (ValueError, OSError):
+        return True
+    if not isinstance(data, dict) or not isinstance(data.get("boot_id"), str):
+        return True
+    return data["boot_id"] == _boot_id()
 
 
 def poison_primary(reason):
@@ -528,12 +532,20 @@ def activate():
         return True
 
 
-def deactivate():
-    """Clear the activation and cancel the timer while holding the state lock."""
+def deactivate(poison_on_failure=False):
+    """Clear the activation and cancel the timer while holding the state lock.
+
+    Return 0 on success, 2 when a failed boot retry recorded the poison flag,
+    and 1 when the caller must leave the gadget unchanged.
+    """
     with _locked():
         dropped = _drop()
         cancelled = cancel_primary_timer()
-        return dropped and cancelled
+        if dropped and cancelled:
+            return 0
+        if poison_on_failure and poison_primary("boot retry deactivate failed"):
+            return 2
+        return 1
 
 
 def enter_safe_mode():
@@ -585,7 +597,10 @@ def main():
         return 0 if activate() else 1
 
     if action == "deactivate":
-        return 0 if deactivate() else 1
+        extra = sys.argv[2:]
+        if extra not in ([], ["--poison"]):
+            return 1
+        return deactivate(poison_on_failure=extra == ["--poison"])
 
     if action == "poison":
         reason = sys.argv[2] if len(sys.argv) > 2 else "boot retry deactivate failed"

@@ -41,18 +41,24 @@ deactivate_usb_stability() {
   if [ "$DEACTIVATED" -eq 1 ] || [ "$POISONED" -eq 1 ]; then
     return 0
   fi
-  if run_safe_mode deactivate >/dev/null; then
-    DEACTIVATED=1
-    return 0
-  fi
   if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "${HAD_GADGET:-0}" -eq 1 ]; then
-    if run_safe_mode poison "boot retry deactivate failed" >/dev/null; then
+    local rc=0
+    run_safe_mode deactivate --poison >/dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      DEACTIVATED=1
+      return 0
+    fi
+    if [ "$rc" -eq 2 ]; then
       echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
       POISONED=1
       return 0
     fi
     echo "ERROR: Boot retry could not record the poison flag. Leaving the gadget unchanged." >&2
     return 1
+  fi
+  if run_safe_mode deactivate >/dev/null; then
+    DEACTIVATED=1
+    return 0
   fi
   echo "ERROR: USB activation was not invalidated. Leaving the gadget unchanged." >&2
   return 1
