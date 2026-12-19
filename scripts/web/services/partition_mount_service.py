@@ -20,20 +20,6 @@ from config import GADGET_DIR, MNT_DIR
 
 logger = logging.getLogger(__name__)
 
-PRIMARY_DEADLINE = 150
-STABILITY_SECONDS = 95
-
-
-def _boot_seconds():
-    clock = getattr(time, "CLOCK_BOOTTIME", None)
-    if clock is not None:
-        try:
-            return time.clock_gettime(clock)
-        except OSError:
-            pass
-    with open("/proc/uptime") as handle:
-        return float(handle.read().split()[0])
-
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
 # Maximum age for a lock file before it's considered stale (in seconds)
@@ -1071,14 +1057,6 @@ def rebind_usb_gadget(delay_seconds=1):
     """
     logger.info("Rebinding USB gadget to force Tesla re-enumeration...")
 
-    now = _boot_seconds()
-    if now + STABILITY_SECONDS >= PRIMARY_DEADLINE and now < PRIMARY_DEADLINE:
-        logger.info(
-            "Skipping USB rebind at boot time %.3fs so the primary stability window can finish.",
-            now,
-        )
-        return True, "USB rebind skipped until the primary stability window ends"
-
     try:
         # Get the image path for LUN restoration
         img_path = os.path.join(GADGET_DIR, 'usb_lightshow.img')
@@ -1132,14 +1110,19 @@ def rebind_usb_gadget(delay_seconds=1):
             except (subprocess.TimeoutExpired, OSError) as error:
                 logger.error("USB stability bookkeeping failed: %s", error)
                 return None
-            if result.returncode != 0:
+            if result.returncode not in (0, 3):
                 logger.error(
                     "USB stability bookkeeping failed: %s",
                     (result.stderr or result.stdout or result.returncode),
                 )
             return result
 
-        deactivated = note_stability(["deactivate"])
+        deactivated = note_stability(["deactivate", "--unless-pending"])
+        if deactivated is not None and deactivated.returncode == 3:
+            logger.warning(
+                "USB rebind deferred; the change applies on next reconnect."
+            )
+            return True, "USB rebind deferred; applies on next reconnect"
         if deactivated is None or deactivated.returncode != 0:
             return False, "USB stability bookkeeping failed before unbind"
 

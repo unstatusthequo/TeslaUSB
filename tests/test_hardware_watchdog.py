@@ -86,6 +86,7 @@ def pi(tmp_path, monkeypatch):
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
     monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: True)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: False)
     return tmp_path
 
 
@@ -157,6 +158,24 @@ def test_dropin_write_is_atomic_and_synced(pi, monkeypatch):
     assert dropin.stat().st_mode & 0o777 == 0o644
     assert synced
     assert not list(dropin.parent.glob(".teslausb-watchdog.conf.*"))
+
+
+def test_systemd_owner_disables_a_device_less_watchdog_service(pi, monkeypatch, capsys):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    retired = []
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: retired.append(True) or True)
+    assert watchdog.check(pi, setup=True)
+    assert retired == [True]
+    assert "device-less" in capsys.readouterr().out
+
+
+def test_failed_watchdog_disable_is_reported(pi, monkeypatch, capsys):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: False)
+    assert watchdog.check(pi, setup=True) is False
+    assert "Could not disable watchdog.service" in capsys.readouterr().out
 
 
 def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):

@@ -195,13 +195,16 @@ def safe_rebind_usb_gadget():
     Logging the warning is enough; failing the upload would leave
     the file written but the API saying "failed", which is worse.
 
-    Returns ``None``. Callers don't act on success/failure of the
-    rebind itself — the disk write is the source of truth, and a
-    failed rebind is logged for operators but not surfaced to users.
+    Returns ``"applies on next reconnect"`` when the rebind was deferred,
+    otherwise ``None``. The disk write is the source of truth. A failed
+    rebind is logged for operators.
     """
     from services.partition_mount_service import rebind_usb_gadget
     try:
         success, msg = rebind_usb_gadget()
+        if success and "next reconnect" in msg:
+            logger.warning("USB rebind deferred; applies on next reconnect.")
+            return "applies on next reconnect"
         if not success:
             logger.warning(
                 f"USB gadget rebind after wrap change failed: {msg}. "
@@ -213,6 +216,7 @@ def safe_rebind_usb_gadget():
             "Tesla will pick up the change on next re-enumeration.",
             exc_info=True,
         )
+    return None
 
 
 def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,
@@ -305,9 +309,11 @@ def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,
                 # without a reboot. Failure here is non-fatal — the
                 # file is already on disk and will be picked up on
                 # the next natural rebind.
-                if not defer_rebind:
-                    safe_rebind_usb_gadget()
-                return True, f"Successfully uploaded {filename} ({dimensions[0]}x{dimensions[1]})", dimensions
+                note = None if defer_rebind else safe_rebind_usb_gadget()
+                message = f"Successfully uploaded {filename} ({dimensions[0]}x{dimensions[1]})"
+                if note:
+                    message += f" ({note})"
+                return True, message, dimensions
             else:
                 return False, copy_msg, None
 
@@ -413,7 +419,9 @@ def delete_wrap_file(filename, part2_mount_path=None, defer_rebind=False):
         if success and not defer_rebind:
             # Force Tesla to invalidate its USB cache so the deleted
             # wrap disappears from the in-car Background selector.
-            safe_rebind_usb_gadget()
+            note = safe_rebind_usb_gadget()
+            if note:
+                msg = f"{msg} ({note})"
         return success, msg
     else:
         # Normal edit mode operation — gadget is unbound, no rebind needed.

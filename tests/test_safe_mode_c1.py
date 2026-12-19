@@ -125,8 +125,6 @@ def test_failed_drop_then_rebind_starts_a_new_generation(run):
     old = run.arm(2, 100)
     # The unbind bookkeeping failed, so the record still says bound.
     assert safe._read_state()["bound"] is True
-    run.usb["bound"] = False
-    run.usb["bound"] = True
     new = run.arm(2, 110)
     assert new != old
     assert run(2, 205, f"stable {old}") == (1, False)
@@ -169,14 +167,16 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def rebind_with(monkeypatch, tmp_path, helper):
+def rebind_with(monkeypatch, tmp_path, helper, sleep=None):
     import subprocess
     from services import partition_mount_service as mounts
 
-    monkeypatch.setattr(mounts, "GADGET_DIR", str(tmp_path))
-    monkeypatch.setattr(mounts.time, "sleep", lambda *_: None)
+    gadget = tmp_path / "gadget"
+    gadget.mkdir(exist_ok=True)
+    monkeypatch.setattr(mounts, "GADGET_DIR", str(gadget))
+    monkeypatch.setattr(mounts.time, "sleep", sleep or (lambda *_: None))
     monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
-    udc = tmp_path / "UDC"
+    udc = gadget / "UDC"
     udc.write_text("controller")
     calls = []
 
@@ -199,25 +199,86 @@ def rebind_with(monkeypatch, tmp_path, helper):
     return mounts.rebind_usb_gadget(delay_seconds=0), calls
 
 
+def _dispatch_helper(monkeypatch, clock):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: clock.get("timer", True), raising=False)
+    monkeypatch.setattr(safe.os, "geteuid", lambda: 0)
+
+    def helper(cmd):
+        args = cmd[cmd.index(next(part for part in cmd if str(part).endswith("safe_mode.py"))) + 1:]
+        monkeypatch.setattr(sys, "argv", ["safe_mode.py", *[str(part) for part in args]])
+        return subprocess.CompletedProcess(cmd, safe.main(), "", "")
+
+    return helper
+
+
+def test_rebind_at_54s_keeps_the_pending_generation(run, monkeypatch, tmp_path):
+    from services import partition_mount_service as mounts
+
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 54.0
+    (ok, message), calls = rebind_with(
+        monkeypatch, tmp_path, helper,
+        sleep=lambda *_: clock.__setitem__("now", clock["now"] + 3),
+    )
+    assert ok, message
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    clock["now"] = 105.0
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_post_commit_rebind_at_120s_unbinds(run, monkeypatch, tmp_path):
+    clock = {"now": 10.0, "timer": False}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 120.0
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+
+
 def test_late_rebind_skips_unbind_during_the_primary_window(monkeypatch, tmp_path):
     from services import partition_mount_service as mounts
 
-    monkeypatch.setattr(mounts, "_boot_seconds", lambda: 80.0)
+    import subprocess
 
     def helper(cmd):
-        raise AssertionError(cmd)
+        return subprocess.CompletedProcess(cmd, 3, "", "")
 
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
-    assert "skipped" in message
-    assert not any("deactivate" in cmd for cmd in calls)
+    assert "next reconnect" in message
+    assert any("--unless-pending" in cmd for cmd in calls)
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
 
 
 def test_early_rebind_still_deactivates(monkeypatch, tmp_path):
     import subprocess
-    from services import partition_mount_service as mounts
-
-    monkeypatch.setattr(mounts, "_boot_seconds", lambda: 20.0)
 
     def helper(cmd):
         return subprocess.CompletedProcess(cmd, 0, "1\n", "")
@@ -310,13 +371,25 @@ def test_computed_lun_paths_stay_off_the_camera_lun():
         if path.suffix not in {".py", ".sh"} or "tests" in path.parts:
             continue
         text = path.read_text(errors="ignore")
-        if "lun.{" in text or "lun.%" in text or '"lun." +' in text or "'lun.' +" in text:
+        if (
+            "lun.{" in text or "lun.%" in text or '"lun." +' in text or "'lun.' +" in text
+            or "lun.$" in text or "lun.${" in text or "lun.*" in text
+        ):
             hits.append(str(path.relative_to(root)))
-    assert hits == ["scripts/web/services/partition_mount_service.py"]
-    source = (root / hits[0]).read_text()
+    assert hits == [
+        "scripts/edit_usb.sh",
+        "scripts/present_usb.sh",
+        "scripts/web/services/partition_mount_service.py",
+    ]
+    source = (root / "scripts/web/services/partition_mount_service.py").read_text()
     assert "lun.{lun_number}/file" in source
     assert "lun_number=0" not in source
     assert "_restore_lun_backing(" in source
+    for script in ("scripts/edit_usb.sh", "scripts/present_usb.sh"):
+        text = (root / script).read_text()
+        assert "lun.*" in text
+        assert "lun.$" not in text
+        assert "lun.${" not in text
 
 
 def test_gadget_udc_path_matches_present_usb(tmp_path, monkeypatch):

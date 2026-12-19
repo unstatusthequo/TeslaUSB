@@ -435,7 +435,9 @@ def upload_boombox_file(uploaded_file, filename: str) -> Tuple[bool, str]:
             # the next natural rebind. Failure of the rebind itself
             # is non-fatal — the file is on disk and the safe_rebind
             # helper logs a warning for operators.
-            safe_rebind_usb_gadget()
+            note = safe_rebind_usb_gadget()
+            if note:
+                msg = f"{msg} ({note})"
         return success, msg
 
     # Edit mode: gadget is unbound, no rebind needed.
@@ -479,7 +481,9 @@ def delete_boombox_file(filename: str) -> Tuple[bool, str]:
 
         success, msg = quick_edit_part3(_quick_callback, timeout=30)
         if success:
-            safe_rebind_usb_gadget()
+            note = safe_rebind_usb_gadget()
+            if note:
+                msg = f"{msg} ({note})"
         return success, msg
 
     rw_mount = os.path.join(MNT_DIR, 'part3')

@@ -137,7 +137,40 @@ def test_boot_retry_presents_when_poison_write_succeeds(tmp_path):
 def test_failed_poison_write_still_refuses_boot_retry(tmp_path):
     result = _boot_retry_harness(tmp_path, poison_fails=True)
     assert result.returncode != 0
-    assert "poison" in result.stderr.lower() or "unchanged" in result.stderr.lower()
+    assert "unchanged" in result.stderr.lower()
+
+
+def test_boot_retry_poisons_when_deactivate_exits_outside_0_or_2(tmp_path):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import sys\n"
+        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
+        "    sys.exit(124)\n"
+        "if sys.argv[1] == 'poison':\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=1\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "poison" in result.stderr.lower()
 
 
 def test_non_boot_deactivate_failure_still_refuses(tmp_path):
@@ -428,6 +461,81 @@ def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path)
     assert run(1, 20, "deactivate") == (1, False)
 
 
+def _armed_poison(run, monkeypatch, tmp_path):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    return poison
+
+
+def test_poison_deactivate_on_erofs_lock_open(run, monkeypatch, tmp_path):
+    import errno
+    import json
+
+    poison = _armed_poison(run, monkeypatch, tmp_path)
+    real_open = os.open
+
+    def erofs(path, flags, mode=0o777):
+        if str(path).endswith("boot_count.lock"):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(safe.os, "open", erofs)
+    code, _ = run(1, 20, "deactivate --poison")
+    assert code == 2
+    assert json.loads(poison.read_text())["boot_id"] == safe._boot_id()
+
+
+def test_poison_deactivate_on_state_read_error(run, monkeypatch, tmp_path):
+    import json
+
+    poison = _armed_poison(run, monkeypatch, tmp_path)
+    real_open = open
+
+    def denied(path, *args, **kwargs):
+        if str(path) == safe.STATE_FILE:
+            raise PermissionError("EIO")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", denied)
+    code, _ = run(1, 20, "deactivate --poison")
+    assert code == 2
+    assert json.loads(poison.read_text())["boot_id"] == safe._boot_id()
+
+
+def test_poison_deactivate_on_held_lock(run, monkeypatch, tmp_path):
+    import fcntl
+    import threading
+
+    monkeypatch.setattr(safe, "LOCK_WAIT_S", 0.2)
+    code_box = []
+
+    def attempt():
+        code_box.append(run(1, 20, "deactivate --poison")[0])
+
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    fd = os.open(safe._lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        worker = threading.Thread(target=attempt)
+        worker.start()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert code_box == [2]
+        import json
+        recorded = json.loads(poison.read_text())
+        assert recorded["boot_id"] == safe._boot_id()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def test_failed_cancel_still_clears_bound(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
     assert run(1, 0) == (0, False)
@@ -460,4 +568,24 @@ def test_activate_logs_why_it_did_not_schedule(run, monkeypatch, capsys):
     code, _ = run(1, 55, "activate")
     assert code == 1
     err = capsys.readouterr().err
-    assert "55" in err or "150" in err or "deadline" in err.lower()
+    assert "55.000s" in err
+    assert "150" in err
+
+
+def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch):
+    cancelled = []
+
+    def slow_cancel():
+        cancelled.append("cancel")
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    cancelled.clear()
+    assert run(1, 54.9, "activate") == (0, False)
+    assert cancelled == []
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True

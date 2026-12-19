@@ -168,7 +168,7 @@ The Pi-side services that drive everything:
 | `teslausb-deferred-tasks.service`    | Post-boot cleanup + random chime selection (runs after gadget bind) |
 | `teslausb-safe-mode.service`         | Gates USB and the web app on the third unresolved boot in ten minutes |
 
-The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID. A successful USB start schedules `stable N && commit N` 95 seconds later. The next boot resolves only a matching marker. After 600 seconds a fallback marker may resolve the streak. It never counts as primary success. USB exposure means the UDC is bound. `present_usb_on_boot.service` `ExecStartPost` calls `activate` outside the gadget flock. That is safe at boot because `gadget_web.service` starts after this unit, and a surviving timer credits a generation only while the state is bound and the live UDC, `ro`, and `file` checks pass. A rebind from 55 seconds until 150 seconds of boot clock is skipped so a late chime or deferred task cannot cancel that window. A boot retry that cannot deactivate writes `/run/teslausb/primary-poisoned` under the stability lock and still presents USB. Primary mark, commit, and fallback refuse that boot while the flag matches the current boot ID. The flag clears on reboot. Setup requires PID 1 to own the watchdog with an observed timeout of 60 seconds or less. See the [README](../readme.md#check-the-hardware-watchdog).
+The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID. A successful USB start schedules `stable N && commit N` 95 seconds later. The next boot resolves only a matching marker. After 600 seconds a fallback marker may resolve the streak. It never counts as primary success. USB exposure means the UDC is bound. `present_usb_on_boot.service` `ExecStartPost` calls `activate` outside the gadget flock. That is safe at boot because `gadget_web.service` starts after this unit, and a surviving timer credits a generation only while the state is bound and the live UDC, `ro`, and `file` checks pass. The arm cutoff is 45 seconds, which is 150 minus 95 minus a 10-second margin. While a generation is bound and uncommitted, `deactivate --unless-pending` returns 3 and leaves the timer in place when a rebind cannot finish before that cutoff. The caller reports that the change applies on the next reconnect. A rebind after commit, or with no pending window, still runs. A boot retry that cannot deactivate writes `/run/teslausb/primary-poisoned` and still presents USB. If `deactivate` exits outside 0 or 2, `present_usb.sh` writes that flag itself. Primary mark, commit, and fallback refuse that boot while the flag matches the current boot ID. The flag clears on reboot. Setup requires PID 1 to own the watchdog with an observed timeout of 60 seconds or less. See the [README](../readme.md#check-the-hardware-watchdog).
 
 Power loss before the first mark can resemble a failed startup. A reset after that mark can resemble a normal power cycle. Neither timer records shutdown cause or verifies camera activity.
 
@@ -418,7 +418,9 @@ These shaped the architecture and are worth knowing:
    re-scan.
 5. **Watchdog reset during heavy load.** [Check the owner and timeout](../readme.md#check-the-hardware-watchdog).
    The legacy priority drop-in only affects the daemon. A daemon that
-   cannot open the device can still request a reboot on excessive load.
+   cannot open the device can still request a reboot on excessive load
+   while that process is running. Setup disables `watchdog.service` when
+   PID 1 owns the device and the service does not hold it.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

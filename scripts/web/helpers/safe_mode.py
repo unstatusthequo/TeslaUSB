@@ -18,6 +18,8 @@ import time
 from contextlib import contextmanager
 from uuid import UUID
 
+_clock = time
+
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 STATE_DIR = "/var/lib/teslausb"
 STATE_FILE = os.path.join(STATE_DIR, "boot_count")
@@ -29,6 +31,10 @@ MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
 STABILITY_SECONDS = 95
 PRIMARY_DEADLINE = 150
+ARM_MARGIN_S = 10
+ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
+REBIND_BUDGET_S = 20
+LOCK_WAIT_S = 10
 
 
 def _boot_id():
@@ -93,11 +99,22 @@ def _lock_path():
 
 
 @contextmanager
-def _locked():
+def _locked(timeout=None):
     os.makedirs(STATE_DIR, exist_ok=True)
     fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = _clock.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if _clock.monotonic() >= deadline:
+                        raise TimeoutError("state lock timed out")
+                    _clock.sleep(0.05)
         yield
     finally:
         os.close(fd)
@@ -508,14 +525,40 @@ def schedule_primary_timer(generation):
     return result is not None and result.returncode == 0
 
 
+def primary_timer_active():
+    result = _run_timer_command(["systemctl", "is-active", f"{PRIMARY_TIMER}.timer"])
+    return result is not None and result.returncode == 0
+
+
+def _pending_window():
+    state = _same_boot_state()
+    return bool(
+        state
+        and not _legacy(state)
+        and state.get("bound")
+        and type(state.get("activation")) is int
+        and state["activation"] >= 1
+        and not _resolved(state)
+    )
+
+
 def activate():
-    """Cancel any old timer, arm this bind, and schedule only that generation."""
+    """Keep a live generation, or cancel, arm, and schedule a new one."""
     with _locked():
+        state = _same_boot_state()
+        if (
+            state
+            and not _legacy(state)
+            and state.get("bound")
+            and _continuous(state, state.get("activation"))
+            and primary_timer_active()
+        ):
+            return True
         now = _boot_seconds()
-        if now + STABILITY_SECONDS >= PRIMARY_DEADLINE:
+        if now >= ARM_CUTOFF_S:
             print(
-                f"USB activation was not scheduled: boot time {now:.3f}s leaves less than "
-                f"{STABILITY_SECONDS}s before {PRIMARY_DEADLINE}s.",
+                f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
+                f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
                 file=sys.stderr,
             )
             return False
@@ -535,18 +578,30 @@ def activate():
         return True
 
 
-def deactivate(poison_on_failure=False):
+def deactivate(poison_on_failure=False, unless_pending=False):
     """Clear the activation and cancel the timer while holding the state lock.
 
     Return 0 on success, 2 when a failed boot retry recorded the poison flag,
-    and 1 when the caller must leave the gadget unchanged.
+    3 when a pending window must stay in place, and 1 when the caller must
+    leave the gadget unchanged.
     """
-    with _locked():
-        dropped = _drop()
-        cancelled = cancel_primary_timer()
-        if dropped and cancelled:
-            return 0
-        if poison_on_failure and poison_primary("boot retry deactivate failed"):
+    timeout = LOCK_WAIT_S if poison_on_failure else None
+    try:
+        with _locked(timeout):
+            if unless_pending and _pending_window():
+                now = _boot_seconds()
+                if now < PRIMARY_DEADLINE and now + REBIND_BUDGET_S >= ARM_CUTOFF_S:
+                    return 3
+            dropped = _drop()
+            cancelled = cancel_primary_timer()
+            if dropped and cancelled:
+                return 0
+            if poison_on_failure and poison_primary("boot retry deactivate failed"):
+                return 2
+            return 1
+    except Exception as error:
+        print(f"USB deactivate failed: {error}", file=sys.stderr)
+        if poison_on_failure and poison_primary(f"boot retry deactivate failed: {error}"):
             return 2
         return 1
 
@@ -601,9 +656,12 @@ def main():
 
     if action == "deactivate":
         extra = sys.argv[2:]
-        if extra not in ([], ["--poison"]):
+        if extra not in ([], ["--poison"], ["--unless-pending"]):
             return 1
-        return deactivate(poison_on_failure=extra == ["--poison"])
+        return deactivate(
+            poison_on_failure=extra == ["--poison"],
+            unless_pending=extra == ["--unless-pending"],
+        )
 
     if action == "poison":
         reason = sys.argv[2] if len(sys.argv) > 2 else "boot retry deactivate failed"

@@ -1125,6 +1125,9 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
             rebind_success, rebind_msg = rebind_usb_gadget(delay_seconds=2)
 
             if rebind_success:
+                if "next reconnect" in rebind_msg:
+                    logger.warning("Chime saved. USB rebind deferred; applies on next reconnect.")
+                    return True, message + " (applies on next reconnect)"
                 logger.info("✓ USB gadget rebound - Tesla should detect the new chime")
                 return True, message + " (USB re-enumerated)"
             else:

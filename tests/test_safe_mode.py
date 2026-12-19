@@ -37,6 +37,7 @@ def run(tmp_path, monkeypatch):
         lambda name: str(camera_ro if name == "ro" else camera_file),
     )
     monkeypatch.setattr(safe_mode.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(safe_mode, "primary_timer_active", lambda: False)
     usb["camera_ro"] = camera_ro
     usb["camera_file"] = camera_file
 

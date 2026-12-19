@@ -228,27 +228,31 @@ def upload_multiple_plates():
             logger.error(f"Samba refresh failed: {e}")
 
     # One USB rebind for the whole batch (present mode only).
+    note = None
     if mode == "present" and total_uploaded > 0:
-        safe_rebind_usb_gadget()
+        note = safe_rebind_usb_gadget()
 
     if is_ajax:
         success_count = sum(1 for r in results if r['success'])
+        summary = (
+            f"Successfully uploaded {total_uploaded} license "
+            f"plate(s) from {success_count}/{len(results)} file(s)"
+        )
+        if note:
+            summary += f" ({note})"
         return jsonify({
             'success': success_count > 0,
             'results': results,
             'total_uploaded': total_uploaded,
-            'summary': (
-                f"Successfully uploaded {total_uploaded} license "
-                f"plate(s) from {success_count}/{len(results)} file(s)"
-            ),
+            'summary': summary,
         }), 200
 
     success_count = sum(1 for r in results if r['success'])
     if success_count > 0:
-        flash(
-            f"Successfully uploaded {total_uploaded} license plate(s)",
-            "success",
-        )
+        message = f"Successfully uploaded {total_uploaded} license plate(s)"
+        if note:
+            message += f" ({note})"
+        flash(message, "success")
     else:
         flash("Failed to upload license plates", "error")
 

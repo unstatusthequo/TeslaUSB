@@ -53,6 +53,11 @@ deactivate_usb_stability() {
       POISONED=1
       return 0
     fi
+    if run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null; then
+      echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
+      POISONED=1
+      return 0
+    fi
     echo "ERROR: Boot retry could not record the poison flag. Leaving the gadget unchanged." >&2
     return 1
   fi

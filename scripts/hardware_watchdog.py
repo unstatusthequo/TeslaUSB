@@ -133,6 +133,30 @@ def write_runtime_dropin(path):
         Path(tmp).unlink(missing_ok=True)
 
 
+def watchdog_service_enabled(runner=None):
+    runner = subprocess.run if runner is None else runner
+    try:
+        result = runner(
+            ["systemctl", "is-enabled", "watchdog.service"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        print("systemctl is-enabled watchdog.service timed out.")
+        return False
+    return (result.stdout or "").strip() == "enabled"
+
+
+def retire_device_less_watchdog(runner=None):
+    """Disable watchdog.service when it does not hold the device."""
+    if not watchdog_service_enabled(runner):
+        return True
+    if retire_watchdog_daemon():
+        print("Disabled device-less watchdog.service.")
+        return True
+    print("ERROR: Could not disable watchdog.service.")
+    return False
+
+
 def retire_watchdog_daemon(runner=None):
     """Disable the legacy daemon without stopping a working owner."""
     runner = subprocess.run if runner is None else runner
@@ -172,11 +196,16 @@ def check(root, *, setup=False):
             print("ERROR: Observed watchdog timeout is above 60 s.")
             return False
         print("systemd owns the device. Keeping OS settings.")
+        if setup and not retire_device_less_watchdog():
+            return False
         return check_claim(root, setup, observed)
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
-        if setup and configure_runtime_watchdog(root) and retire_watchdog_daemon():
-            print("Disabled watchdog.service. Reboot, then verify that systemd owns watchdog0.")
+        if setup and configure_runtime_watchdog(root):
+            if retire_watchdog_daemon():
+                print("Disabled watchdog.service. Reboot, then verify that systemd owns watchdog0.")
+            else:
+                print("ERROR: Could not disable watchdog.service.")
         return False
     if name == "wd_keepalive":
         print("WARNING: wd_keepalive fallback owns the device. Check daemon failure.")
