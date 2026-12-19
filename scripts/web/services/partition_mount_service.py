@@ -9,6 +9,7 @@ import fcntl
 from functools import wraps
 import os
 import subprocess
+import sys
 import time
 import logging
 import threading
@@ -1095,6 +1096,12 @@ def rebind_usb_gadget(delay_seconds=1):
         udc_file = result.stdout.strip()
         logger.info(f"Found gadget UDC file: {udc_file}")
 
+        helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
+        subprocess.run(
+            [sys.executable, helper, "drop"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
         result = subprocess.run(
@@ -1136,6 +1143,28 @@ def rebind_usb_gadget(delay_seconds=1):
             timeout=5
         )
 
+        if result.returncode == 0:
+            subprocess.run(
+                [sys.executable, helper, "arm"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            current = subprocess.run(
+                [sys.executable, helper, "current"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            activation = (current.stdout or "").strip()
+            if current.returncode == 0 and activation.isdigit():
+                subprocess.run(
+                    ["systemctl", "stop", "teslausb-primary-stable.timer",
+                     "teslausb-primary-stable.service"],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                subprocess.run(
+                    ["systemd-run", "--unit=teslausb-primary-stable", "--no-block",
+                     "--on-active=95s", "--timer-property=AccuracySec=1s",
+                     sys.executable, helper, "stable", activation],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

@@ -8,7 +8,7 @@ devices disconnected. From the repository root, run the following in Bash.
 
 ```bash
 python -m pytest -q -rs --tb=short \
-  tests/test_{safe_mode,session,image_presentation,web_fsck,repair_copy}.py \
+  tests/test_{safe_mode,safe_mode_b1,safe_mode_durability,session,image_presentation,web_fsck,repair_copy}.py \
   tests/test_{hardware_watchdog,session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
   tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py \
   tests/test_{archive_versions,archive_opaque,archive_opaque_store,pipeline_queue_dualwrite}.py \
@@ -20,7 +20,7 @@ claiming coverage. Each run creates fresh images, clips and databases.
 
 | Interruption or fault | Expected result | Pytest module |
 | --- | --- | --- |
-| Three 120-second boots, failed starts, repeated checks and clock jumps (#37, #39) | Stable starts keep USB eligible even with an interrupted session. Resets before stability trigger recovery on boot three. The live flag survives until reboot. | [Safe mode](../../tests/test_safe_mode.py), [session](../../tests/test_session.py) |
+| Three 120-second boots, failed starts, repeated checks and clock jumps (#37, #39) | Stable starts keep USB eligible even with an interrupted session. Resets before stability trigger recovery on boot three. The live flag survives until reboot. | [Safe mode](../../tests/test_safe_mode.py), [B1 contract](../../tests/test_safe_mode_b1.py), [session](../../tests/test_session.py) |
 | Watchdog ownership changes, a write fails or setup exits during replacement (#61) | A changed owner cancels the pending write. After interruption the file contains the complete old or new settings. Retry preserves the load checks. | [Hardware watchdog](../../tests/test_hardware_watchdog.py) |
 | Previous-session lookup exceeds its budget, even with partial output (#38) | The decision is unknown. Idle images get read-only validation. Busy images block USB. Check the report and bind trace. | [Presentation](../../tests/test_image_presentation.py), [health](../../tests/test_web_fsck.py) |
 | Stop on either side of config replacement (#42) | A fresh shell reads the old or new boot policy and the same image name. A retry succeeds. | [Presentation](../../tests/test_image_presentation.py) |

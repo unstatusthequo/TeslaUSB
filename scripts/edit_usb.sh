@@ -135,6 +135,8 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   if [ -f "$CONFIGFS_GADGET/UDC" ]; then
     echo "  Unbinding UDC..."
     echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
+    python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
+      echo "WARNING: USB activation was not invalidated after unbind." >&2
     # Brief settle time (reduced from 2s - unbind is synchronous)
     sleep 0.5
   fi

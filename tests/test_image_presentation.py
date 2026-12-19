@@ -60,7 +60,7 @@ esac''')
     command(tmp_path / 'mountpoint', '[[ "$*" == */sys/kernel/config ]]')
     command(tmp_path / 'losetup', 'if [[ "$1" != -j ]]; then echo /dev/null; fi')
     command(tmp_path / 'blkid', 'echo vfat')
-    for name in ('sync', 'systemctl', 'chown', 'lsmod'):
+    for name in ('sync', 'systemctl', 'systemd-run', 'chown', 'lsmod'):
         command(tmp_path / name, 'exit 0')
     command(tmp_path / 'fsck.vfat', 'printf "%s\\n" "$1" >> "$TRACE"; exit 1')
     trace = tmp_path / 'trace'

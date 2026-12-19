@@ -563,7 +563,7 @@ The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explic
 
 If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 
-After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
+After a successful USB start, TeslaUSB records an activation and a 95-second timer marks that boot stable for the next startup only if presentation stayed continuous and the helper finished strictly before 150 seconds of boot clock. Recording need not wait for the timer. A USB loss or rebind starts a new activation. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. The ten-minute timer is a fallback recovery release, not primary success. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
 
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
