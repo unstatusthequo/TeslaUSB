@@ -194,7 +194,7 @@ def retire_device_less_watchdog(runner=None, *, root=None, observed=None):
         print("ERROR: Cannot confirm PID 1 ownership before disabling watchdog.service.")
         return False
     if retire_watchdog_daemon(runner):
-        print("Disabled device-less watchdog.service.")
+        print("Disabled device-less watchdog.service. Its load checks will not run after reboot.")
         return True
     print("ERROR: Could not disable watchdog.service.")
     return False
@@ -263,6 +263,12 @@ def check_claim(root, setup, observed):
     def retire_if_ready():
         return not setup or retire_device_less_watchdog(root=root, observed=observed)
 
+    def preserve_custom_service():
+        if not setup or watchdog_service_enabled() is False:
+            return True
+        print("WARNING: Custom watchdog configuration. Verify the service manually.")
+        return False
+
     try:
         if setup:
             directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -301,7 +307,7 @@ def check_claim(root, setup, observed):
             and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
             and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
         ):
-            return not claimed and retire_if_ready()
+            return not claimed and preserve_custom_service()
 
         if claimed and settings != LEGACY_SETTINGS:
             print("Configuration unchanged. Review watchdog.conf and the service journal.")
@@ -309,7 +315,7 @@ def check_claim(root, setup, observed):
         if not claimed:
             disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
             if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
-                return retire_if_ready()
+                return preserve_custom_service()
 
         if not retire_if_ready():
             return False
@@ -320,7 +326,7 @@ def check_claim(root, setup, observed):
         # Repeat this barrier if the last run stopped after the rename.
         os.fsync(directory)
         if claimed:
-            print("Commented out the legacy device and timeout. Load checks remain configured.")
+            print("Commented out the legacy device and timeout. The disabled service cannot provide load checks after reboot.")
             print("Verify ownership after the next normal reboot.")
         return True
     finally:

@@ -685,3 +685,16 @@ def test_retirement_requires_valid_config_and_fresh_ownership(pi, monkeypatch, r
         assert not watchdog.check(pi, setup=True)
     assert not retired
     assert config.read_text() == original
+
+
+@pytest.mark.parametrize("config", ["max-load-15 = 8\n", MIGRATED + "ping = example.invalid\n"])
+def test_enabled_custom_monitoring_is_never_disabled(pi, monkeypatch, config):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(config)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
+    retired = []
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
+    assert not watchdog.check(pi, setup=True)
+    assert not retired
+    assert conf.read_text() == config

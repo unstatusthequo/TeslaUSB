@@ -886,7 +886,7 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
     fi
   done
 
-  # Leave package cleanup to the operator. Autoremove can stop an existing watchdog.
+  # Leave package cleanup to the operator.
   restore_package_services
 else
   echo "All required packages already installed; skipping apt install."

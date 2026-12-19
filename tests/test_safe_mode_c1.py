@@ -857,3 +857,32 @@ def test_revocation_out_of_space_still_removes_marker(run, tmp_path, monkeypatch
     assert safe.poison_primary("retry")
     poison.unlink()
     assert next_boot(run) == (2, True, 3)
+
+
+@pytest.mark.parametrize("bad", ["{", "[]", "{}", '{"boot_id":"invalid"}'])
+def test_corrupt_revocation_only_blocks_the_affected_boot(run, tmp_path, bad):
+    assert run(1, 0) == (0, False)
+    assert finish_primary(run, 1, 110, run.arm(1, 10)) == (0, False)
+    (tmp_path / "boot_revoked").write_text(bad)
+    assert run(2, 120) == (0, False)
+    assert safe._read_state()["count"] == 2
+    assert finish_primary(run, 2, 230, run.arm(2, 130)) == (0, False)
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_boot_check_preserves_current_revocation(run, tmp_path):
+    import json
+
+    assert run(1, 0) == (0, False)
+    token = {"boot_id": "00000000-0000-0000-0000-000000000002"}
+    (tmp_path / "boot_revoked").write_text(json.dumps(token))
+    assert run(2, 120) == (0, False)
+    assert safe._poisoned()
+
+
+def test_unreadable_revocation_is_preserved(run, tmp_path):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.mkdir()
+    assert run(2, 120) == (0, False)
+    assert record.is_dir() and safe._poisoned()

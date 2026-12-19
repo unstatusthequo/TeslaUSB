@@ -165,17 +165,23 @@ def _clear_commit():
         os.close(directory)
 
 
-def _revoked(boot_id):
+def _revocation_id():
     # An unlocked poison writer can race a timer that is already publishing.
     # Its independent revocation survives both the rename and loss of /run.
     try:
         with open(os.path.join(STATE_DIR, "boot_revoked")) as stream:
             record = json.load(stream)
-        return not isinstance(record, dict) or str(UUID(record["boot_id"])) == boot_id
+        return str(UUID(record["boot_id"]))
     except FileNotFoundError:
-        return False
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return True
+        return None
+    except OSError:
+        return "unreadable"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "malformed"
+
+
+def _revoked(boot_id):
+    return _revocation_id() in ("unreadable", "malformed", boot_id)
 
 
 def _resolved(state):
@@ -298,6 +304,14 @@ def check_and_increment():
         current = _fresh_boot_state(boot_id, count, recent[0])
         current["boot_times"] = recent
         _write_state(current)
+        # Only a new boot can retire damaged evidence, after counting the
+        # previous attempt as unresolved. Same-boot retries return above.
+        if _revocation_id() == "malformed":
+            try:
+                os.unlink(os.path.join(STATE_DIR, "boot_revoked"))
+                _sync_published_state()
+            except OSError as error:
+                print(f"Cannot retire damaged revocation: {error}", file=sys.stderr)
         try:
             _clear_commit()
         except OSError:
