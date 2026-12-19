@@ -248,8 +248,11 @@ def check_and_increment():
             # A Pi without an RTC may lose wall time on each power cut.
             first_ts = min(state["first_ts"], now)
 
-        _clear_commit()
         _write_state(_fresh_boot_state(boot_id, count, first_ts))
+        try:
+            _clear_commit()
+        except OSError:
+            pass
         return count >= MAX_BOOTS
 
 

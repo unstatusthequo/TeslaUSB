@@ -408,3 +408,64 @@ def test_directory_sync_interruption(run, monkeypatch, tmp_path, which):
         (tmp_path / "boot_commit").unlink(missing_ok=True)
     outcome = (*run(3, 240), safe._read_state()["count"])
     assert outcome == (2, True, 3), "interrupted publication suppressed recovery"
+
+
+def _resolve_second_boot(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert finish_primary(run, 2, 200, activation) == (0, False)
+    assert safe._read_state()["count"] == 2
+
+
+def test_clear_sync_failure_retry_keeps_count(run, monkeypatch, tmp_path):
+    import json
+
+    _resolve_second_boot(run)
+    previous = json.loads((tmp_path / "boot_count").read_text())["boot_id"]
+    sync = os.fsync
+
+    def fail_clear(fd):
+        state = json.loads((tmp_path / "boot_count").read_text())
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and not (tmp_path / "boot_commit").exists()
+            and state["boot_id"] != previous
+        ):
+            raise OSError("clear directory sync interrupted")
+        sync(fd)
+
+    failed = []
+    original_fail = fail_clear
+
+    def record_fail(fd):
+        try:
+            original_fail(fd)
+        except OSError:
+            failed.append(True)
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", record_fail)
+        assert run(3, 240) == (0, False)
+    assert failed
+    assert safe._read_state()["count"] == 1
+    assert run(3, 241) == (0, False)
+    assert safe._read_state()["count"] == 1
+
+
+def test_exit_between_state_write_and_marker_unlink_does_not_overcount(run, monkeypatch):
+    _resolve_second_boot(run)
+    real_write = safe._write_state
+
+    def exit_after_write(state):
+        real_write(state)
+        if state.get("count") == 1 and state.get("activation") == 0:
+            raise SystemExit("exited after state write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(safe, "_write_state", exit_after_write)
+        with pytest.raises(SystemExit, match="exited after state write"):
+            run(3, 240)
+    assert safe._read_state()["count"] == 1
+    assert run(4, 300) == (0, False)
+    assert safe._read_state()["count"] == 2
