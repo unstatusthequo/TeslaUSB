@@ -9,7 +9,11 @@ recovery release. Only a reboot clears /run.
 
 A process cannot record its own future successful exit. Power loss after the
 commit marker becomes durable, and before the helper exits, can still leave a
-committed record. Physical media durability stays unproven.
+committed record. If the commit finishes at or after 150 seconds and unlinking
+the marker then fails, the next boot can still see that marker. Unlinking the
+marker before the directory sync can also let the marker reappear after power
+loss. Physical media durability stays unproven. A same-boot retry does not
+finish a completion whose marker was not committed.
 """
 
 import fcntl
@@ -321,21 +325,10 @@ def mark_primary(generation):
                 return False
             _sync_published_state()
             return state["stable_boot_s"] < PRIMARY_DEADLINE
-        if (
-            state.get("complete")
-            and state.get("stable")
-            and state.get("stable_kind") == "primary"
-            and state.get("stable_activation") == generation
-        ):
-            # Visible completion without a commit marker is not success yet.
-            if _boot_seconds() >= PRIMARY_DEADLINE or not _continuous(state, generation):
-                try:
-                    _revert_primary(state)
-                except OSError:
-                    pass
-                return False
-            _sync_published_state()
-            return _finish_primary(state, generation)
+        if state.get("complete") and state.get("stable_kind") == "primary":
+            # A visible completion without a matching marker is not success.
+            # Do not finish that marker on a later call.
+            return False
         if not _continuous(state, generation):
             return False
         now = _boot_seconds()
