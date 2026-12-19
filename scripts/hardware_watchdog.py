@@ -124,12 +124,19 @@ def write_runtime_dropin(path):
             out.write(RUNTIME_DROPIN_TEXT)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp, path)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or path.read_bytes() != RUNTIME_DROPIN_TEXT.encode():
+                print("Existing watchdog drop-in differs. Review it before continuing.")
+                return False
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+        return True
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -197,8 +204,8 @@ def retire_watchdog_daemon(runner=None):
             ["systemctl", "disable", "watchdog.service"],
             capture_output=True, text=True, check=False, timeout=10,
         )
-    except subprocess.TimeoutExpired:
-        print("systemctl disable watchdog.service timed out.")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Could not disable watchdog.service: {error}")
         return False
     return result.returncode == 0
 
@@ -210,7 +217,8 @@ def configure_runtime_watchdog(root):
     owners = list(holders(root))
     if owners and not _daemon_holds(root):
         return False
-    write_runtime_dropin(root / RUNTIME_DROPIN)
+    if not write_runtime_dropin(root / RUNTIME_DROPIN):
+        return False
     print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
     return True
 
@@ -237,10 +245,7 @@ def check(root, *, setup=False):
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
         if setup and configure_runtime_watchdog(root):
-            if retire_watchdog_daemon():
-                print("Disabled watchdog.service. Reboot, then verify that systemd owns watchdog0.")
-            else:
-                print("ERROR: Could not disable watchdog.service.")
+            print("Keeping watchdog.service enabled until setup verifies PID 1 after reboot.")
         return False
     if name == "wd_keepalive":
         print("WARNING: wd_keepalive fallback owns the device. Check daemon failure.")
@@ -253,11 +258,10 @@ def check_claim(root, setup, observed):
     config = root / "etc/watchdog.conf"
     directory = None
     try:
-        if config.parent.is_dir():
+        if setup and config.parent.is_dir():
             directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
             # Serialize cooperating installers. An editor can still race the last lstat.
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if setup and directory is not None:
             # Only this installer uses the reserved path, under the directory lock.
             pending = config.with_name(MIGRATION_TEMP)
             try:

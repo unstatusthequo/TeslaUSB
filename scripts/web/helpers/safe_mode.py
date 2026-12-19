@@ -9,11 +9,11 @@ streak. It never counts as primary success.
 
 import fcntl
 import json
-import math
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from uuid import UUID
@@ -34,7 +34,7 @@ PRIMARY_DEADLINE = 150
 ARM_MARGIN_S = 10
 ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
 REBIND_BUDGET_S = 20
-LOCK_WAIT_S = 10
+LOCK_WAIT_S = 3
 
 
 def _boot_id():
@@ -130,16 +130,26 @@ def _read_commit():
 
 
 def _write_commit(token):
-    path = _commit_path()
-    tmp = path + ".tmp"
-    directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    _write_token(_commit_path(), token)
+
+
+def _write_token(path, token):
+    parent = os.path.dirname(path)
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with open(tmp, "w") as f:
-            json.dump(token, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        os.fsync(directory)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=os.path.basename(path) + ".")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(token, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     finally:
         os.close(directory)
 
@@ -156,8 +166,21 @@ def _clear_commit():
         os.close(directory)
 
 
+def _revoked(boot_id):
+    # An unlocked poison writer can race a timer that is already publishing.
+    # Its independent revocation survives both the rename and loss of /run.
+    try:
+        with open(os.path.join(STATE_DIR, "boot_revoked")) as stream:
+            record = json.load(stream)
+        return not isinstance(record, dict) or str(UUID(record["boot_id"])) == boot_id
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
 def _resolved(state):
-    if not state or state.get("unresolved"):
+    if not state or state.get("unresolved") or _revoked(state["boot_id"]):
         return False
     if _legacy(state):
         return bool(state.get("stable"))
@@ -174,7 +197,6 @@ def _resolved(state):
         and type(state.get("primary_activation")) is int
         and marker.get("activation") == state.get("primary_activation")
         and type(observed) in (int, float)
-        and math.isfinite(observed)
         and 0 <= observed < PRIMARY_DEADLINE
     )
 
@@ -190,7 +212,7 @@ def _read_state():
             and type(data.get("count")) is int
             and 1 <= data["count"] <= MAX_BOOTS
             and type(data.get("first_ts")) in (int, float)
-            and 0 <= data["first_ts"] < float("inf")
+            and 0 <= data["first_ts"] <= sys.maxsize
             and isinstance(data.get("stable"), bool)
         ):
             return None
@@ -202,8 +224,7 @@ def _read_state():
                 data.get("armed_boot_s") is None
                 or (
                     type(data.get("armed_boot_s")) in (int, float)
-                    and math.isfinite(data["armed_boot_s"])
-                    and data["armed_boot_s"] >= 0
+                    and 0 <= data["armed_boot_s"] <= sys.maxsize
                 )
             )
         ):
@@ -267,7 +288,7 @@ def check_and_increment():
         if state and not _resolved(state):
             history = state.get("boot_times")
             if not (isinstance(history, list) and len(history) == state["count"]
-                    and all(type(t) in (int, float) and 0 <= t < math.inf for t in history)):
+                    and all(type(t) in (int, float) and 0 <= t <= sys.maxsize for t in history)):
                 # Older records only have the start of their window.
                 history = [state["first_ts"]] * state["count"]
             # A Pi without an RTC may lose wall time on each power cut.
@@ -340,6 +361,7 @@ def _drop():
         try:
             _sync_published_state()
         except OSError:
+            # Already unbound in this boot. No live generation can get credit.
             pass
         return True
     previous = dict(state)
@@ -369,6 +391,8 @@ def _continuous(state, generation):
 
 
 def _poisoned():
+    if _revoked(_boot_id()):
+        return True
     try:
         with open(POISON_FILE) as handle:
             data = json.load(handle)
@@ -386,23 +410,18 @@ def poison_primary(reason):
     directory = os.path.dirname(POISON_FILE)
     try:
         os.makedirs(directory, exist_ok=True)
-        tmp = POISON_FILE + ".tmp"
-        with open(tmp, "w") as handle:
-            json.dump({"boot_id": _boot_id(), "reason": reason}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, POISON_FILE)
-        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        # A boot retry may be unable to acquire the state lock. Revoke a
-        # published marker here, and make racing publishers recheck the flag.
-        _clear_commit()
+        boot_id = _boot_id()
+        _write_token(POISON_FILE, {"boot_id": boot_id, "reason": reason})
     except OSError as error:
         print(f"Could not write the primary poison flag: {error}", file=sys.stderr)
         return False
+    # A protected /run flag is enough to keep recording on a read-only card.
+    # Persist revocation independently when the card still accepts writes.
+    try:
+        _write_token(os.path.join(STATE_DIR, "boot_revoked"), {"boot_id": boot_id})
+        _clear_commit()
+    except OSError as error:
+        print(f"Could not revoke persisted USB credit: {error}", file=sys.stderr)
     print(f"Primary credit poisoned for this boot: {reason}", file=sys.stderr)
     return True
 
@@ -422,7 +441,7 @@ def mark_primary(generation):
         now = _boot_seconds()
         if (
             type(armed) not in (int, float)
-            or not math.isfinite(armed)
+            or not 0 <= armed <= now
             or now - armed < STABILITY_SECONDS
             or now >= PRIMARY_DEADLINE
         ):
@@ -507,8 +526,8 @@ def _run_timer_command(command):
         return subprocess.run(
             command, capture_output=True, text=True, check=False, timeout=10,
         )
-    except subprocess.TimeoutExpired:
-        print(f"{command[0]} timed out.", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Timer command {command[0]} failed: {error}", file=sys.stderr)
         return None
 
 
@@ -549,8 +568,17 @@ def schedule_primary_timer(generation):
 
 
 def primary_timer_active():
-    result = _run_timer_command(["systemctl", "is-active", f"{PRIMARY_TIMER}.timer"])
-    return result is not None and result.returncode == 0
+    result = _run_timer_command([
+        "systemctl", "show", "--property=SubState", "--value", f"{PRIMARY_TIMER}.timer",
+    ])
+    if result is None or result.returncode:
+        return None
+    state = result.stdout.strip()
+    if state == "waiting":
+        return True
+    if state in ("elapsed", "dead", "failed"):
+        return False
+    return None
 
 
 def _pending_window():
@@ -564,7 +592,7 @@ def _pending_window():
         and type(state.get("activation")) is int
         and state["activation"] >= 1
         and not _resolved(state)
-        and primary_timer_active()
+        and primary_timer_active() is not False
     )
 
 
@@ -636,7 +664,7 @@ def deactivate(poison_on_failure=False, unless_pending=False):
                     return 3
             dropped = _drop()
             cancelled = cancel_primary_timer()
-            if dropped and cancelled:
+            if dropped and (cancelled or not poison_on_failure):
                 return 0
             if poison_on_failure and poison_primary("boot retry deactivate failed"):
                 return 2

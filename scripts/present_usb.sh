@@ -52,11 +52,7 @@ deactivate_usb_stability() {
       DEACTIVATED=1
       return 0
     fi
-    if [ "$rc" -eq 2 ]; then
-      echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
-      POISONED=1
-      return 0
-    fi
+    # Python also exits 2 for a missing script. Confirm poison explicitly.
     if run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null; then
       echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
       POISONED=1
@@ -167,7 +163,8 @@ fi
 
 echo "Switching to USB gadget presentation mode..."
 
-if [ $BOOT_MODE -eq 0 ]; then
+if [ "$BOOT_MODE" -eq 0 ]; then
+  deactivate_usb_stability || exit 1
   # Ask Samba to drop any open handles before shutting it down
   echo "Closing Samba shares..."
   sudo smbcontrol all close-share gadget_part1 2>/dev/null || true
@@ -407,11 +404,6 @@ fi
 
 # Present dual-LUN gadget using configfs
 echo "Presenting USB gadget with dual LUNs (TeslaCam RW + Lightshow RO)..."
-
-# Non-boot presentation must invalidate credit before any configfs write.
-if [ "$BOOT_MODE" -eq 0 ]; then
-  deactivate_usb_stability || exit 1
-fi
 
 # Create gadget directory
 sudo mkdir -p "$CONFIGFS_GADGET"

@@ -195,17 +195,18 @@ def safe_rebind_usb_gadget():
     Logging the warning is enough; failing the upload would leave
     the file written but the API saying "failed", which is worse.
 
-    Returns ``"applies on next reconnect"`` when the rebind was deferred,
+    Returns ``"applies on next reconnect"`` when the rebind failed or was deferred,
     otherwise ``None``. The disk write is the source of truth. A failed
     rebind is logged for operators.
     """
     from services.partition_mount_service import REBIND_DEFERRED, rebind_usb_gadget
     try:
         success, msg = rebind_usb_gadget()
-        if success and msg == REBIND_DEFERRED:
+        if success and msg != REBIND_DEFERRED:
+            return None
+        if success:
             logger.warning("USB rebind deferred; applies on next reconnect.")
-            return "applies on next reconnect"
-        if not success:
+        else:
             logger.warning(
                 f"USB gadget rebind after wrap change failed: {msg}. "
                 "Tesla will pick up the change on next re-enumeration."
@@ -216,7 +217,7 @@ def safe_rebind_usb_gadget():
             "Tesla will pick up the change on next re-enumeration.",
             exc_info=True,
         )
-    return None
+    return "applies on next reconnect"
 
 
 def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,

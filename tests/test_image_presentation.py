@@ -510,3 +510,14 @@ def test_only_enabled_boot_uses_session(present, tmp_path, args, enabled, reason
     assert result.get('lookup') is None
     assert all(c['reason'] == reason for c in result['checks'])
     assert trace == (['-n', '-n', 'bind'] if enabled else ['bind'])
+
+
+def test_failed_deactivate_precedes_samba_teardown(present, tmp_path):
+    command(tmp_path / "sudo", """
+case "$*" in
+    *safe_mode.py*deactivate*) exit 1 ;;
+    *smbcontrol*|*systemctl*stop*|*umount*) echo teardown >> "$TRACE" ;;
+esac""")
+    trace, message = present(rc=1)
+    assert "Leaving the gadget unchanged" in message
+    assert not trace

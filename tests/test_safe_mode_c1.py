@@ -715,3 +715,31 @@ def test_failed_commit_sync_does_not_release_recovery(run, monkeypatch, tmp_path
     with pytest.raises(OSError, match="commit sync"):
         safe.commit_primary(generation)
     assert next_boot(run) == (2, True, 3)
+
+
+@pytest.mark.parametrize("kind", ["fallback", "primary"])
+def test_interrupted_publisher_cannot_overrule_poison(run, monkeypatch, tmp_path, kind):
+    poison = tmp_path / "poison"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 80)
+    assert run(2, 180, f"stable {generation}") == (0, False)
+    assert safe.poison_primary("retry")
+    # Simulate a writer already past its check, killed immediately after rename.
+    safe._write_commit(dict(kind=kind, boot_id=safe._boot_id(), activation=generation,
+                            observed_boot_s=120))
+    poison.unlink()
+    assert next_boot(run) == (2, True, 3)
+
+
+@pytest.mark.parametrize("field", ["armed_boot_s", "observed_boot_s"])
+def test_oversized_timestamp_keeps_recovery(run, tmp_path, field):
+    import json
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 80)
+    assert finish_primary(run, 2, 180, generation) == (0, False)
+    path = tmp_path / ("boot_commit" if field == "observed_boot_s" else "boot_count")
+    data = json.loads(path.read_text())
+    data[field] = 10**400
+    path.write_text(json.dumps(data))
+    assert next_boot(run) == (2, True, 3)

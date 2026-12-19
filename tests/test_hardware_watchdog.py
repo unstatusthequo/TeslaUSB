@@ -133,6 +133,18 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Settings unchanged" not in output
     assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
+    assert not retired
+    assert not watchdog.check(pi, setup=True)
+    assert not retired
+    # Successful handoff on a subsequent boot. Only now retire the daemon.
+    (pi / "proc/10/fd/9").unlink()
+    (pi / "proc/1/fd/9").symlink_to("/dev/watchdog0")
+    (pi / "proc/1/fdinfo").mkdir()
+    (pi / "proc/1/fdinfo/9").write_text("flags:\t02000001\n")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
+    assert watchdog.check(pi, setup=True)
     assert retired == [True]
 
 
@@ -611,3 +623,13 @@ def test_absent_daemon_requires_independent_load_state():
         return subprocess.CompletedProcess(cmd, 0, "not-found", "")
 
     assert watchdog.watchdog_service_enabled(query) is False
+
+
+def test_setup_preserves_operator_dropin_and_priority(pi):
+    dropin = pi / watchdog.RUNTIME_DROPIN
+    dropin.parent.mkdir(parents=True)
+    custom = "[Manager]\nRuntimeWatchdogSec=30s\n"
+    dropin.write_text(custom)
+    assert not watchdog.check(pi, setup=True)
+    assert dropin.read_text() == custom
+    assert "rm -f /etc/systemd/system/watchdog.service.d/teslausb-priority.conf" not in (REPO / "cleanup.sh").read_text()

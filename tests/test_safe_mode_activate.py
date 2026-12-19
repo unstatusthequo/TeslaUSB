@@ -106,7 +106,9 @@ def _boot_retry_harness(tmp_path, poison_fails):
     helper.write_text(
         "import sys\n"
         "if sys.argv[1:] == ['deactivate', '--poison']:\n"
-        f"    sys.exit({1 if poison_fails else 2})\n"
+        "    sys.exit(2)\n"
+        "if sys.argv[1] == 'poison':\n"
+        f"    sys.exit({1 if poison_fails else 0})\n"
         "sys.exit(1)\n"
     )
     bindir = tmp_path / "bin"
@@ -362,13 +364,13 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
     assert scheduled == []
 
 
-def test_failed_deactivate_then_bind_refuses_the_old_generation(run, monkeypatch):
+def test_failed_cancel_then_bind_refuses_the_old_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
-    assert run(1, 15, "deactivate")[0] == 1
+    assert run(1, 15, "deactivate")[0] == 0
     run.usb["bound"] = False
     assert run(1, 130, f"stable {old}") == (1, False)
     run.usb["bound"] = True
@@ -458,7 +460,7 @@ def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 20, "deactivate --poison") == (1, False)
-    assert run(1, 20, "deactivate") == (1, False)
+    assert run(1, 20, "deactivate") == (0, False)
 
 
 def _armed_poison(run, monkeypatch, tmp_path):
@@ -540,7 +542,7 @@ def test_failed_cancel_still_clears_bound(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
-    assert run(1, 20, "deactivate")[0] == 1
+    assert run(1, 20, "deactivate")[0] == 0
     assert safe._read_state()["bound"] is False
     run.usb["bound"] = True
     assert run(1, 130, f"stable {generation}") == (1, False)
@@ -780,3 +782,58 @@ def test_web_startup_checks_exact_sudo_commands(monkeypatch):
     for cmd in checked:
         assert cmd[:3] == ["sudo", "-n", "-l"]
         assert "NOPASSWD: " + " ".join(cmd[3:]) + "\n" in setup
+
+
+_actual_timer_query = safe.primary_timer_active
+
+
+def test_uncertain_timer_defers_rebind(run, monkeypatch):
+    monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    for result in (None, subprocess.CompletedProcess([], 1, "", "bus failure")):
+        monkeypatch.setattr(safe, "_run_timer_command", lambda cmd: result)
+        assert run(1, 30, "deactivate --unless-pending")[0] == 3
+        assert safe._read_state()["bound"]
+
+
+def test_missing_helper_never_authorizes_teardown(tmp_path):
+    script = _present_functions() + """
+BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=$1
+id() { echo 0; }
+deactivate_usb_stability
+"""
+    result = subprocess.run(["bash", "-c", script, "retry", str(tmp_path)],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "Leaving the gadget unchanged" in result.stderr
+
+
+def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp_path):
+    poison = _armed_poison(run, monkeypatch, tmp_path)
+
+    def readonly(*args):
+        raise OSError("read only")
+
+    write_token = safe._write_token
+    monkeypatch.setattr(safe, "_write_token", lambda path, token:
+                        write_token(path, token) if path == str(poison) else readonly())
+    monkeypatch.setattr(safe, "_clear_commit", readonly)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 20, "deactivate --poison")[0] == 2
+    assert poison.exists()
+    assert run(1, 120, "stable 1")[0] == 1
+
+
+def test_elapsed_timer_is_not_waiting(monkeypatch):
+    for status, expected in [("waiting", True), ("elapsed", False), ("dead", False), ("", None)]:
+        monkeypatch.setattr(safe, "_run_timer_command",
+                            lambda cmd: subprocess.CompletedProcess(cmd, 0, status, ""))
+        assert _actual_timer_query() is expected
+
+
+def test_failed_refresh_reports_reconnect(monkeypatch):
+    from services import partition_mount_service, wrap_service
+    monkeypatch.setattr(partition_mount_service, "rebind_usb_gadget", lambda: (False, "busy"))
+    assert wrap_service.safe_rebind_usb_gadget() == "applies on next reconnect"
