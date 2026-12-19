@@ -522,7 +522,10 @@ def test_retire_device_less_passes_runner_through(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(watchdog, "retire_watchdog_daemon", watchdog.retire_watchdog_daemon)
-    assert watchdog.retire_device_less_watchdog(runner) is True
+    observed = (1, "systemd", 60, None)
+    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: True)
+    monkeypatch.setattr(watchdog, "observe", lambda root: observed)
+    assert watchdog.retire_device_less_watchdog(runner, root=REPO, observed=observed) is True
     assert ["systemctl", "disable", "watchdog.service"] in seen
 
 
@@ -650,3 +653,35 @@ def test_setup_only_announces_success_with_a_verified_owner(tmp_path, status):
     assert "presented" in result.stdout
     assert result.returncode == status
     assert ("Setup complete!" in result.stdout) == (status == 0)
+
+
+@pytest.mark.parametrize("reason", ["custom", "locked", "owner", "runtime"])
+def test_retirement_requires_valid_config_and_fresh_ownership(pi, monkeypatch, reason):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    config = pi / "etc/watchdog.conf"
+    original = "watchdog-device = /dev/watchdog\n" if reason == "custom" else LEGACY
+    config.write_text(original)
+    config.chmod(0o600)
+    retired = []
+
+    def enabled(runner=None):
+        if reason == "owner":
+            (pi / "proc/1/fd/9").unlink()
+        if reason == "runtime":
+            monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: False)
+        return True
+
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", enabled)
+    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
+    if reason == "locked":
+        directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            with pytest.raises(BlockingIOError):
+                watchdog.check(pi, setup=True)
+        finally:
+            os.close(directory)
+    else:
+        assert not watchdog.check(pi, setup=True)
+    assert not retired
+    assert config.read_text() == original

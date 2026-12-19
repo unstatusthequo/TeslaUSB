@@ -129,11 +129,7 @@ def _read_commit():
     return token if isinstance(token, dict) else None
 
 
-def _write_commit(token):
-    _write_token(_commit_path(), token)
-
-
-def _write_token(path, token):
+def _write_token(path, token, can_publish=None):
     parent = os.path.dirname(path)
     directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -143,8 +139,11 @@ def _write_token(path, token):
                 json.dump(token, f)
                 f.flush()
                 os.fsync(f.fileno())
+            if can_publish is not None and not can_publish():
+                return False
             os.replace(tmp, path)
             os.fsync(directory)
+            return True
         finally:
             try:
                 os.unlink(tmp)
@@ -324,7 +323,7 @@ def _invalidate_locked(state):
         return False
 
 
-def _arm():
+def _arm(*, cutoff=None):
     state = _same_boot_state()
     if (
         not state
@@ -334,11 +333,16 @@ def _arm():
         or not _camera_backed()
     ):
         return None
+    armed = _boot_seconds()
+    if cutoff is not None and armed >= cutoff:
+        if state.get("bound"):
+            _invalidate_locked(state)
+        return None
     previous = dict(state)
     # Every accepted bind starts a new activation. Reusing a generation
     # after a failed drop would credit the previous presentation.
     state["activation"] = int(state.get("activation") or 0) + 1
-    state["armed_boot_s"] = _boot_seconds()
+    state["armed_boot_s"] = armed
     state["bound"] = True
     try:
         _write_state(state)
@@ -422,9 +426,12 @@ def poison_primary(reason):
     # Persist revocation independently when the card still accepts writes.
     try:
         _write_token(os.path.join(STATE_DIR, "boot_revoked"), {"boot_id": boot_id})
+    except OSError as error:
+        print(f"Could not persist USB revocation: {error}", file=sys.stderr)
+    try:
         _clear_commit()
     except OSError as error:
-        print(f"Could not revoke persisted USB credit: {error}", file=sys.stderr)
+        print(f"Could not remove USB credit: {error}", file=sys.stderr)
     print(f"Primary credit poisoned for this boot: {reason}", file=sys.stderr)
     return True
 
@@ -505,12 +512,17 @@ def mark_fallback():
 
 
 def _publish_commit(state, token):
+    def eligible():
+        if _poisoned():
+            return False
+        if token["kind"] == "fallback":
+            return True
+        return _continuous(state, token["activation"]) and _boot_seconds() < PRIMARY_DEADLINE
+
     try:
-        _write_commit(token)
-        if not _poisoned() and (
-            token["kind"] == "fallback"
-            or (_continuous(state, token["activation"]) and _boot_seconds() < PRIMARY_DEADLINE)
-        ):
+        if not _write_token(_commit_path(), token, eligible):
+            return False
+        if eligible():
             return True
     except OSError:
         # A failed directory sync can leave the rename visible.
@@ -608,14 +620,13 @@ def activate(keep_live=False):
         if _poisoned():
             return False
         state = _same_boot_state()
-        if (
-            keep_live and state
-            and not _legacy(state)
-            and state.get("bound")
-            and _continuous(state, state.get("activation"))
-            and primary_timer_active()
-        ):
-            return True
+        if keep_live and state and not _legacy(state) and state.get("bound"):
+            if not _continuous(state, state.get("activation")):
+                if not _invalidate_locked(state):
+                    poison_primary("boot retry lost USB continuity")
+                return False
+            if primary_timer_active():
+                return True
         now = _boot_seconds()
         if now >= ARM_CUTOFF_S:
             if not keep_live and state and state.get("bound"):
@@ -632,18 +643,7 @@ def activate(keep_live=False):
                 _invalidate_locked(state)
             print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
             return False
-        now = _boot_seconds()
-        if now >= ARM_CUTOFF_S:
-            state = _same_boot_state()
-            if state and not _legacy(state):
-                _invalidate_locked(state)
-            print(
-                f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
-                f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
-                file=sys.stderr,
-            )
-            return False
-        generation = _arm()
+        generation = _arm(cutoff=ARM_CUTOFF_S)
         if generation is None:
             print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False

@@ -357,7 +357,7 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
     scheduled = []
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
-    monkeypatch.setattr(safe, "_arm", lambda: None)
+    run.usb["camera_file"].write_text("")
     assert run(1, 0) == (0, False)
     code, _ = run(1, 10, "activate")
     assert code == 1

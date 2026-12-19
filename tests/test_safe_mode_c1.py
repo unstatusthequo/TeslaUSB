@@ -678,13 +678,14 @@ def test_poison_during_marker_sync_refuses_credit(run, monkeypatch, tmp_path):
     assert run(1, 0) == run(2, 60) == (0, False)
     generation = run.arm(2, 80)
     assert run(2, 180, f"stable {generation}") == (0, False)
-    write = safe._write_commit
+    replace = os.replace
 
-    def poison_before_rename(token):
-        assert safe.poison_primary("retry")
-        write(token)
+    def poison_before_rename(src, dst):
+        if Path(dst) == tmp_path / "boot_commit":
+            assert safe.poison_primary("retry")
+        replace(src, dst)
 
-    monkeypatch.setattr(safe, "_write_commit", poison_before_rename)
+    monkeypatch.setattr(os, "replace", poison_before_rename)
     assert run(2, 180, f"commit {generation}")[0] == 1
     assert not (tmp_path / "boot_commit").exists()
     assert next_boot(run) == (2, True, 3)
@@ -727,8 +728,9 @@ def test_interrupted_publisher_cannot_overrule_poison(run, monkeypatch, tmp_path
     assert run(2, 180, f"stable {generation}") == (0, False)
     assert safe.poison_primary("retry")
     # Simulate a writer already past its check, killed immediately after rename.
-    safe._write_commit(dict(kind=kind, boot_id=safe._boot_id(), activation=generation,
-                            observed_boot_s=120))
+    safe._write_token(safe._commit_path(), dict(
+        kind=kind, boot_id=safe._boot_id(), activation=generation, observed_boot_s=120,
+    ))
     poison.unlink()
     assert next_boot(run) == (2, True, 3)
 
@@ -777,3 +779,81 @@ def test_failed_fallback_sync_does_not_release_recovery(run, monkeypatch, tmp_pa
     assert not safe._resolved(safe._read_state())
     assert run(1, 601, "fallback") == (0, False)
     assert safe._resolved(safe._read_state())
+
+
+def test_activation_cutoff_includes_camera_reads(run, monkeypatch):
+    assert run(1, 0) == (0, False)
+    scheduled = []
+
+    def delayed_read():
+        monkeypatch.setattr(safe, "_boot_seconds", lambda: 45.0)
+        return True
+
+    monkeypatch.setattr(safe, "_camera_backed", delayed_read)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda n: scheduled.append(n) or True)
+    assert run(1, 44.9, "activate")[0] == 1
+    assert not scheduled and not safe._read_state()["bound"]
+
+
+@pytest.mark.parametrize("attribute,value", [("camera_ro", "1"), ("camera_file", "")])
+def test_boot_retry_observing_lost_writability_revokes_timer(run, monkeypatch, attribute, value):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    path = run.usb[attribute]
+    original = path.read_text()
+    path.write_text(value)
+    assert run(1, 80, "activate --keep-live")[0] == 1
+    path.write_text(original)
+    assert run(1, 110, f"stable {generation}")[0] == 1
+    assert run(1, 111, f"commit {generation}")[0] == 1
+
+
+@pytest.mark.parametrize("interruption", ["deadline", "readonly", "poison"])
+def test_marker_must_still_be_eligible_before_rename(run, tmp_path, monkeypatch, interruption):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 110, f"stable {generation}")[0] == 0
+    sync, replace = os.fsync, os.replace
+    published = []
+
+    def interrupt(fd):
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode) and list(tmp_path.glob("boot_commit.*")):
+            if interruption == "deadline":
+                monkeypatch.setattr(safe, "_boot_seconds", lambda: 150.0)
+            elif interruption == "readonly":
+                run.usb["camera_ro"].write_text("1")
+            else:
+                monkeypatch.setattr(safe, "_poisoned", lambda: True)
+
+    def record(src, dst):
+        if Path(dst) == tmp_path / "boot_commit":
+            published.append(dst)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", interrupt)
+    monkeypatch.setattr(os, "replace", record)
+    assert run(1, 149, f"commit {generation}")[0] == 1
+    assert not published
+    assert not list(tmp_path.glob("boot_commit.*"))
+
+
+def test_revocation_out_of_space_still_removes_marker(run, tmp_path, monkeypatch):
+    import errno
+
+    poison = tmp_path / "poison"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    _resolve_second_boot(run)
+    write = safe._write_token
+
+    def no_space(path, token):
+        if Path(path).name == "boot_revoked":
+            raise OSError(errno.ENOSPC, "full")
+        write(path, token)
+
+    monkeypatch.setattr(safe, "_write_token", no_space)
+    assert safe.poison_primary("retry")
+    poison.unlink()
+    assert next_boot(run) == (2, True, 3)

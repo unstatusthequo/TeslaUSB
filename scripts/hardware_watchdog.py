@@ -181,7 +181,7 @@ def watchdog_service_enabled(runner=None):
     return None
 
 
-def retire_device_less_watchdog(runner=None):
+def retire_device_less_watchdog(runner=None, *, root=None, observed=None):
     """Disable watchdog.service when it does not hold the device."""
     enabled = watchdog_service_enabled(runner)
     if enabled is None:
@@ -189,6 +189,10 @@ def retire_device_less_watchdog(runner=None):
         return False
     if not enabled:
         return True
+    if (root is None or observed is None or not runtime_minute_configured()
+            or observe(root) != observed):
+        print("ERROR: Cannot confirm PID 1 ownership before disabling watchdog.service.")
+        return False
     if retire_watchdog_daemon(runner):
         print("Disabled device-less watchdog.service.")
         return True
@@ -239,8 +243,6 @@ def check(root, *, setup=False):
             print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
             return False
         print("systemd owns the device. Keeping OS settings.")
-        if setup and not retire_device_less_watchdog():
-            return False
         return check_claim(root, setup, observed)
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
@@ -257,8 +259,12 @@ def check(root, *, setup=False):
 def check_claim(root, setup, observed):
     config = root / "etc/watchdog.conf"
     directory = None
+
+    def retire_if_ready():
+        return not setup or retire_device_less_watchdog(root=root, observed=observed)
+
     try:
-        if setup and config.parent.is_dir():
+        if setup:
             directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
             # Serialize cooperating installers. An editor can still race the last lstat.
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -277,7 +283,7 @@ def check_claim(root, setup, observed):
         try:
             info = config.lstat()
         except FileNotFoundError:
-            return True
+            return retire_if_ready()
         if not stat.S_ISREG(info.st_mode):
             print("WARNING: Unexpected watchdog.conf file type.")
             return False
@@ -295,7 +301,7 @@ def check_claim(root, setup, observed):
             and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
             and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
         ):
-            return not claimed
+            return not claimed and retire_if_ready()
 
         if claimed and settings != LEGACY_SETTINGS:
             print("Configuration unchanged. Review watchdog.conf and the service journal.")
@@ -303,8 +309,10 @@ def check_claim(root, setup, observed):
         if not claimed:
             disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
             if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
-                return True
+                return retire_if_ready()
 
+        if not retire_if_ready():
+            return False
         if claimed:
             replace_claim(config, original, info, root, observed)
         else:
