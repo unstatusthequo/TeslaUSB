@@ -420,7 +420,9 @@ These shaped the architecture and are worth knowing:
    The legacy priority drop-in only affects the daemon. A daemon that
    cannot open the device can still request a reboot on excessive load
    while that process is running. Setup disables `watchdog.service` when
-   PID 1 owns the device and the service does not hold it.
+   PID 1 owns the device and the service does not hold it. When the
+   daemon owns the device, setup also disables `watchdog.service`
+   without stopping it, and setup fails until PID 1 owns the device.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

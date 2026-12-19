@@ -640,7 +640,8 @@ def main():
         return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|arm|drop|activate|deactivate|cancel|stable|commit|fallback|clear|poison]",
+            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison]\n"
+            "Test-only: arm, drop, cancel",
             file=sys.stderr,
         )
         return 1

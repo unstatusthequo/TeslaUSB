@@ -508,7 +508,7 @@ cd ~/TeslaUSB
 sudo bash ./setup_usb.sh
 ```
 
-On a fresh install, the first setup run writes `RuntimeWatchdogSec=60s` and exits 1 because PID 1 does not own the watchdog until reboot. Reboot, then run setup again. Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
+On a fresh install, if PID 1 does not already own the watchdog, the first setup run writes `RuntimeWatchdogSec=60s` and exits 1. Reboot, then run setup again. Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
 
 ## Manage recordings and media
 
@@ -567,7 +567,7 @@ After a successful USB start, TeslaUSB schedules `stable N && commit N` 95 secon
 
 The next boot resolves only when the marker matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. Continuity is sampled at arm, `stable`, and `commit`. A rebind deactivates first, so it fails the window. A read-only camera LUN or an empty `lun.0/file` fails the window when those samples see it. A host-side disconnect is not observed. The signal does not check that the vehicle recorded a clip.
 
-The arm cutoff is 45 seconds of boot clock. That leaves 10 seconds of margin before the 95-second wait would miss 150 seconds. A later `activate` leaves a pending timer in place. While a generation is bound and uncommitted, a rebind that starts at or after 25 seconds (45 minus the 20-second rebind budget) is deferred. The web page then says the change applies on the next reconnect. A rebind after commit, or on a boot with no pending window, still runs. Boot-time random chime selection usually starts after USB is presented and after `multi-user.target`, so a present-mode rebind in that window is deferred until the next reconnect.
+The arm cutoff is 45 seconds of boot clock. That leaves 10 seconds of margin before the 95-second wait would miss 150 seconds. A later `activate` leaves a pending timer in place. While a generation is bound and uncommitted, a rebind that starts at or after 25 seconds (45 minus the 20-second rebind budget) is deferred. The web page then says the change applies on the next reconnect. `REBIND_BUDGET_S` is 20 seconds. That value is an assumption, not a bound. A rebind that starts just before 25 seconds and runs long can miss the 45 second cutoff and lose that boot's credit. That result is fail-safe, and `test_slow_rebind_at_24_9_can_miss_the_cutoff` pins it. A rebind after commit, or on a boot with no pending window, still runs. Boot-time random chime selection usually starts after USB is presented and after `multi-user.target`, so a present-mode rebind in that window is deferred until the next reconnect.
 
 The ten-minute timer is a fallback. After 600 seconds it may resolve the boot streak. It never counts as primary success. Exposure means the UDC is bound. The helper does not wait for the host to finish enumeration.
 

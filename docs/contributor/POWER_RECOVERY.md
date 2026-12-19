@@ -38,7 +38,8 @@ claiming coverage. Each run creates fresh images, clips and databases.
 The tests simulate resets, disk usage and command timeouts. They run the
 archive prune synchronously and reopen database connections. A process exit
 cannot establish SD card durability after power loss. The watchdog timing
-check replays 60 and 90 second resets against the USB stability delay.
+check replays 15 second and 60 second resets against the USB stability delay.
+Setup requires an observed watchdog timeout of 60 seconds or less.
 It cannot measure a real reset.
 
 ## Optional bench test with a spare card
