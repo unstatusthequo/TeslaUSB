@@ -60,9 +60,16 @@ def run(tmp_path, monkeypatch):
     return invoke
 
 
+def finish_primary(run, boot, seconds, generation):
+    result = run(boot, seconds, f"stable {generation}")
+    if result[0] == 0:
+        return run(boot, seconds, f"commit {generation}")
+    return result
+
+
 def stabilize(run, boot, arm_at, done_at):
     generation = run.arm(boot, arm_at)
-    return run(boot, done_at, f"stable {generation}")
+    return finish_primary(run, boot, done_at, generation)
 
 
 @pytest.mark.parametrize("interval, presentation, third_boot", [
@@ -165,6 +172,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert "schedule_primary_stability" in present_text
     assert "cancel_usb_stability" in present_text
     assert "--on-active=95s" in helper_text
+    assert "stable" in helper_text and "commit" in helper_text and "&&" in helper_text
     assert "--timer-property=AccuracySec=1s" in helper_text
     assert "reset-failed" in helper_text
     assert "stop\", \"--no-block\"" in helper_text

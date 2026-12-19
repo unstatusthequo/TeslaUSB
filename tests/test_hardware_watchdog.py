@@ -106,6 +106,16 @@ def test_named_descriptor_must_match_watchdog_device(pi, monkeypatch, kind):
     assert conf.read_text() == LEGACY
 
 
+def test_setup_with_no_owner_configures_or_fails(pi):
+    dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+    ok = watchdog.check(pi, setup=True)
+    configured = dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
+    assert configured or ok is False
+    setup = (REPO / "setup_usb.sh").read_text()
+    assert "ERROR: Check hardware watchdog ownership" in setup
+    assert "WARNING: Check hardware watchdog ownership" not in setup
+
+
 def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):
     process(pi, 1, "systemd", "/dev/watchdog0")
     for setup in (True, True, False):

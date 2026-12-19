@@ -7,7 +7,7 @@ import pytest
 from pathlib import Path
 
 from helpers import safe_mode as safe
-from test_safe_mode import run, unit
+from test_safe_mode import finish_primary, run, unit
 
 
 def primary_timer_armed():
@@ -56,6 +56,8 @@ def test_final_sync(two_unresolved, monkeypatch, tmp_path, finish_ms):
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", finish_directory)
         result = two_unresolved(2, 60 + 135, f"stable {generation}")
+        if result[0] == 0:
+            result = two_unresolved(2, 60 + finish_ms / 1000, f"commit {generation}")
     assert completed
     stable = safe._read_state().get("complete") and safe._read_state()["stable"]
     outcome = next_boot(two_unresolved, 240)
@@ -88,7 +90,9 @@ def test_stale_same_boot_callback(run):
 def test_continuity_boundary(run, elapsed, expect_stable):
     assert run(1, 0) == run(2, 60) == (0, False)
     generation = run.arm(2, 60 + 40)
-    run(2, 60 + 40 + elapsed, f"stable {generation}")
+    result = run(2, 60 + 40 + elapsed, f"stable {generation}")
+    if result[0] == 0:
+        assert run(2, 60 + 40 + elapsed, f"commit {generation}") == (0, False)
     resolved = bool(safe._read_state().get("complete") and safe._read_state()["stable"])
     if expect_stable:
         assert resolved is True
@@ -119,9 +123,9 @@ def test_disconnect_during_wait_refuses_primary(run):
 def test_duplicate_callback_is_idempotent(run):
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 40)
-    assert run(1, 135, f"stable {generation}") == (0, False)
+    assert finish_primary(run, 1, 135, generation) == (0, False)
     first = dict(safe._read_state())
-    assert run(1, 136, f"stable {generation}") == (0, False)
+    assert finish_primary(run, 1, 136, generation) == (0, False)
     assert safe._read_state()["complete"] is True
     assert safe._read_state()["count"] == first["count"]
     assert run(2, 240) == (0, False)
@@ -144,14 +148,14 @@ def test_interruption_after_publication_does_not_clear_recovery(run, monkeypatch
             run(2, 200, f"stable {generation}")
     published = safe._read_state()
     assert published["stable"] is True
-    assert published.get("complete") is False
+    assert published.get("complete") is True
     assert next_boot(run, 240) == (2, True, 3)
 
 
 def test_rebind_after_primary_keeps_next_boot_clear(run):
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 40)
-    assert run(1, 135, f"stable {generation}") == (0, False)
+    assert finish_primary(run, 1, 135, generation) == (0, False)
     run.drop(1, 200)
     rebound = run.arm(1, 210)
     assert rebound != generation
@@ -166,7 +170,7 @@ def test_rebind_then_new_callback_can_complete(run):
     new = run.arm(2, 110)
     assert new != old
     assert run(2, 186, f"stable {old}") == (1, False)
-    assert run(2, 205, f"stable {new}") == (0, False)
+    assert finish_primary(run, 2, 205, new) == (0, False)
     assert next_boot(run, 240) == (0, False, 1)
 
 

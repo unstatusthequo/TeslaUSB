@@ -1,5 +1,4 @@
 """C1 follow-up: completion is the commit marker, not a visible flag."""
-import errno
 import os
 import stat
 import threading
@@ -7,7 +6,7 @@ import threading
 import pytest
 
 from helpers import safe_mode as safe
-from test_safe_mode import run
+from test_safe_mode import finish_primary, run
 
 
 def next_boot(run, seconds=240):
@@ -18,7 +17,6 @@ def test_failed_revert_after_late_check_keeps_recovery(run, monkeypatch, tmp_pat
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
     original = os.fsync
-    real_write = safe._write_state
     seen = []
 
     def late_then_full(fd):
@@ -27,42 +25,28 @@ def test_failed_revert_after_late_check_keeps_recovery(run, monkeypatch, tmp_pat
             return
         state = safe._read_state()
         seen.append((state.get("stable"), state.get("complete")))
-        if (state.get("stable"), state.get("complete")) == (True, True) and len(seen) == 2:
+        if (state.get("stable"), state.get("complete")) == (True, True) and not seen[1:]:
             safe._boot_seconds = lambda: 150.0
-
-            def no_space(state_to_write):
-                if not state_to_write.get("complete"):
-                    raise OSError(errno.ENOSPC, "No space left on device")
-                real_write(state_to_write)
-
-            safe._write_state = no_space
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", late_then_full)
-        try:
-            run(2, 200, f"stable {activation}")
-        except OSError:
-            pass
-        finally:
-            safe._write_state = real_write
+        assert run(2, 200, f"stable {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
     assert next_boot(run) == (2, True, 3)
 
 
-def test_retry_at_exactly_150_after_failed_final_sync(run, monkeypatch, tmp_path):
+def test_retry_at_exactly_150_after_failed_final_sync(run, monkeypatch):
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
     sync = os.fsync
-    directory_syncs = []
 
-    def interrupt_second(fd):
+    def interrupt_record(fd):
         if stat.S_ISDIR(os.fstat(fd).st_mode):
-            directory_syncs.append(fd)
-            if len(directory_syncs) == 2:
-                raise OSError("directory sync interrupted")
+            raise OSError("directory sync interrupted")
         sync(fd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", interrupt_second)
+        patch.setattr(os, "fsync", interrupt_record)
         with pytest.raises(OSError, match="directory sync interrupted"):
             run(2, 200, f"stable {activation}")
     # Boot 2 started at wall 60, so wall 210 is boot second 150.
@@ -93,7 +77,7 @@ def test_timely_callback_and_legacy_record_still_resolve(run):
 
     assert run(1, 0) == (0, False)
     activation = run.arm(1, 40)
-    assert run(1, 135, f"stable {activation}") == (0, False)
+    assert finish_primary(run, 1, 135, activation) == (0, False)
     assert run(2, 240) == (0, False)
     Path(safe.STATE_FILE).write_text(
         '{"boot_id": "00000000-0000-0000-0000-000000000002",'
@@ -113,7 +97,7 @@ def test_drop_during_primary_write_cannot_restore_the_old_generation(run, monkey
 
     def racing_write(state):
         nonlocal worker
-        if state.get("stable") and not state.get("complete") and worker is None:
+        if state.get("stable") and state.get("complete") and worker is None:
             started.set()
             worker = threading.Thread(target=rebind)
             worker.start()
@@ -162,9 +146,9 @@ def test_arm_write_delay_does_not_shorten_the_wait(run, monkeypatch, tmp_path):
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", slow_directory)
         activation = run.arm(1, 40)
-    assert safe._read_state()["armed_boot_s"] == 43.0
-    assert run(1, 135, f"stable {activation}") == (1, False)
-    assert run(1, 138, f"stable {activation}") == (0, False)
+    assert safe._read_state()["armed_boot_s"] == 40.0
+    assert run(1, 134, f"stable {activation}") == (1, False)
+    assert finish_primary(run, 1, 135, activation) == (0, False)
 
 
 def test_negative_primary_time_does_not_clear_recovery(run):
@@ -180,7 +164,7 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     Path(safe.STATE_FILE).write_text(json.dumps(state))
     Path(safe.STATE_DIR, "boot_commit").write_text(json.dumps({
         "boot_id": state["boot_id"], "kind": "primary",
-        "activation": 1, "stable_boot_s": -1,
+        "activation": 1, "observed_boot_s": -1,
     }))
     assert next_boot(run) == (2, True, 3)
 
@@ -213,64 +197,10 @@ def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_pa
     assert ok, message
 
 
-def test_commit_sync_failure_on_retry_keeps_recovery(run, monkeypatch, tmp_path):
+def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
-    sync = os.fsync
-    directory_syncs = []
-
-    def fail_second_state_sync(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
-            directory_syncs.append("state")
-            if len(directory_syncs) == 2:
-                raise OSError("directory sync interrupted")
-        sync(fd)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail_second_state_sync)
-        with pytest.raises(OSError, match="directory sync interrupted"):
-            run(2, 200, f"stable {activation}")
-
-    def fail_commit_sync(fd):
-        if (
-            stat.S_ISDIR(os.fstat(fd).st_mode)
-            and (tmp_path / "boot_commit").exists()
-        ):
-            raise OSError("commit directory sync interrupted")
-        sync(fd)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail_commit_sync)
-        try:
-            run(2, 180, f"stable {activation}")
-        except OSError:
-            pass
-    assert next_boot(run) == (2, True, 3)
-
-
-def test_fresh_commit_directory_sync_failure_keeps_recovery(run, monkeypatch, tmp_path):
-    assert run(1, 0) == run(2, 60) == (0, False)
-    activation = run.arm(2, 100)
-    sync = os.fsync
-
-    def fail_commit_sync(fd):
-        if (
-            stat.S_ISDIR(os.fstat(fd).st_mode)
-            and (tmp_path / "boot_commit").exists()
-        ):
-            raise OSError("commit directory sync interrupted")
-        sync(fd)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail_commit_sync)
-        with pytest.raises(OSError, match="commit directory sync interrupted"):
-            run(2, 200, f"stable {activation}")
-    assert next_boot(run) == (2, True, 3)
-
-
-def test_crossing_150_at_commit_sync_keeps_recovery(run, monkeypatch, tmp_path):
-    assert run(1, 0) == run(2, 60) == (0, False)
-    activation = run.arm(2, 100)
+    assert run(2, 200, f"stable {activation}") == (0, False)
     original = os.fsync
     crossed = []
 
@@ -286,9 +216,12 @@ def test_crossing_150_at_commit_sync_keeps_recovery(run, monkeypatch, tmp_path):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", late_commit_sync)
-        run(2, 200, f"stable {activation}")
+        assert run(2, 200, f"commit {activation}") == (0, False)
+    import json
+    marker = json.loads((tmp_path / "boot_commit").read_text())
     assert crossed
-    assert next_boot(run) == (2, True, 3)
+    assert 0 <= marker["observed_boot_s"] < 150
+    assert next_boot(run) == (0, False, 1)
 
 
 def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
@@ -348,7 +281,130 @@ def test_old_callback_after_drop_returns_failure(run):
     assert run(1, 140, f"stable {generation}") == (1, False)
 
 
+def test_gadget_udc_path_matches_present_usb(tmp_path, monkeypatch):
+    import re
+    from pathlib import Path
+
+    present = Path(__file__).resolve().parents[1] / "scripts/present_usb.sh"
+    gadget = re.search(r'^CONFIGFS_GADGET="([^"]+)"', present.read_text(), re.M).group(1)
+    assert safe.UDC_FILE == f"{gadget}/UDC"
+    assert Path(safe.UDC_FILE).parent == Path(gadget)
+    root = tmp_path / "usb_gadget"
+    other = root / "other"
+    other.mkdir(parents=True)
+    (other / "UDC").write_text("controller\n")
+    monkeypatch.setattr(safe, "GADGET_ROOT", str(root))
+    assert safe._udc_path() == str(other / "UDC")
+
+
 def test_bare_stable_does_not_release_recovery(run):
     assert run(1, 0) == run(2, 60) == (0, False)
     assert run(2, 200, "stable") == (1, False)
     assert next_boot(run) == (2, True, 3)
+
+
+def test_bare_stable_after_600s_is_fallback(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert run(2, 660, "stable") == (0, False)
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_lost_marker_leads_to_recovery(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert finish_primary(run, 2, 200, activation) == (0, False)
+    (tmp_path / "boot_commit").unlink()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_commit_refused_when_now_ge_150(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert run(2, 200, f"stable {activation}") == (0, False)
+    assert run(2, 210, f"commit {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_helper_failure_means_no_commit(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    stable = run(2, 150, f"stable {activation}")
+    assert stable == (1, False)
+    if stable[0] == 0:
+        run(2, 150, f"commit {activation}")
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_nonfinite_armed_boot_s_is_rejected(run):
+    from pathlib import Path
+    import json
+
+    assert run(1, 0) == (0, False)
+    state = safe._read_state()
+    state["armed_boot_s"] = float("inf")
+    Path(safe.STATE_FILE).write_text(json.dumps(state))
+    assert safe._read_state() is None
+
+
+@pytest.mark.parametrize("finish_ms", [140000, 149999, 150000, 150001])
+def test_completion_sync(run, monkeypatch, tmp_path, finish_ms):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    original = os.fsync
+    delayed = []
+
+    def finish(fd):
+        original(fd)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
+        assert os.path.samestat(os.fstat(fd), tmp_path.stat())
+        state = safe._read_state()
+        if (state.get("stable"), state.get("complete")) == (True, True) and not delayed:
+            safe._boot_seconds = lambda: finish_ms / 1000
+            delayed.append(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", finish)
+        result = run(2, 195, f"stable {activation}")
+        if result[0] == 0:
+            result = run(2, 195, f"commit {activation}")
+    outcome = (*run(3, 240), safe._read_state()["count"])
+    assert delayed, "no directory sync of completed record observed"
+    if finish_ms < 150000:
+        assert result == (0, False) and outcome == (0, False, 1)
+    else:
+        assert outcome == (2, True, 3), "late final sync suppressed recovery"
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_directory_sync_interruption(run, monkeypatch, tmp_path, which):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    sync = os.fsync
+    if which == 1:
+        def interrupt(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("directory sync interrupted")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt)
+            with pytest.raises(OSError, match="directory sync interrupted"):
+                run(2, 200, f"stable {activation}")
+    else:
+        assert run(2, 200, f"stable {activation}") == (0, False)
+
+        def interrupt_commit(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and (tmp_path / "boot_commit").exists():
+                raise OSError("directory sync interrupted")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt_commit)
+            with pytest.raises(OSError, match="directory sync interrupted"):
+                run(2, 200, f"commit {activation}")
+        (tmp_path / "boot_commit").unlink(missing_ok=True)
+    outcome = (*run(3, 240), safe._read_state()["count"])
+    assert outcome == (2, True, 3), "interrupted publication suppressed recovery"

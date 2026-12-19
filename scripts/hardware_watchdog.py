@@ -7,6 +7,9 @@ import tempfile
 from pathlib import Path
 
 
+RUNTIME_DROPIN = "etc/systemd/system.conf.d/teslausb-watchdog.conf"
+RUNTIME_DROPIN_TEXT = "[Manager]\nRuntimeWatchdogSec=60s\n"
+
 LEGACY_SETTINGS = [
     "watchdog-device = /dev/watchdog",
     "watchdog-timeout = 90",
@@ -83,9 +86,26 @@ def observe(root):
     return pid, name, timeout, fd
 
 
+def configure_runtime_watchdog(root):
+    device = root / "sys/class/watchdog/watchdog0"
+    if not device.is_dir():
+        return False
+    if (device / "identity").read_text().strip() != "Broadcom BCM2835 Watchdog timer":
+        return False
+    if list(holders(root)):
+        return False
+    path = root / RUNTIME_DROPIN
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(RUNTIME_DROPIN_TEXT)
+    print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
+    return True
+
+
 def check(root, *, setup=False):
     observed = observe(root)
     if observed is None:
+        if setup and configure_runtime_watchdog(root):
+            print("ERROR: no verified watchdog owner. Rerun setup after reboot.")
         return False
     pid, name, timeout, _ = observed
     print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")

@@ -1933,8 +1933,11 @@ echo " - gadget auto-present on boot: present_usb_on_boot.service (with optional
 echo "Samba shares: use user '$TARGET_USER' and the password set in SAMBA_PASS"
 echo
 echo "System reliability:"
-python3 -I "$SCRIPT_DIR/scripts/hardware_watchdog.py" --setup ||
-  echo "WARNING: Check hardware watchdog ownership before relying on recovery."
+watchdog_status=0
+python3 -I "$SCRIPT_DIR/scripts/hardware_watchdog.py" --setup || watchdog_status=$?
+if [ "$watchdog_status" -ne 0 ]; then
+  echo "ERROR: Check hardware watchdog ownership before relying on recovery."
+fi
 echo " - Service auto-restart: All services restart on failure"
 echo " - Memory limits: Services limited to prevent OOM crashes"
 echo " - Kernel panic auto-reboot: 10 second timeout"
@@ -1978,6 +1981,10 @@ if [ ! -d /sys/class/udc ] || [ -z "$(ls -A /sys/class/udc 2>/dev/null)" ]; then
     echo "The system is configured and ready, but requires a reboot to activate"
     echo "the USB gadget hardware support."
     echo "============================================"
+    if [ "${watchdog_status:-0}" -ne 0 ]; then
+        echo "ERROR: Setup finished without a verified watchdog owner."
+        exit 1
+    fi
     exit 0
 fi
 
@@ -1985,3 +1992,7 @@ echo "USB gadget hardware detected. Switching to present mode..."
 "$GADGET_DIR/scripts/present_usb.sh"
 echo
 echo "Setup complete! The Pi is now in present mode."
+if [ "${watchdog_status:-0}" -ne 0 ]; then
+    echo "ERROR: Setup finished without a verified watchdog owner."
+    exit 1
+fi

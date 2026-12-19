@@ -44,16 +44,16 @@ def test_same_boot_retries_directory_sync(tmp_path, monkeypatch, stable):
     published = path.stat()
     if stable:
         assert safe._read_state()["stable"] is True
-        assert safe._read_state()["complete"] is False
+        assert safe._read_state()["complete"] is True
     else:
         assert safe._read_state()["stable"] is False
     with pytest.raises(OSError, match="directory sync"):
         action()
     action()
-    assert len(attempts) >= 3
-    if not stable:
-        assert safe.check_and_increment() is True
-    assert os.path.samestat(path.stat(), published) or path.exists()
+    assert len(attempts) == 3
+    assert safe.check_and_increment() is True
+    assert os.path.samestat(path.stat(), published)
+    assert path.stat().st_mtime_ns == published.st_mtime_ns
     monkeypatch.setattr(safe, "_boot_id", lambda: str(uuid4()))
     attempts.clear()
     safe.mark_primary(1)
