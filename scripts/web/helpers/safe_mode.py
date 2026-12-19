@@ -32,6 +32,7 @@ STATE_FILE = os.path.join(STATE_DIR, "boot_count")
 SAFE_MODE_FLAG = "/run/teslausb-safe-mode"
 GADGET_ROOT = "/sys/kernel/config/usb_gadget"
 UDC_FILE = "/sys/kernel/config/usb_gadget/teslausb/UDC"
+CAMERA_RO = "/sys/kernel/config/usb_gadget/teslausb/functions/mass_storage.usb0/lun.0/ro"
 
 MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
@@ -74,6 +75,14 @@ def _usb_bound():
     try:
         with open(_udc_path()) as f:
             return bool(f.read().strip())
+    except OSError:
+        return False
+
+
+def _camera_writable():
+    try:
+        with open(CAMERA_RO) as f:
+            return f.read().strip() == "0"
     except OSError:
         return False
 
@@ -281,7 +290,7 @@ def _invalidate_locked(state):
 def arm():
     with _locked():
         state = _same_boot_state()
-        if not state or _legacy(state) or not _usb_bound():
+        if not state or _legacy(state) or not _usb_bound() or not _camera_writable():
             return None
         previous = dict(state)
         # Every accepted bind starts a new activation. Reusing a generation

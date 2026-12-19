@@ -28,7 +28,11 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(safe_mode, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(safe_mode, "STATE_FILE", str(tmp_path / "boot_count"))
     monkeypatch.setattr(safe_mode, "_usb_bound", lambda: usb["bound"])
+    camera_ro = tmp_path / "lun0_ro"
+    camera_ro.write_text("0\n")
+    monkeypatch.setattr(safe_mode, "CAMERA_RO", str(camera_ro))
     monkeypatch.setattr(safe_mode.os, "geteuid", lambda: 0)
+    usb["camera_ro"] = camera_ro
 
     def invoke(boot, seconds, action="check"):
         boot_id.write_text(f"{UUID(int=boot)}\n")
