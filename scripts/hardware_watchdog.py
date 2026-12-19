@@ -144,7 +144,7 @@ def check_claim(root, setup, observed):
         if claimed:
             replace_claim(config, original, info, root, observed)
         else:
-            verify_config(config, info)
+            verify_config(config, info, original)
         # Repeat this barrier if the last run stopped after the rename.
         os.fsync(directory)
     finally:
@@ -155,9 +155,13 @@ def check_claim(root, setup, observed):
     return True
 
 
-def verify_config(config, info):
+def verify_config(config, info, original):
     current = config.lstat()
-    if not os.path.samestat(info, current) or current.st_ctime_ns != info.st_ctime_ns:
+    if (
+        not os.path.samestat(info, current)
+        or current.st_ctime_ns != info.st_ctime_ns
+        or config.read_bytes().decode("utf-8") != original
+    ):
         raise OSError("watchdog.conf changed during setup")
 
 
@@ -177,7 +181,7 @@ def replace_claim(config, original, info, root, observed):
             os.fsync(out.fileno())
         if observe(root) != observed:
             raise OSError("watchdog owner, state or timeout changed during setup")
-        verify_config(config, info)
+        verify_config(config, info, original)
         os.replace(out.name, config)
     finally:
         Path(out.name).unlink(missing_ok=True)
