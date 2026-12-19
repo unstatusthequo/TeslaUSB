@@ -86,6 +86,7 @@ def pi(tmp_path, monkeypatch):
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
     monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: True)
+    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: True)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: False)
     return tmp_path
 
@@ -417,11 +418,17 @@ def test_abrupt_exit_preserves_whole_config_and_retry(pi, after_replace):
     conf = pi / "etc/watchdog.conf"
     conf.write_text(LEGACY)
     conf.chmod(0o644)
+    trap = pi / "systemctl"
+    trap.write_text("#!/bin/sh\necho invoked > \"$0.invoked\"\nexit 99\n")
+    trap.chmod(0o755)
     child = """
 import os, sys
 from pathlib import Path
 from scripts import hardware_watchdog
 hardware_watchdog.descriptor_number = lambda fd: "240:0"
+hardware_watchdog.runtime_minute_configured = lambda: True
+hardware_watchdog.watchdog_service_enabled = lambda runner=None: False
+hardware_watchdog.retire_watchdog_daemon = lambda runner=None: False
 replace = os.replace
 def interrupt(source, target):
     if sys.argv[2] == "True":
@@ -431,11 +438,14 @@ os.replace = interrupt
 hardware_watchdog.check(Path(sys.argv[1]), setup=True)
 """
     result = subprocess.run([sys.executable, "-B", "-c", child, str(pi), str(after_replace)],
-                            cwd=REPO, timeout=10)
+                            cwd=REPO, timeout=10, env={**os.environ, "PATH": str(pi)})
+    assert not (pi / "systemctl.invoked").exists()
     assert result.returncode == 72
     assert conf.read_text() == (MIGRATED if after_replace else LEGACY)
+    assert bool(list(conf.parent.glob(".teslausb-watchdog-*.tmp"))) != after_replace
     assert watchdog.check(pi, setup=True)
     assert conf.read_text() == MIGRATED
+    assert not list(conf.parent.glob(".teslausb-watchdog-*.tmp"))
 
 
 def test_daemon_failure_then_recovery(pi, capsys):
@@ -553,3 +563,51 @@ def test_owner_change_during_last_scan_cancels_write(pi, monkeypatch, change):
         watchdog.check(pi, setup=True)
     assert calls == 2
     assert conf.read_text() == LEGACY
+
+
+def test_setup_preserves_unrelated_recovery_files(pi):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    swap = pi / "etc/.watchdog.conf.swp"
+    swap.write_text("operator edits")
+    assert watchdog.check(pi, setup=True)
+    assert swap.read_text() == "operator edits"
+
+
+@pytest.mark.parametrize("rc,output,ok", [
+    (1, "", False), (0, "alias", False), (1, "indirect", False),
+    (1, "disabled", True), (1, "masked", True), (4, "not-found", True),
+    (1, "enabled", False), (0, "disabled", False),
+])
+def test_retirement_requires_confirmed_state(rc, output, ok):
+    def query(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, rc, output, "")
+
+    assert watchdog.retire_device_less_watchdog(query) is ok
+
+
+def test_setup_rejects_wrong_runtime_even_when_hardware_is_clamped(pi, monkeypatch):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
+    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: False)
+    assert not watchdog.check(pi, setup=True)
+
+
+@pytest.mark.parametrize("rc,value,ok", [
+    (0, "1min", True), (0, "60s", True), (0, "30s", False), (1, "1min", False),
+])
+def test_runtime_manager_property(rc, value, ok):
+    def query(cmd, **kwargs):
+        assert cmd == ["systemctl", "show", "--property=RuntimeWatchdogUSec", "--value"]
+        return subprocess.CompletedProcess(cmd, rc, value, "")
+
+    assert watchdog.runtime_minute_configured(query) is ok
+
+
+def test_absent_daemon_requires_independent_load_state():
+    def query(cmd, **kwargs):
+        if cmd[1] == "is-enabled":
+            return subprocess.CompletedProcess(cmd, 1, "", "not installed")
+        assert cmd == ["systemctl", "show", "--property=LoadState", "--value", "watchdog.service"]
+        return subprocess.CompletedProcess(cmd, 0, "not-found", "")
+
+    assert watchdog.watchdog_service_enabled(query) is False

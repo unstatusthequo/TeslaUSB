@@ -93,7 +93,8 @@ def test_restart_or_incomplete_stop(boot, monkeypatch, system, writer):
     assert boot(2) == 'interrupted'
 
 
-def test_shutdown_unbinds_when_deactivate_fails(boot, monkeypatch):
+@pytest.mark.parametrize('hang', [False, True])
+def test_shutdown_unbinds_when_deactivate_fails(boot, monkeypatch, hang):
     boot(1)
     session.UDC.write_text('controller')
     flushed = []
@@ -101,6 +102,10 @@ def test_shutdown_unbinds_when_deactivate_fails(boot, monkeypatch):
 
     def run(cmd, **kwargs):
         if 'deactivate' in cmd:
+            assert flushed == ['\n']
+            assert kwargs['timeout'] <= 5
+            if hang:
+                raise subprocess.TimeoutExpired(cmd, kwargs['timeout'])
             return subprocess.CompletedProcess(cmd, 1, '', 'bookkeeping failed')
         if 'is-system-running' in cmd:
             return subprocess.CompletedProcess(cmd, 1, 'stopping')

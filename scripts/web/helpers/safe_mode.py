@@ -215,11 +215,12 @@ def _read_state():
 
 
 def _write_state(state):
+    # boot_count.lock serializes writers. The session guard may already hold
+    # a flock on the directory while waiting for this helper to return.
     os.makedirs(STATE_DIR, exist_ok=True)
     directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
     tmp = STATE_FILE + ".tmp"
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
         with open(tmp, "w") as f:
             json.dump(state, f)
             f.flush()
@@ -234,7 +235,6 @@ def _sync_published_state():
     """A prior replace may be visible even when its directory sync failed."""
     directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
         os.fsync(directory)
     finally:
         os.close(directory)
@@ -263,13 +263,21 @@ def check_and_increment():
             return state["count"] >= MAX_BOOTS
 
         now = time.time()
-        count, first_ts = 1, now
-        if state and not _resolved(state) and now <= state["first_ts"] + WINDOW_SECONDS:
-            count = min(state["count"] + 1, MAX_BOOTS)
+        recent = []
+        if state and not _resolved(state):
+            history = state.get("boot_times")
+            if not (isinstance(history, list) and len(history) == state["count"]
+                    and all(type(t) in (int, float) and 0 <= t < math.inf for t in history)):
+                # Older records only have the start of their window.
+                history = [state["first_ts"]] * state["count"]
             # A Pi without an RTC may lose wall time on each power cut.
-            first_ts = min(state["first_ts"], now)
+            recent = [min(t, now) for t in history if now <= t + WINDOW_SECONDS]
 
-        _write_state(_fresh_boot_state(boot_id, count, first_ts))
+        recent = (recent + [now])[-MAX_BOOTS:]
+        count = len(recent)
+        current = _fresh_boot_state(boot_id, count, recent[0])
+        current["boot_times"] = recent
+        _write_state(current)
         try:
             _clear_commit()
         except OSError:
@@ -389,6 +397,9 @@ def poison_primary(reason):
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+        # A boot retry may be unable to acquire the state lock. Revoke a
+        # published marker here, and make racing publishers recheck the flag.
+        _clear_commit()
     except OSError as error:
         print(f"Could not write the primary poison flag: {error}", file=sys.stderr)
         return False
@@ -443,13 +454,21 @@ def commit_primary(generation):
         now = _boot_seconds()
         if now >= PRIMARY_DEADLINE:
             return False
-        _write_commit({
-            "boot_id": state["boot_id"],
-            "kind": "primary",
-            "activation": generation,
-            "observed_boot_s": now,
-        })
-        return True
+        try:
+            _write_commit({
+                "boot_id": state["boot_id"],
+                "kind": "primary",
+                "activation": generation,
+                "observed_boot_s": now,
+            })
+            if not _poisoned() and _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE:
+                return True
+        except OSError:
+            # A failed directory sync can leave the rename visible.
+            _clear_commit()
+            raise
+        _clear_commit()
+        return False
 
 
 def mark_fallback():
@@ -470,6 +489,9 @@ def mark_fallback():
             _write_state(state)
             return True
         _write_commit({"boot_id": state["boot_id"], "kind": "fallback"})
+        if _poisoned():
+            _clear_commit()
+            return False
         return True
 
 
@@ -549,6 +571,8 @@ def _pending_window():
 def activate():
     """Keep a live generation, or cancel, arm, and schedule a new one."""
     with _locked():
+        if _poisoned():
+            return False
         state = _same_boot_state()
         if (
             state

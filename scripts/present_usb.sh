@@ -22,11 +22,15 @@ log_timing() {
 }
 
 run_safe_mode() {
-  local helper="$SCRIPT_DIR/web/helpers/safe_mode.py"
+  local helper="$SCRIPT_DIR/web/helpers/safe_mode.py" budget=30
+  # Leave time for binding even if both boot retry commands stall.
+  if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "$1" != activate ]; then
+    budget=5
+  fi
   if [ "$(id -u)" -eq 0 ]; then
-    timeout 30 /usr/bin/python3 "$helper" "$@"
+    timeout "$budget" /usr/bin/python3 "$helper" "$@"
   else
-    timeout 30 sudo -n /usr/bin/python3 "$helper" "$@"
+    timeout "$budget" sudo -n /usr/bin/python3 "$helper" "$@"
   fi
 }
 

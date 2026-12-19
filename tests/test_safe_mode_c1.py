@@ -358,7 +358,7 @@ def test_commit_refuses_when_sync_crosses_150(run, monkeypatch):
     assert run(1, 140, f"commit {activation}") == (1, False)
 
 
-def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
+def test_commit_sync_at_deadline_cannot_resolve_boot(run, monkeypatch, tmp_path):
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
     assert run(2, 200, f"stable {activation}") == (0, False)
@@ -377,12 +377,10 @@ def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", late_commit_sync)
-        assert run(2, 200, f"commit {activation}") == (0, False)
-    import json
-    marker = json.loads((tmp_path / "boot_commit").read_text())
+        assert run(2, 200, f"commit {activation}")[0] != 0
     assert crossed
-    assert 0 <= marker["observed_boot_s"] < 150
-    assert next_boot(run) == (0, False, 1)
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
 
 
 def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
@@ -422,7 +420,7 @@ def test_computed_lun_paths_stay_off_the_camera_lun():
             or "lun.$" in text or "lun.${" in text or "lun.*" in text
         ):
             hits.append(str(path.relative_to(root)))
-    assert hits == [
+    assert sorted(hits) == [
         "scripts/edit_usb.sh",
         "scripts/present_usb.sh",
         "scripts/web/services/partition_mount_service.py",
@@ -672,3 +670,48 @@ def test_exit_between_state_write_and_marker_unlink_does_not_overcount(run, monk
     assert safe._read_state()["count"] == 1
     assert run(4, 300) == (0, False)
     assert safe._read_state()["count"] == 2
+
+
+def test_poison_during_marker_sync_refuses_credit(run, monkeypatch, tmp_path):
+    monkeypatch.setattr(safe, "POISON_FILE", str(tmp_path / "poison"))
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 80)
+    assert run(2, 180, f"stable {generation}") == (0, False)
+    write = safe._write_commit
+
+    def poison_before_rename(token):
+        assert safe.poison_primary("retry")
+        write(token)
+
+    monkeypatch.setattr(safe, "_write_commit", poison_before_rename)
+    assert run(2, 180, f"commit {generation}")[0] == 1
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_poison_revokes_existing_marker_and_blocks_activation(run, monkeypatch, tmp_path):
+    monkeypatch.setattr(safe, "POISON_FILE", str(tmp_path / "poison"))
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 80)
+    assert finish_primary(run, 2, 180, generation) == (0, False)
+    assert safe.poison_primary("retry")
+    assert not (tmp_path / "boot_commit").exists()
+    assert not safe.activate()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_failed_commit_sync_does_not_release_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 80)
+    assert run(2, 180, f"stable {generation}") == (0, False)
+    sync = os.fsync
+
+    def interrupt(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and (tmp_path / "boot_commit").exists():
+            raise OSError("commit sync")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", interrupt)
+    with pytest.raises(OSError, match="commit sync"):
+        safe.commit_primary(generation)
+    assert next_boot(run) == (2, True, 3)

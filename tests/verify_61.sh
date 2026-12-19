@@ -10,4 +10,6 @@ python3 -m pytest -vv --tb=short \
   tests/test_safe_mode_c1.py \
   tests/test_safe_mode_activate.py \
   tests/test_safe_mode_writable.py \
+  tests/test_session.py \
+  tests/test_image_presentation.py \
   tests/test_hardware_watchdog.py

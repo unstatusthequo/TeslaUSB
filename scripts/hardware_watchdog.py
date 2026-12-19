@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 
+MIGRATION_TEMP = ".teslausb-watchdog-migration.tmp"
 RUNTIME_DROPIN = "etc/systemd/system.conf.d/teslausb-watchdog.conf"
 RUNTIME_DROPIN_TEXT = "[Manager]\nRuntimeWatchdogSec=60s\n"
 
@@ -133,6 +134,22 @@ def write_runtime_dropin(path):
         Path(tmp).unlink(missing_ok=True)
 
 
+def _manager_property(name, *units, runner=None):
+    runner = subprocess.run if runner is None else runner
+    try:
+        result = runner(
+            ["systemctl", "show", f"--property={name}", "--value", *units],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def runtime_minute_configured(runner=None):
+    return _manager_property("RuntimeWatchdogUSec", runner=runner) in ("1min", "60s")
+
+
 def watchdog_service_enabled(runner=None):
     runner = subprocess.run if runner is None else runner
     try:
@@ -140,10 +157,21 @@ def watchdog_service_enabled(runner=None):
             ["systemctl", "is-enabled", "watchdog.service"],
             capture_output=True, text=True, check=False, timeout=10,
         )
-    except subprocess.TimeoutExpired:
-        print("systemctl is-enabled watchdog.service timed out.")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Cannot query watchdog.service: {error}")
         return None
-    return (result.stdout or "").strip() in ("enabled", "enabled-runtime")
+    state = (result.stdout or "").strip()
+    if result.returncode == 0 and state in ("enabled", "enabled-runtime"):
+        return True
+    if result.returncode == 1 and state in ("disabled", "masked", "masked-runtime"):
+        return False
+    # Older systemctl can report a missing unit only on stderr. Do not
+    # interpret arbitrary errors as absence, even on a fresh installation.
+    if not state and result.returncode in (1, 4):
+        state = _manager_property("LoadState", "watchdog.service", runner=runner)
+    if result.returncode in (1, 4) and state == "not-found":
+        return False
+    return None
 
 
 def retire_device_less_watchdog(runner=None):
@@ -199,6 +227,9 @@ def check(root, *, setup=False):
         if timeout > 60:
             print("ERROR: Observed watchdog timeout is above 60 s.")
             return False
+        if not runtime_minute_configured():
+            print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
+            return False
         print("systemd owns the device. Keeping OS settings.")
         if setup and not retire_device_less_watchdog():
             return False
@@ -227,8 +258,18 @@ def check_claim(root, setup, observed):
             # Serialize cooperating installers. An editor can still race the last lstat.
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if setup and directory is not None:
-            for leftover in config.parent.glob(".watchdog.conf.*"):
-                leftover.unlink(missing_ok=True)
+            # Only this installer uses the reserved path, under the directory lock.
+            pending = config.with_name(MIGRATION_TEMP)
+            try:
+                prior = pending.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not (stat.S_ISREG(prior.st_mode) and prior.st_nlink == 1
+                        and prior.st_uid == os.geteuid()):
+                    raise OSError("unexpected watchdog migration file")
+                pending.unlink()
+                os.fsync(directory)
         try:
             info = config.lstat()
         except FileNotFoundError:
@@ -290,11 +331,10 @@ def replace_claim(config, original, info, root, observed):
         "# " + line if line.strip() in LEGACY_SETTINGS[:2] else line
         for line in original.splitlines(keepends=True)
     )
-    out = tempfile.NamedTemporaryFile(
-        dir=config.parent, prefix=".watchdog.conf.", mode="w", encoding="utf-8", delete=False
-    )
+    pending = config.with_name(MIGRATION_TEMP)
+    fd = os.open(pending, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
-        with out:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(updated)
             out.flush()
             os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
@@ -302,9 +342,9 @@ def replace_claim(config, original, info, root, observed):
         if observe(root) != observed:
             raise OSError("watchdog owner, state or timeout changed during setup")
         verify_config(config, info, original)
-        os.replace(out.name, config)
+        os.replace(pending, config)
     finally:
-        Path(out.name).unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

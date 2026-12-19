@@ -226,3 +226,15 @@ def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, mo
     start(6, 2 * reset, (2, True))
     assert run(6, 2 * reset + 600, "fallback") == (0, True)
     start(7, 0, (0, False))
+
+
+def test_rolling_unresolved_window(run):
+    assert [run(i, t)[0] for i, t in enumerate((0, 500, 650, 700), 1)] == [0, 0, 0, 2]
+
+
+def test_rolling_window_expires_oldest_and_resets_after_success(run):
+    for boot, seconds in enumerate((0, 500, 1101, 1102), 1):
+        assert run(boot, seconds) == (0, False)
+    assert run(4, 1702, "fallback") == (0, False)
+    assert run(5, 1702) == (0, False)
+    assert run(6, 1702) == (0, False)

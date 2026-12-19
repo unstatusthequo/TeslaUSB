@@ -699,3 +699,84 @@ def test_non_boot_present_deactivates_before_configfs_writes():
     boot_guard = text.index('if [ "$BOOT_MODE" -eq 0 ]; then\n  deactivate_usb_stability')
     mkdir_at = text.index('sudo mkdir -p "$CONFIGFS_GADGET"')
     assert boot_guard < mkdir_at
+
+
+def test_session_guards_allow_real_stability_helpers(run, monkeypatch, tmp_path):
+    import sys
+    from helpers import session
+
+    assert run(1, 0) == (0, False)
+    monkeypatch.setattr(session, "RECORD", tmp_path / "session.json")
+    monkeypatch.setattr(session, "UDC", tmp_path / "UDC")
+    monkeypatch.setattr(session, "_boot_id", safe._boot_id)
+    monkeypatch.setattr(session, "_stopped", lambda: True)
+    monkeypatch.setattr(session.os, "sync", lambda: None)
+    session.begin()
+    session.UDC.write_text("controller")
+    child = """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import safe_mode as sm
+root = Path(sys.argv[2])
+sm.STATE_DIR = str(root)
+sm.STATE_FILE = str(root / "boot_count")
+sm.BOOT_ID_FILE = str(root / "boot_id")
+sm.POISON_FILE = str(root / "poison")
+sm.UDC_FILE = str(root / "UDC")
+sm._camera_path = lambda name: str(root / ("lun0_" + name))
+sm._boot_seconds = lambda: 5.0
+sm.cancel_primary_timer = lambda: True
+sm.schedule_primary_timer = lambda generation: True
+if sys.argv[3] == "activate":
+    sys.exit(0 if sm.activate() else 1)
+sys.exit(sm.deactivate())
+"""
+    command = [sys.executable, "-B", "-c", child, str(HELPER), str(tmp_path)]
+    guard = PRESENT.read_text().split("SCRIPT_START=", 1)[0]
+    guard = guard.replace("/var/lib/teslausb", '"$1"')
+    script = 'systemctl() { return 0; }\n' + guard + '\nshift\nexec "$@"'
+    subprocess.run(["bash", "-c", script, "guard", str(tmp_path), *command, "activate"],
+                   check=True, timeout=3)
+    assert safe._read_state()["bound"]
+
+    real_run = subprocess.run
+
+    def deactivate(cmd, **kwargs):
+        assert cmd[-1] == "deactivate"
+        return real_run([*command, "deactivate"], timeout=3, check=True)
+
+    monkeypatch.setattr(session.subprocess, "run", deactivate)
+    session.finish()
+    assert not safe._read_state()["bound"]
+    assert not session.UDC.read_text().strip()
+
+
+def test_boot_retry_limits_both_prebind_commands():
+    script = _present_functions() + """
+BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic
+timeout() { echo "$1" >&3; [[ "$*" == *" poison "* ]] && return 0; return 124; }
+deactivate_usb_stability
+"""
+    result = subprocess.run(["bash", "-c", "exec 3>&1\n" + script],
+                            text=True, capture_output=True, timeout=3)
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == ["5", "5"]
+
+
+def test_web_startup_checks_exact_sudo_commands(monkeypatch):
+    from web_control import _check_stability_access
+
+    checked = []
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    def query(cmd, **kwargs):
+        checked.append(cmd)
+        return subprocess.CompletedProcess(cmd, int("--unless-pending" in cmd))
+
+    assert not _check_stability_access(str(REPO), query)
+    setup = (REPO / "setup_usb.sh").read_text().replace("$GADGET_DIR", str(REPO))
+    assert len(checked) == 3
+    for cmd in checked:
+        assert cmd[:3] == ["sudo", "-n", "-l"]
+        assert "NOPASSWD: " + " ".join(cmd[3:]) + "\n" in setup
