@@ -188,6 +188,7 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
 def test_activate_after_a_gap_rejects_the_old_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
     run.usb["bound"] = False
@@ -200,9 +201,10 @@ def test_activate_after_a_gap_rejects_the_old_generation(run, monkeypatch):
 def test_failed_deactivate_then_rebind_rejects_the_old_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
-    # deactivate never ran, so the record still says bound.
+    # deactivate never ran, so the record still says bound and the timer is live.
     assert safe._read_state()["bound"] is True
     run.usb["bound"] = False
     run.usb["bound"] = True
