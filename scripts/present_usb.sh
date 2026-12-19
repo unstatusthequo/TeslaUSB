@@ -26,22 +26,20 @@ record_usb_activation() {
     echo "WARNING: USB activation was not recorded for stability." >&2
 }
 
+cancel_usb_stability() {
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" cancel >/dev/null ||
+    echo "WARNING: USB stability timer was not cancelled." >&2
+}
+
 invalidate_usb_activation() {
+  cancel_usb_stability
   python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" drop >/dev/null ||
     echo "WARNING: USB activation was not invalidated after unbind." >&2
 }
 
 schedule_primary_stability() {
-  local activation
-  activation="$(python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" current 2>/dev/null)" || return 0
-  systemctl reset-failed teslausb-primary-stable.timer teslausb-primary-stable.service >/dev/null 2>&1 || true
-  systemctl stop teslausb-primary-stable.timer teslausb-primary-stable.service >/dev/null 2>&1 || true
-  if ! systemd-run --unit=teslausb-primary-stable --collect --property=CollectMode=inactive-or-failed \
-    --no-block --on-active=95s --timer-property=AccuracySec=1s \
-    /usr/bin/python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" stable "$activation" \
-    >/dev/null 2>&1; then
+  python3 "$SCRIPT_DIR/web/helpers/safe_mode.py" schedule >/dev/null ||
     echo "WARNING: USB stability timer was not scheduled." >&2
-  fi
 }
 
 # Smart wait with verification - replaces fixed sleeps for safety with speed
@@ -127,6 +125,7 @@ if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
   if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
     echo "USB already bound. Skipping image checks and presentation."
+    cancel_usb_stability
     record_usb_activation
     schedule_primary_stability
     exit 0
@@ -299,6 +298,7 @@ if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
 
     # Unbind UDC first
     if [ -f "$CONFIGFS_GADGET/UDC" ]; then
+      cancel_usb_stability
       echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
       invalidate_usb_activation
       # Brief settle time (reduced from 1s - unbind is synchronous)

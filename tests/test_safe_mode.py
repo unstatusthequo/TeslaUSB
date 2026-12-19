@@ -79,7 +79,8 @@ def test_recovery_depends_on_whether_usb_stabilized(run, interval, presentation,
         result = run(boot, start)
         results.append(result)
         if result == (0, False) and post:
-            delay, = re.findall(r"--on-active=(\d+)s", post)
+            helper = Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py"
+            delay, = re.findall(r"--on-active=(\d+)s", helper.read_text())
             usb_ready = start + presentation
             deadline = usb_ready + int(delay.removesuffix("s"))
             if deadline < start + interval:
@@ -156,17 +157,17 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert usb["Service"]["Type"] == "oneshot"
     assert usb["Service"]["ExecStart"] == "/bin/bash __GADGET_DIR__/scripts/present_usb.sh --boot"
     usb_post = usb["Service"]["ExecStartPost"]
-    assert "--on-active=95s" in usb_post
-    assert "--timer-property=AccuracySec=1s" in usb_post
-    assert f"{helper} stable" in usb_post
-    assert "current" in usb_post
+    assert f"{helper} schedule" in usb_post
+    assert "is-active --quiet teslausb-primary-stable.timer" in usb_post
     present = Path(__file__).resolve().parents[1] / "scripts" / "present_usb.sh"
     present_text = present.read_text()
+    helper_text = (Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py").read_text()
     assert "schedule_primary_stability" in present_text
-    assert "teslausb-primary-stable" in present_text
-    assert "reset-failed" in present_text
-    assert "reset-failed" in usb_post
-    assert "is-active --quiet teslausb-primary-stable.timer" in usb_post
+    assert "cancel_usb_stability" in present_text
+    assert "--on-active=95s" in helper_text
+    assert "--timer-property=AccuracySec=1s" in helper_text
+    assert "reset-failed" in helper_text
+    assert "stop\", \"--no-block\"" in helper_text
     fallback = check["ExecStartPost"]
     fallback_cmd = shlex.split(fallback)
     assert fallback_cmd[0] == "-/usr/bin/systemd-run"
@@ -181,7 +182,8 @@ def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, mo
     from helpers import session
 
     usb = unit("present_usb_on_boot")["Service"]
-    delay, = re.findall(r"--on-active=(\d+)s", usb["ExecStartPost"])
+    helper = Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py"
+    delay, = re.findall(r"--on-active=(\d+)s", helper.read_text())
     stable = int(delay)
     assert int(usb["TimeoutStartSec"]) == 60
     assert reset < stable

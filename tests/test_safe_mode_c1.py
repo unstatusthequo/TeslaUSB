@@ -328,18 +328,16 @@ def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_
                 return position
         return None
 
-    stop_at = index(lambda cmd: cmd[:2] == ["systemctl", "stop"] or (
-        len(cmd) > 2 and cmd[0] == "systemctl" and "stop" in cmd
-    ))
-    reset_at = index(lambda cmd: cmd[:2] == ["systemctl", "reset-failed"] or (
-        cmd and cmd[0] == "systemctl" and "reset-failed" in cmd
-    ))
+    cancel_at = index(lambda cmd: any(str(part).endswith("safe_mode.py") for part in cmd) and "cancel" in cmd)
     unbind_at = index(lambda cmd: cmd and cmd[0] == "sudo" and any(
         isinstance(part, str) and 'echo ""' in part for part in cmd
     ))
-    assert stop_at is not None and reset_at is not None and unbind_at is not None
-    assert stop_at < unbind_at and reset_at < unbind_at
-    assert not any(cmd and cmd[0] == "systemd-run" for cmd in calls)
+    assert cancel_at is not None and unbind_at is not None
+    assert cancel_at < unbind_at
+    assert not any(
+        any(str(part).endswith("safe_mode.py") for part in cmd) and "schedule" in cmd
+        for cmd in calls
+    )
 
 
 def test_old_callback_after_drop_returns_failure(run):

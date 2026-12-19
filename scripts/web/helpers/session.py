@@ -150,6 +150,13 @@ def finish():
         except FileNotFoundError:
             bound = False
         if bound:
+            try:
+                subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'cancel'],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             UDC.write_text('\n')
         try:
             subprocess.run(

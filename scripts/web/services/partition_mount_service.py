@@ -1108,6 +1108,7 @@ def rebind_usb_gadget(delay_seconds=1):
                 logger.warning("USB stability bookkeeping failed: %s", error)
                 return None
 
+        note_stability(["cancel"])
         note_stability(["drop"])
 
         # Step 1: Unbind UDC (disconnect from Tesla)
@@ -1156,26 +1157,7 @@ def rebind_usb_gadget(delay_seconds=1):
             current = note_stability(["current"]) if armed and armed.returncode == 0 else None
             activation = (current.stdout or "").strip() if current else ""
             if current and current.returncode == 0 and activation.isdigit():
-                try:
-                    subprocess.run(
-                        ["systemctl", "reset-failed", "teslausb-primary-stable.timer",
-                         "teslausb-primary-stable.service"],
-                        capture_output=True, text=True, check=False, timeout=5,
-                    )
-                    subprocess.run(
-                        ["systemctl", "stop", "teslausb-primary-stable.timer",
-                         "teslausb-primary-stable.service"],
-                        capture_output=True, text=True, check=False, timeout=5,
-                    )
-                    subprocess.run(
-                        ["systemd-run", "--unit=teslausb-primary-stable", "--collect",
-                         "--property=CollectMode=inactive-or-failed", "--no-block",
-                         "--on-active=95s", "--timer-property=AccuracySec=1s",
-                         sys.executable, helper, "stable", activation],
-                        capture_output=True, text=True, check=False, timeout=5,
-                    )
-                except (subprocess.TimeoutExpired, OSError) as error:
-                    logger.warning("USB stability timer was not scheduled: %s", error)
+                note_stability(["schedule"])
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

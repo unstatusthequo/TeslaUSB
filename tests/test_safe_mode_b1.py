@@ -4,13 +4,17 @@ import stat
 
 import pytest
 
+from pathlib import Path
+
 from helpers import safe_mode as safe
 from test_safe_mode import run, unit
 
 
 def primary_timer_armed():
     post = unit("present_usb_on_boot")["Service"]["ExecStartPost"]
-    assert "--on-active=95s" in post
+    helper = Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py"
+    assert "schedule" in post
+    assert "--on-active=95s" in helper.read_text()
     return post
 
 

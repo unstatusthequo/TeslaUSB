@@ -19,6 +19,7 @@ finish a completion whose marker was not committed.
 import fcntl
 import json
 import os
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -375,6 +376,39 @@ def mark_fallback():
         _write_commit(state)
 
 
+PRIMARY_TIMER = "teslausb-primary-stable"
+
+
+def cancel_primary_timer():
+    """Stop a pending primary timer before USB is unbound."""
+    subprocess.run(
+        ["systemctl", "stop", "--no-block", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+        capture_output=True, text=True, check=False,
+    )
+    subprocess.run(
+        ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def schedule_primary_timer():
+    """Replace any pending primary timer with one for the current activation."""
+    cancel_primary_timer()
+    generation = current_activation()
+    if generation is None:
+        return False
+    result = subprocess.run(
+        [
+            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect",
+            "--property=CollectMode=inactive-or-failed", "--no-block",
+            "--on-active=95s", "--timer-property=AccuracySec=1s",
+            "/usr/bin/python3", os.path.abspath(__file__), "stable", str(generation),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0
+
+
 def enter_safe_mode():
     """Create the safe-mode flag file so other services know to skip."""
     with open(SAFE_MODE_FLAG, "w") as f:
@@ -388,7 +422,7 @@ def enter_safe_mode():
 def main():
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|arm|drop|current|stable|fallback|clear]",
+            "Usage: safe_mode.py [check|arm|drop|current|cancel|schedule|stable|fallback|clear]",
             file=sys.stderr,
         )
         return 1
@@ -414,6 +448,13 @@ def main():
     if action == "drop":
         drop()
         return 0
+
+    if action == "cancel":
+        cancel_primary_timer()
+        return 0
+
+    if action == "schedule":
+        return 0 if schedule_primary_timer() else 1
 
     if action == "current":
         generation = current_activation()
