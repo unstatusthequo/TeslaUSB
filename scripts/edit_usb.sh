@@ -143,8 +143,10 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   # Unbind UDC FIRST - this disconnects the gadget from USB before touching mounts
   if [ -f "$CONFIGFS_GADGET/UDC" ]; then
     echo "  Unbinding UDC..."
-    run_safe_mode deactivate >/dev/null ||
-      echo "WARNING: USB activation was not invalidated after unbind." >&2
+    if ! run_safe_mode deactivate >/dev/null; then
+      echo "ERROR: USB activation was not invalidated. Leaving the gadget bound." >&2
+      exit 1
+    fi
     echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
     # Brief settle time (reduced from 2s - unbind is synchronous)
     sleep 0.5
@@ -153,8 +155,10 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   # Clear LUN backing files BEFORE removing functions
   # This releases the kernel's file references to the image files
   echo "  Clearing LUN backing files..."
-  run_safe_mode deactivate >/dev/null ||
-    echo "WARNING: USB activation was not invalidated after unbind." >&2
+  if ! run_safe_mode deactivate >/dev/null; then
+    echo "ERROR: USB activation was not invalidated. Leaving LUN backing files." >&2
+    exit 1
+  fi
   for lun in "$CONFIGFS_GADGET"/functions/mass_storage.usb0/lun.*; do
     if [ -f "$lun/file" ]; then
       echo "" | sudo tee "$lun/file" > /dev/null 2>&1 || true
@@ -229,8 +233,10 @@ elif lsmod | grep -q '^g_mass_storage'; then
   # Try to unbind the UDC (USB Device Controller) first to cleanly disconnect
   UDC_DIR="/sys/class/udc"
   if [ -d "$UDC_DIR" ]; then
-    run_safe_mode deactivate >/dev/null ||
-      echo "WARNING: USB activation was not invalidated after unbind." >&2
+    if ! run_safe_mode deactivate >/dev/null; then
+      echo "ERROR: USB activation was not invalidated. Leaving the gadget bound." >&2
+      exit 1
+    fi
     for udc in "$UDC_DIR"/*; do
       if [ -e "$udc" ]; then
         UDC_NAME=$(basename "$udc")

@@ -149,15 +149,20 @@ def finish():
             bound = UDC.read_text().strip()
         except FileNotFoundError:
             bound = False
+        helper = str(Path(__file__).with_name('safe_mode.py'))
+        command = [sys.executable, helper, 'deactivate']
+        if os.geteuid() != 0:
+            command = ['sudo', '-n', '/usr/bin/python3', helper, 'deactivate']
         try:
             result = subprocess.run(
-                [sys.executable, str(Path(__file__).with_name('safe_mode.py')), 'deactivate'],
-                capture_output=True, text=True, check=False, timeout=30,
+                command, capture_output=True, text=True, check=False, timeout=30,
             )
             if result.returncode != 0:
                 print('USB stability bookkeeping failed:', result.stderr or result.returncode, file=sys.stderr)
+                return
         except (subprocess.TimeoutExpired, OSError) as error:
             print('USB stability bookkeeping failed:', error, file=sys.stderr)
+            return
         if bound:
             UDC.write_text('\n')
         os.sync()

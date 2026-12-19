@@ -140,7 +140,7 @@ internalizing before you make your first change:
    data loss in PR #78.
 6. **The Pi Zero 2 W has 512 MB of RAM and a single SDIO bus.**
    Every new dependency, thread, and in-memory cache needs a
-   justification. Saturating SDIO can starve the watchdog daemon
+   justification. Saturating SDIO can delay watchdog feeding
    and trigger a hardware reset.
 7. **Never install dependencies, scratch files, or test artifacts
    inside the git working tree.** Test tooling (Playwright, npm

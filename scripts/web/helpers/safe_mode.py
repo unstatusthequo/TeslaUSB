@@ -3,7 +3,8 @@
 
 `stable` must finish before 150 seconds. `commit` then writes the marker.
 The next boot resolves only a matching marker. A missing marker leaves
-recovery in place. The 600-second fallback is a separate release.
+recovery in place. After 600 seconds a fallback marker may resolve the
+streak. It never counts as primary success.
 """
 
 import fcntl
@@ -429,21 +430,18 @@ PRIMARY_TIMER = "teslausb-primary-stable"
 
 
 def _systemctl_done(result):
-    if result.returncode == 0:
-        return True
-    text = f"{result.stdout or ''}{result.stderr or ''}".lower()
-    return "not loaded" in text or "not found" in text or "could not be found" in text
+    return result.returncode in (0, 5)
 
 
 def cancel_primary_timer():
     """Stop a pending primary timer before USB is unbound."""
     stopped = subprocess.run(
         ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=10,
     )
     reset = subprocess.run(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=10,
     )
     return _systemctl_done(stopped) and _systemctl_done(reset)
 
@@ -463,15 +461,7 @@ def schedule_primary_timer(generation):
             "--on-active=95s", "--timer-property=AccuracySec=1s",
             "/bin/sh", "-c", command,
         ],
-        capture_output=True, text=True, check=False,
-    )
-    return result.returncode == 0
-
-
-def primary_timer_active():
-    result = subprocess.run(
-        ["systemctl", "is-active", "--quiet", f"{PRIMARY_TIMER}.timer"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=10,
     )
     return result.returncode == 0
 
@@ -479,17 +469,6 @@ def primary_timer_active():
 def activate():
     """Cancel any old timer, arm this bind, and schedule only that generation."""
     with _locked():
-        state = _same_boot_state()
-        if (
-            state
-            and not _legacy(state)
-            and state.get("bound")
-            and _usb_bound()
-            and _camera_writable()
-            and _camera_backed()
-            and primary_timer_active()
-        ):
-            return True
         if not cancel_primary_timer():
             print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
             return False
@@ -512,10 +491,10 @@ def activate():
 
 
 def deactivate():
-    """Cancel the primary timer and drop the current activation."""
-    cancelled = cancel_primary_timer()
+    """Clear the activation, then cancel the primary timer."""
     dropped = drop()
-    return cancelled and dropped
+    cancelled = cancel_primary_timer()
+    return dropped and cancelled
 
 
 def enter_safe_mode():

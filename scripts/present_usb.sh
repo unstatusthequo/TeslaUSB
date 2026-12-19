@@ -36,8 +36,10 @@ activate_usb_stability() {
 }
 
 deactivate_usb_stability() {
-  run_safe_mode deactivate >/dev/null ||
-    echo "WARNING: USB activation was not invalidated after unbind." >&2
+  if ! run_safe_mode deactivate >/dev/null; then
+    echo "ERROR: USB activation was not invalidated. Leaving the gadget unchanged." >&2
+    return 1
+  fi
 }
 
 # Smart wait with verification - replaces fixed sleeps for safety with speed
@@ -118,6 +120,8 @@ log_timing "Lock check completed"
 # Boot mode detection: skip Samba/unmount/loop cleanup when called at boot
 # (nothing is mounted yet — saves ~2-3 seconds)
 CONFIGFS_GADGET="/sys/kernel/config/usb_gadget/teslausb"
+HAD_GADGET=0
+[ -d "$CONFIGFS_GADGET" ] && HAD_GADGET=1
 BOOT_MODE=0
 if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
@@ -294,14 +298,14 @@ if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
 
     # Unbind UDC first
     if [ -f "$CONFIGFS_GADGET/UDC" ]; then
-      deactivate_usb_stability
+      deactivate_usb_stability || exit 1
       echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
       # Brief settle time (reduced from 1s - unbind is synchronous)
       sleep 0.3
     fi
 
     # Clear LUN backing files to release kernel file references
-    deactivate_usb_stability
+    deactivate_usb_stability || exit 1
     for lun in "$CONFIGFS_GADGET"/functions/mass_storage.usb0/lun.*; do
       if [ -f "$lun/file" ]; then
         echo "" | sudo tee "$lun/file" > /dev/null 2>&1 || true
@@ -401,9 +405,11 @@ sudo mkdir -p functions/mass_storage.usb0
 # Configure LUN 0: TeslaCam (READ-WRITE)
 echo 1 | sudo tee functions/mass_storage.usb0/stall > /dev/null
 echo 1 | sudo tee functions/mass_storage.usb0/lun.0/removable > /dev/null
+if [ $BOOT_MODE -eq 0 ] || [ $HAD_GADGET -eq 1 ]; then
+  deactivate_usb_stability || exit 1
+fi
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/ro > /dev/null  # Read-write for Tesla to record
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/cdrom > /dev/null
-deactivate_usb_stability
 echo "$IMG_CAM" | sudo tee functions/mass_storage.usb0/lun.0/file > /dev/null
 
 # Configure LUN 1: Lightshow (READ-ONLY)
@@ -441,7 +447,9 @@ if [ -z "$UDC_DEVICE" ]; then
 fi
 
 echo "Binding to UDC: $UDC_DEVICE"
-deactivate_usb_stability
+if [ $BOOT_MODE -eq 0 ] || [ $HAD_GADGET -eq 1 ]; then
+  deactivate_usb_stability || exit 1
+fi
 echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
 activate_usb_stability
 

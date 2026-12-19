@@ -1099,9 +1099,12 @@ def rebind_usb_gadget(delay_seconds=1):
         helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
 
         def note_stability(args):
+            command = [sys.executable, helper, *args]
+            if os.geteuid() != 0:
+                command = ["sudo", "-n", "/usr/bin/python3", helper, *args]
             try:
                 result = subprocess.run(
-                    [sys.executable, helper, *args],
+                    command,
                     capture_output=True, text=True, check=False, timeout=30,
                 )
             except (subprocess.TimeoutExpired, OSError) as error:
@@ -1114,12 +1117,17 @@ def rebind_usb_gadget(delay_seconds=1):
                 )
             return result
 
-        note_stability(["deactivate"])
+        deactivated = note_stability(["deactivate"])
+        if deactivated is None or deactivated.returncode != 0:
+            return False, "USB stability bookkeeping failed before unbind"
 
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
+        unbind = ['sh', '-c', f'echo "" > {udc_file}']
+        if os.geteuid() != 0:
+            unbind = ['sudo', '-n', 'sh', '-c', f'echo "" > {udc_file}']
         result = subprocess.run(
-            ['sh', '-c', f'echo "" > {udc_file}'],
+            unbind,
             capture_output=True,
             text=True,
             check=False,
@@ -1149,8 +1157,11 @@ def rebind_usb_gadget(delay_seconds=1):
 
         # Step 4: Rebind UDC (reconnect to Tesla)
         logger.info(f"Rebinding UDC: {udc_device}")
+        rebind = ['sh', '-c', f'echo "{udc_device}" > {udc_file}']
+        if os.geteuid() != 0:
+            rebind = ['sudo', '-n', 'sh', '-c', f'echo "{udc_device}" > {udc_file}']
         result = subprocess.run(
-            ['sh', '-c', f'echo "{udc_device}" > {udc_file}'],
+            rebind,
             capture_output=True,
             text=True,
             check=False,

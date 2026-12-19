@@ -168,7 +168,7 @@ The Pi-side services that drive everything:
 | `teslausb-deferred-tasks.service`    | Post-boot cleanup + random chime selection (runs after gadget bind) |
 | `teslausb-safe-mode.service`         | Gates USB and the web app on the third unresolved boot in ten minutes |
 
-The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID. A successful USB start schedules `stable N && commit N` 95 seconds later. The next boot resolves only a matching marker. Setup requires PID 1 to own the watchdog with an observed timeout of 60 seconds or less. See the [README](../readme.md#check-the-hardware-watchdog).
+The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID. A successful USB start schedules `stable N && commit N` 95 seconds later. The next boot resolves only a matching marker. After 600 seconds a fallback marker may resolve the streak. It never counts as primary success. USB exposure means the UDC is bound. Setup requires PID 1 to own the watchdog with an observed timeout of 60 seconds or less. See the [README](../readme.md#check-the-hardware-watchdog).
 
 Power loss before the first mark can resemble a failed startup. A reset after that mark can resemble a normal power cycle. Neither timer records shutdown cause or verifies camera activity.
 
@@ -406,7 +406,7 @@ These shaped the architecture and are worth knowing:
    Stale claims in queues are reset to `pending` on startup.
 2. **SDIO bus saturation.** Heavy archive copies + concurrent rclone
    uploads + Tesla writes can starve the kernel `mmc1` driver and
-   the userspace watchdog. Mitigations: `_atomic_copy` chunk-pause,
+   delay watchdog feeding. Mitigations: `_atomic_copy` chunk-pause,
    per-file time budget, load-pause guard and single-rclone constraint.
 3. **Tesla onboard-clock drift.** Tesla can write a clip with a
    wildly wrong filename timestamp when GPS time-sync is lost. The

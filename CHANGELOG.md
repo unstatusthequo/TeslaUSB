@@ -4,8 +4,8 @@
 
 ### Hardware watchdog
 
-- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires PID 1 to own `/dev/watchdog0` with an observed timeout of 60 seconds or less. Setup writes `RuntimeWatchdogSec=60s`, accepts a kernel clamp near 15 seconds, and fails for a daemon owner, no owner, or a timeout above 60 seconds. It disables `watchdog.service` without stopping a working owner. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
-- Primary USB stability records an activation generation and requires 95 continuous seconds with a writable camera LUN and a non-empty backing file. `stable` must finish strictly before 150 seconds of boot clock. `commit` writes `boot_commit` only after that success. The next boot resolves only a matching marker with `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. The 600-second timer remains a labeled fallback. Hardware confirmation on a fresh Trixie or Bookworm image is still required.
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires PID 1 to own `/dev/watchdog0` with an observed timeout of 60 seconds or less. When no holder is verified, or the legacy daemon owns the device, setup writes `RuntimeWatchdogSec=60s`. A kernel clamp near 15 seconds is accepted. A daemon owner, no owner, or a timeout above 60 seconds fails setup. Setup disables `watchdog.service` without stopping a working owner. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
+- Primary USB stability records an activation generation and requires 95 continuous seconds with a writable camera LUN and a non-empty backing file. `stable` must finish strictly before 150 seconds of boot clock. `commit` writes `boot_commit` only after that success. The next boot resolves only a matching marker with `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. After 600 seconds a fallback marker may resolve the streak. It never counts as primary success. Hardware confirmation on a fresh Trixie or Bookworm image is still required.
 
 ### Private alerts
 

@@ -182,6 +182,9 @@ def check(root, *, setup=False):
 
 
 def check_claim(root, setup, observed):
+    if setup:
+        for leftover in (root / "etc").glob(".watchdog.conf.*"):
+            leftover.unlink(missing_ok=True)
     config = root / "etc/watchdog.conf"
     try:
         info = config.lstat()

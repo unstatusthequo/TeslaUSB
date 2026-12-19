@@ -22,12 +22,12 @@ guards, chunked copies and swap configuration.
 The single hardware bus the Pi Zero 2 W uses for both SD-card I/O
 and WiFi. Heavy SD-card reads (catch-up archive runs) and heavy WiFi
 writes (rclone uploads, AP teardown/restart) compete for the bus.
-Saturating it can starve the userspace `watchdog` daemon and trigger
-a hardware reset.
+Saturating it can delay kernel work and trigger a hardware watchdog
+reset if PID 1 stops feeding the timer.
 
 ### Hardware watchdog
-The timer that resets the Pi if heartbeats stop. Systemd owned it
-at 60 seconds on the Trixie test Pi. The older daemon requested 90 seconds.
+The timer that resets the Pi if heartbeats stop. Setup requires PID 1
+to own it with an observed timeout of 60 seconds or less.
 [Check the owner and effective timeout](../readme.md#check-the-hardware-watchdog).
 
 ### UDC (USB Device Controller)
