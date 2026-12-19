@@ -199,6 +199,34 @@ def rebind_with(monkeypatch, tmp_path, helper):
     return mounts.rebind_usb_gadget(delay_seconds=0), calls
 
 
+def test_late_rebind_skips_unbind_during_the_primary_window(monkeypatch, tmp_path):
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts, "_boot_seconds", lambda: 80.0)
+
+    def helper(cmd):
+        raise AssertionError(cmd)
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert "skipped" in message
+    assert not any("deactivate" in cmd for cmd in calls)
+
+
+def test_early_rebind_still_deactivates(monkeypatch, tmp_path):
+    import subprocess
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts, "_boot_seconds", lambda: 20.0)
+
+    def helper(cmd):
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert any("deactivate" in cmd for cmd in calls)
+
+
 def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_path):
     import subprocess
 
@@ -273,6 +301,22 @@ def test_old_callback_after_drop_returns_failure(run):
     run.drop(1, 50)
     run.usb["bound"] = True
     assert run(1, 140, f"stable {generation}") == (1, False)
+
+
+def test_computed_lun_paths_stay_off_the_camera_lun():
+    root = Path(__file__).resolve().parents[1]
+    hits = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".py", ".sh"} or "tests" in path.parts:
+            continue
+        text = path.read_text(errors="ignore")
+        if "lun.{" in text or "lun.%" in text or '"lun." +' in text or "'lun.' +" in text:
+            hits.append(str(path.relative_to(root)))
+    assert hits == ["scripts/web/services/partition_mount_service.py"]
+    source = (root / hits[0]).read_text()
+    assert "lun.{lun_number}/file" in source
+    assert "lun_number=0" not in source
+    assert "_restore_lun_backing(" in source
 
 
 def test_gadget_udc_path_matches_present_usb(tmp_path, monkeypatch):

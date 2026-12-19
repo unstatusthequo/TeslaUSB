@@ -20,6 +20,20 @@ from config import GADGET_DIR, MNT_DIR
 
 logger = logging.getLogger(__name__)
 
+PRIMARY_DEADLINE = 150
+STABILITY_SECONDS = 95
+
+
+def _boot_seconds():
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock is not None:
+        try:
+            return time.clock_gettime(clock)
+        except OSError:
+            pass
+    with open("/proc/uptime") as handle:
+        return float(handle.read().split()[0])
+
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
 # Maximum age for a lock file before it's considered stale (in seconds)
@@ -1056,6 +1070,14 @@ def rebind_usb_gadget(delay_seconds=1):
         (success: bool, message: str)
     """
     logger.info("Rebinding USB gadget to force Tesla re-enumeration...")
+
+    now = _boot_seconds()
+    if now + STABILITY_SECONDS >= PRIMARY_DEADLINE and now < PRIMARY_DEADLINE:
+        logger.info(
+            "Skipping USB rebind at boot time %.3fs so the primary stability window can finish.",
+            now,
+        )
+        return True, "USB rebind skipped until the primary stability window ends"
 
     try:
         # Get the image path for LUN restoration

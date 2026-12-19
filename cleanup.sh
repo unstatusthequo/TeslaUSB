@@ -182,7 +182,10 @@ cleanup_system_configs() {
   fi
 
   # Leave existing watchdog settings with their owner.
-  echo "  Leaving /etc/systemd/system.conf.d/teslausb-watchdog.conf in place."
+  if [ -f /etc/systemd/system.conf.d/teslausb-watchdog.conf ]; then
+    echo "  Leaving /etc/systemd/system.conf.d/teslausb-watchdog.conf in place."
+  fi
+  rm -f /etc/systemd/system/watchdog.service.d/teslausb-priority.conf
   if [ -f "$CONFIG_FILE" ]; then
     echo "  Restoring $CONFIG_FILE..."
     cp "$CONFIG_FILE" "${CONFIG_FILE}.cleanup_backup.$(date +%s)" 2>/dev/null || true

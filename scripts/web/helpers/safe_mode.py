@@ -474,6 +474,9 @@ def _run_timer_command(command):
 
 def cancel_primary_timer():
     """Stop a pending primary timer. reset-failed is best effort."""
+    # systemctl returns one status for the whole stop. A collected timer can
+    # make that status 5 even when the service stop failed. The drop runs first,
+    # and a leftover unit name makes the next systemd-run fail closed.
     stopped = _run_timer_command(
         ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
     )
@@ -508,12 +511,6 @@ def schedule_primary_timer(generation):
 def activate():
     """Cancel any old timer, arm this bind, and schedule only that generation."""
     with _locked():
-        if not cancel_primary_timer():
-            state = _same_boot_state()
-            if state and not _legacy(state):
-                _invalidate_locked(state)
-            print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
-            return False
         now = _boot_seconds()
         if now + STABILITY_SECONDS >= PRIMARY_DEADLINE:
             print(
@@ -521,6 +518,12 @@ def activate():
                 f"{STABILITY_SECONDS}s before {PRIMARY_DEADLINE}s.",
                 file=sys.stderr,
             )
+            return False
+        if not cancel_primary_timer():
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
+            print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
             return False
         generation = _arm()
         if generation is None:

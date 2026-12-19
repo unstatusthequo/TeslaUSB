@@ -180,6 +180,7 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     fallback = check["ExecStartPost"]
     fallback_cmd = shlex.split(fallback)
     assert fallback_cmd[0] == "-/usr/bin/systemd-run"
+    assert "--collect" in fallback_cmd
     assert "--no-block" in fallback_cmd
     assert "--on-active=600s" in fallback_cmd
     assert "--timer-property=AccuracySec=1s" in fallback_cmd

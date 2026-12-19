@@ -165,6 +165,57 @@ def test_non_boot_deactivate_failure_still_refuses(tmp_path):
     assert result.returncode != 0
 
 
+def _edit_functions():
+    text = (REPO / "scripts/edit_usb.sh").read_text()
+    start = text.index("run_safe_mode()")
+    end = text.index("# Smart wait:")
+    return text[start:end]
+
+
+def _edit_harness(tmp_path, fail):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    log = tmp_path / "calls"
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(log)!r}).open('a').write('deactivate\\n')\n"
+        f"sys.exit({1 if fail else 0})\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        f"{_edit_functions()}\n"
+        "deactivate_usb_stability || exit 1\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return result, calls
+
+
+def test_edit_usb_refuses_when_deactivate_fails(tmp_path):
+    result, calls = _edit_harness(tmp_path, fail=True)
+    assert result.returncode != 0
+    assert calls == ["deactivate"]
+    assert "unchanged" in result.stderr
+
+
+def test_edit_usb_deactivates_once_after_success(tmp_path):
+    result, calls = _edit_harness(tmp_path, fail=False)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["deactivate"]
+
+
 def test_present_usb_warns_when_activate_fails(tmp_path):
     log = tmp_path / "calls"
     script_dir = tmp_path / "scripts"
@@ -236,6 +287,23 @@ def test_activate_schedules_only_the_generation_arm_returned(run, monkeypatch):
     assert run(1, 0) == (0, False)
     assert run(1, 10, "activate") == (0, False)
     assert scheduled == [safe._read_state()["activation"]]
+
+
+def test_late_activate_keeps_the_armed_generation(run, monkeypatch):
+    from test_safe_mode import finish_primary
+    from test_safe_mode_c1 import next_boot
+
+    cancelled = []
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: cancelled.append("cancel") or True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 80, "activate") == (1, False)
+    assert cancelled == []
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    assert next_boot(run) == (0, False, 1)
 
 
 def test_activate_skips_impossible_deadline(run, monkeypatch):
