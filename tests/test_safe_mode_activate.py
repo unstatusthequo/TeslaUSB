@@ -116,6 +116,23 @@ def test_present_usb_warns_when_activate_fails(tmp_path):
     assert "WARNING" in result.stderr
 
 
+def test_rebind_uses_sudo_when_not_root(monkeypatch, tmp_path):
+    import subprocess
+    from test_safe_mode_c1 import rebind_with
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts.os, "geteuid", lambda: 1000)
+
+    def helper(cmd):
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    helper_calls = [cmd for cmd in calls if any(str(part).endswith("safe_mode.py") for part in cmd)]
+    assert helper_calls
+    assert all(cmd[:3] == ["sudo", "-n", "/usr/bin/python3"] for cmd in helper_calls)
+
+
 def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, caplog):
     import logging
     import sys
@@ -127,9 +144,13 @@ def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, ca
     refused = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert refused.returncode == 1 and "root" in refused.stderr
     with caplog.at_level(logging.ERROR):
-        (ok, message), _ = rebind_with(monkeypatch, tmp_path, lambda cmd: refused)
-    assert ok, message
+        (ok, message), calls = rebind_with(monkeypatch, tmp_path, lambda cmd: refused)
+    assert not ok
     assert "bookkeeping" in caplog.text.lower()
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
 
 
 def test_activate_schedules_only_the_generation_arm_returned(run, monkeypatch):
@@ -164,21 +185,54 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
     assert scheduled == []
 
 
-def test_activate_rerun_keeps_a_live_timer(run, monkeypatch):
-    cancelled = []
-    scheduled = []
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: cancelled.append(True) or True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+def test_activate_after_a_gap_rejects_the_old_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
     assert run(1, 0) == (0, False)
-    assert run(1, 10, "activate") == (0, False)
-    first = safe._read_state()["activation"]
-    cancelled.clear()
-    scheduled.clear()
+    old = run.arm(1, 10)
+    run.usb["bound"] = False
+    run.usb["bound"] = True
     assert run(1, 20, "activate") == (0, False)
-    assert cancelled == []
-    assert scheduled == []
-    assert safe._read_state()["activation"] == first
+    assert run(1, 130, f"stable {old}") == (1, False)
+    assert safe._read_state()["activation"] != old
+
+
+def test_failed_deactivate_then_rebind_rejects_the_old_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    old = run.arm(1, 10)
+    # deactivate never ran, so the record still says bound.
+    assert safe._read_state()["bound"] is True
+    run.usb["bound"] = False
+    run.usb["bound"] = True
+    assert run(1, 20, "activate") == (0, False)
+    assert run(1, 130, f"stable {old}") == (1, False)
+    assert safe._read_state()["activation"] != old
+
+
+def test_failed_cancel_still_clears_bound(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 20, "deactivate")[0] == 1
+    assert safe._read_state()["bound"] is False
+    run.usb["bound"] = True
+    assert run(1, 130, f"stable {generation}") == (1, False)
+
+
+def test_schedule_primary_timer_passes_both_generations(monkeypatch):
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", fake_run)
+    assert safe.schedule_primary_timer(7) is True
+    command = seen[0][-1]
+    assert "stable 7 &&" in command
+    assert "commit 7" in command
 
 
 def test_activate_logs_why_it_did_not_schedule(run, monkeypatch, capsys):

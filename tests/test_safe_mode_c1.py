@@ -182,12 +182,15 @@ def rebind_with(monkeypatch, tmp_path, helper):
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
-        if isinstance(cmd, list) and cmd and cmd[0] == "sh":
-            if "class/udc" in cmd[-1]:
-                return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
-            return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
         if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
             return helper(cmd)
+        if isinstance(cmd, list) and cmd and cmd[0] in ("sh", "sudo"):
+            text = " ".join(str(part) for part in cmd)
+            if "class/udc" in text:
+                return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
+            if "usb_gadget" in text and "UDC" in text and "echo" not in text:
+                return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if isinstance(cmd, list) and cmd[:1] == ["cat"]:
             return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -256,13 +259,12 @@ def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_
         return subprocess.CompletedProcess(cmd, 0, "1\n", "")
 
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
-    assert ok, message
-    deactivate_at = next(i for i, cmd in enumerate(calls) if "deactivate" in cmd)
-    unbind_at = next(
-        i for i, cmd in enumerate(calls)
-        if cmd and cmd[0] == "sh" and any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+    assert not ok
+    assert any("deactivate" in cmd for cmd in calls)
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
     )
-    assert deactivate_at < unbind_at
 
 
 def test_old_callback_after_drop_returns_failure(run):
@@ -295,9 +297,14 @@ def test_bare_stable_does_not_release_recovery(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def test_bare_stable_after_600s_is_fallback(run):
+def test_bare_stable_after_600s_is_fallback(run, tmp_path):
+    import json
+
     assert run(1, 0) == run(2, 60) == (0, False)
     assert run(2, 660, "stable") == (0, False)
+    marker = json.loads((tmp_path / "boot_commit").read_text())
+    assert marker["kind"] == "fallback"
+    assert safe._read_state().get("primary_activation") is None
     assert next_boot(run) == (0, False, 1)
 
 
@@ -321,10 +328,7 @@ def test_commit_refused_when_now_ge_150(run, tmp_path):
 def test_helper_failure_means_no_commit(run, tmp_path):
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
-    stable = run(2, 150, f"stable {activation}")
-    assert stable == (1, False)
-    if stable[0] == 0:
-        run(2, 150, f"commit {activation}")
+    assert run(2, 150, f"commit {activation}") == (1, False)
     assert not (tmp_path / "boot_commit").exists()
     assert next_boot(run) == (2, True, 3)
 
