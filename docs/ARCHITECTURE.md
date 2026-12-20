@@ -423,8 +423,8 @@ These shaped the architecture and are worth knowing:
    setup stages the systemd drop-in and leaves the daemon running.
    Once PID 1 owns the device, setup removes the device and timeout
    from the recognized legacy configuration. It preserves the load
-   checks and the service's existing enablement. Only a missing
-   configuration triggers disabling the device-less service.
+   checks and the service's existing enablement. A missing default
+   configuration can mean the service uses a different file.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

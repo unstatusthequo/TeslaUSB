@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import hardware_watchdog as watchdog
+from scripts.hardware_watchdog import watchdog_service_enabled
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -85,7 +86,6 @@ def pi(tmp_path, monkeypatch):
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: True)
     monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: True)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: False)
     return tmp_path
@@ -126,16 +126,12 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     conf = pi / "etc/watchdog.conf"
     conf.write_text(LEGACY)
     conf.chmod(0o644)
-    retired = []
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda: retired.append(True) or True)
     dropin = pi / "etc/systemd/system.conf.d/teslausb-watchdog.conf"
     assert watchdog.check(pi, setup=True) is False
     output = capsys.readouterr().out
     assert "Settings unchanged" not in output
     assert dropin.exists() and "RuntimeWatchdogSec=60s" in dropin.read_text()
-    assert not retired
     assert not watchdog.check(pi, setup=True)
-    assert not retired
     # After handoff only the hardware claim should be retired.
     (pi / "proc/10/fd/9").unlink()
     (pi / "proc/1/fd/9").symlink_to("/dev/watchdog0")
@@ -143,12 +139,9 @@ def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     (pi / "proc/1/fdinfo/9").write_text("flags:\t02000001\n")
     (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
     assert watchdog.check(pi, setup=True)
     assert conf.read_text() == MIGRATED
-    assert not retired
     assert watchdog.check(pi, setup=True)
-    assert not retired
     assert "load checks" in capsys.readouterr().out
 
 
@@ -159,7 +152,6 @@ def test_load_monitoring_preserves_service_state(pi, monkeypatch, enabled, capsy
     conf.write_text(LEGACY)
     conf.chmod(0o644)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: enabled)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda *args: pytest.fail("disabled"))
     assert watchdog.check(pi, setup=True) is (enabled is not None)
     assert conf.read_text() == (LEGACY if enabled is None else MIGRATED)
     if enabled is not None:
@@ -192,22 +184,72 @@ def test_dropin_write_is_atomic_and_synced(pi, monkeypatch):
     assert not list(dropin.parent.glob(".teslausb-watchdog.conf.*"))
 
 
-def test_systemd_owner_disables_a_device_less_watchdog_service(pi, monkeypatch, capsys):
+@pytest.mark.parametrize("config", [None, MIGRATED, "max-load-1 = 12\n"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_owner_lost_during_service_query(pi, monkeypatch, config, enabled):
     process(pi, 1, "systemd", "/dev/watchdog0")
-    retired = []
-    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
+    conf = pi / "etc/watchdog.conf"
+    if config is not None:
+        conf.write_text(config)
+        conf.chmod(0o644)
+
+    def query(runner=None):
+        (pi / "proc/1/fd/9").unlink()
+        return enabled
+
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", query)
+    assert not watchdog.check(pi, setup=True)
+    assert (conf.read_text() if conf.exists() else None) == config
+
+
+@pytest.mark.parametrize("config", [None, "max-load-15 = 8\n", MIGRATED + "ping = example.invalid\n"])
+def test_preserve_enabled_monitoring_without_device_claim(pi, monkeypatch, config, capsys):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    if config is not None:
+        conf.write_text(config)
+    calls = []
+
+    def query(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
+
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", watchdog_service_enabled)
+    monkeypatch.setattr(watchdog.subprocess, "run", query)
     assert watchdog.check(pi, setup=True)
-    assert retired == [True]
-    assert "device-less" in capsys.readouterr().out
+    assert calls == [["systemctl", "is-enabled", "watchdog.service"]]
+    assert "WARNING" in capsys.readouterr().out
+    assert (conf.read_text() if conf.exists() else None) == config
 
 
-def test_failed_watchdog_disable_is_reported(pi, monkeypatch, capsys):
+@pytest.mark.parametrize("five_minute", [True, False])
+def test_migrate_both_60_second_templates_and_retry(pi, monkeypatch, five_minute):
     process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    original = LEGACY.replace("90", "60")
+    if not five_minute:
+        original = original.replace("max-load-5 = 16\n", "")
+    conf.write_text(original)
+    conf.chmod(0o644)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: False)
-    assert watchdog.check(pi, setup=True) is False
-    assert "Could not disable watchdog.service" in capsys.readouterr().out
+    for _ in range(2):
+        assert watchdog.check(pi, setup=True)
+        assert conf.read_text() == original.replace("watchdog-", "# watchdog-")
+
+
+@pytest.mark.parametrize("config", [
+    LEGACY.replace("90", "45"),
+    LEGACY.replace("90", "15").replace("max-load-5 = 16", "min-memory = 50000"),
+    LEGACY.replace("max-load-5 = 16\n", ""),
+    LEGACY.replace("90", "60") + "min-memory = 50000\n",
+])
+def test_partial_matches_require_manual_migration(pi, config):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(config)
+    conf.chmod(0o644)
+    assert not watchdog.check(pi, setup=True)
+    assert conf.read_text() == config
 
 
 def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):
@@ -326,18 +368,6 @@ def test_daemon_owner_fails_setup(pi, capsys):
     (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
     assert watchdog.check(pi, setup=True) is False
     assert "daemon owns" in capsys.readouterr().out
-
-
-def test_setup_disables_watchdog_service_without_stopping_it(monkeypatch):
-    calls = []
-
-    def runner(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(watchdog.subprocess, "run", runner)
-    assert watchdog.retire_watchdog_daemon()
-    assert calls == [["systemctl", "disable", "watchdog.service"]]
 
 
 @pytest.mark.parametrize("change", ["owner", "inactive", "timeout", "config"])
@@ -459,7 +489,6 @@ from scripts import hardware_watchdog
 hardware_watchdog.descriptor_number = lambda fd: "240:0"
 hardware_watchdog.runtime_minute_configured = lambda: True
 hardware_watchdog.watchdog_service_enabled = lambda runner=None: False
-hardware_watchdog.retire_watchdog_daemon = lambda runner=None: False
 replace = os.replace
 def interrupt(source, target):
     if sys.argv[2] == "True":
@@ -521,7 +550,6 @@ def test_is_enabled_timeout_fails_closed():
         raise subprocess.TimeoutExpired(cmd, 10)
 
     assert watchdog.watchdog_service_enabled(runner) is not True
-    assert watchdog.retire_device_less_watchdog(runner) is False
 
 
 def test_enabled_runtime_counts_as_enabled():
@@ -529,23 +557,6 @@ def test_enabled_runtime_counts_as_enabled():
         return subprocess.CompletedProcess(cmd, 0, "enabled-runtime\n", "")
 
     assert watchdog.watchdog_service_enabled(runner) is True
-
-
-def test_retire_device_less_passes_runner_through(monkeypatch):
-    seen = []
-
-    def runner(cmd, **kwargs):
-        seen.append(list(cmd))
-        if cmd[:2] == ["systemctl", "is-enabled"]:
-            return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", watchdog.retire_watchdog_daemon)
-    observed = (1, "systemd", 60, None)
-    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: True)
-    monkeypatch.setattr(watchdog, "observe", lambda root: observed)
-    assert watchdog.retire_device_less_watchdog(runner, root=REPO, observed=observed) is True
-    assert ["systemctl", "disable", "watchdog.service"] in seen
 
 
 def test_busy_migration_lock_preserves_original(pi):
@@ -584,7 +595,7 @@ def test_owner_change_during_last_scan_cancels_write(pi, monkeypatch, change):
         text = read(path, *args, **kwargs)
         if path == pi / "proc/1/comm":
             calls += 1
-            if calls == 2:
+            if calls == 3:
                 if change == "fd":
                     (pi / "proc/1/fd/9").unlink()
                 else:
@@ -595,7 +606,7 @@ def test_owner_change_during_last_scan_cancels_write(pi, monkeypatch, change):
     monkeypatch.setattr(Path, "read_text", change_after_read)
     with pytest.raises(OSError, match="changed"):
         watchdog.check(pi, setup=True)
-    assert calls == 2
+    assert calls == 3
     assert conf.read_text() == LEGACY
 
 
@@ -612,11 +623,11 @@ def test_setup_preserves_unrelated_recovery_files(pi):
     (1, "disabled", True), (1, "masked", True), (4, "not-found", True),
     (1, "enabled", False), (0, "disabled", False),
 ])
-def test_retirement_requires_confirmed_state(rc, output, ok):
+def test_service_query_recognizes_disabled_state(rc, output, ok):
     def query(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, rc, output, "")
 
-    assert watchdog.retire_device_less_watchdog(query) is ok
+    assert (watchdog.watchdog_service_enabled(query) is False) is ok
 
 
 def test_setup_rejects_wrong_runtime_even_when_hardware_is_clamped(pi, monkeypatch):
@@ -675,13 +686,12 @@ def test_setup_only_announces_success_with_a_verified_owner(tmp_path, status):
 
 
 @pytest.mark.parametrize("reason", ["custom", "locked", "owner", "runtime"])
-def test_retirement_requires_valid_config_and_fresh_ownership(pi, monkeypatch, reason):
+def test_migration_requires_valid_config_and_fresh_ownership(pi, monkeypatch, reason):
     process(pi, 1, "systemd", "/dev/watchdog0")
     config = pi / "etc/watchdog.conf"
     original = "watchdog-device = /dev/watchdog\n" if reason == "custom" else LEGACY
     config.write_text(original)
     config.chmod(0o600)
-    retired = []
 
     def enabled(runner=None):
         if reason == "owner":
@@ -691,7 +701,6 @@ def test_retirement_requires_valid_config_and_fresh_ownership(pi, monkeypatch, r
         return True
 
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", enabled)
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
     if reason == "locked":
         directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -702,18 +711,4 @@ def test_retirement_requires_valid_config_and_fresh_ownership(pi, monkeypatch, r
             os.close(directory)
     else:
         assert not watchdog.check(pi, setup=True)
-    assert not retired
     assert config.read_text() == original
-
-
-@pytest.mark.parametrize("config", ["max-load-15 = 8\n", MIGRATED + "ping = example.invalid\n"])
-def test_enabled_custom_monitoring_is_never_disabled(pi, monkeypatch, config):
-    process(pi, 1, "systemd", "/dev/watchdog0")
-    conf = pi / "etc/watchdog.conf"
-    conf.write_text(config)
-    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: True)
-    retired = []
-    monkeypatch.setattr(watchdog, "retire_watchdog_daemon", lambda runner=None: retired.append(True) or True)
-    assert not watchdog.check(pi, setup=True)
-    assert not retired
-    assert conf.read_text() == config

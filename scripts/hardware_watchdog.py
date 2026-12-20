@@ -12,14 +12,17 @@ MIGRATION_TEMP = ".teslausb-watchdog-migration.tmp"
 RUNTIME_DROPIN = "etc/systemd/system.conf.d/teslausb-watchdog.conf"
 RUNTIME_DROPIN_TEXT = "[Manager]\nRuntimeWatchdogSec=60s\n"
 
-LEGACY_SETTINGS = [
-    "watchdog-device = /dev/watchdog",
-    "watchdog-timeout = 90",
-    "max-load-1 = 24",
-    "max-load-5 = 16",
-    "realtime = yes",
-    "priority = 1",
-]
+DEVICE = "watchdog-device = /dev/watchdog"
+LOAD = "max-load-1 = 24"
+SUSTAINED = "max-load-5 = 16"
+PRIORITY = ("realtime = yes", "priority = 1")
+# Exact active settings shipped by setup_usb.sh. Older memory and repair
+# policies need manual review because they can trigger a reboot loop.
+LEGACY_SETTINGS = {
+    (DEVICE, "watchdog-timeout = 60", LOAD, *PRIORITY),
+    (DEVICE, "watchdog-timeout = 60", LOAD, SUSTAINED, *PRIORITY),
+    (DEVICE, "watchdog-timeout = 90", LOAD, SUSTAINED, *PRIORITY),
+}
 
 
 def path_only(fdinfo):
@@ -181,39 +184,6 @@ def watchdog_service_enabled(runner=None):
     return None
 
 
-def retire_device_less_watchdog(runner=None, *, root=None, observed=None):
-    """Disable watchdog.service when it does not hold the device."""
-    enabled = watchdog_service_enabled(runner)
-    if enabled is None:
-        print("ERROR: Could not check whether watchdog.service is enabled.")
-        return False
-    if not enabled:
-        return True
-    if (root is None or observed is None or not runtime_minute_configured()
-            or observe(root) != observed):
-        print("ERROR: Cannot confirm PID 1 ownership before disabling watchdog.service.")
-        return False
-    if retire_watchdog_daemon(runner):
-        print("Disabled device-less watchdog.service. Its load checks will not run after reboot.")
-        return True
-    print("ERROR: Could not disable watchdog.service.")
-    return False
-
-
-def retire_watchdog_daemon(runner=None):
-    """Disable the legacy daemon without stopping a working owner."""
-    runner = subprocess.run if runner is None else runner
-    try:
-        result = runner(
-            ["systemctl", "disable", "watchdog.service"],
-            capture_output=True, text=True, check=False, timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"Could not disable watchdog.service: {error}")
-        return False
-    return result.returncode == 0
-
-
 def configure_runtime_watchdog(root):
     device = root / "sys/class/watchdog/watchdog0"
     if not device.is_dir() or not _recognized_or_unreadable(device):
@@ -260,12 +230,6 @@ def check_claim(root, setup, observed):
     config = root / "etc/watchdog.conf"
     directory = None
 
-    def preserve_custom_service():
-        if not setup or watchdog_service_enabled() is False:
-            return True
-        print("WARNING: Custom watchdog configuration. Verify the service manually.")
-        return False
-
     try:
         if setup:
             directory = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -283,46 +247,44 @@ def check_claim(root, setup, observed):
                     raise OSError("unexpected watchdog migration file")
                 pending.unlink()
                 os.fsync(directory)
+            enabled = watchdog_service_enabled()
+            if enabled is None:
+                print("ERROR: Cannot confirm watchdog.service state. Configuration unchanged.")
+                return False
+            if not runtime_minute_configured() or observe(root) != observed:
+                print("ERROR: Cannot confirm PID 1 ownership after checking watchdog.service.")
+                return False
+
         try:
             info = config.lstat()
         except FileNotFoundError:
-            return not setup or retire_device_less_watchdog(root=root, observed=observed)
+            if setup and enabled:
+                print("WARNING: No /etc/watchdog.conf. Verify the enabled service's configuration manually.")
+            return True
         if not stat.S_ISREG(info.st_mode):
             print("WARNING: Unexpected watchdog.conf file type.")
             return False
         original = config.read_bytes().decode("utf-8")
-        settings = [
+        settings = tuple(
             line.strip() for line in original.splitlines()
             if line.strip() and not line.lstrip().startswith("#")
-        ]
+        )
         claimed = any(line.startswith("watchdog-device") for line in settings)
         if claimed:
             print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
-        if not (
-            setup and original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
-            and info.st_nlink == 1
-            and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
-            and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
-        ):
-            return not claimed and preserve_custom_service()
+        if not setup:
+            return not claimed
 
-        if claimed and settings != LEGACY_SETTINGS:
-            print("Configuration unchanged. Review watchdog.conf and the service journal.")
-            return False
-        if not claimed:
-            disabled = {line[2:].strip() for line in original.splitlines() if line.startswith("# ")}
-            if settings != LEGACY_SETTINGS[2:] or not disabled.issuperset(LEGACY_SETTINGS[:2]):
-                return preserve_custom_service()
-
-        enabled = watchdog_service_enabled()
-        if enabled is None:
-            print("ERROR: Cannot confirm watchdog.service state. Configuration unchanged.")
-            return False
-        if not runtime_minute_configured() or (enabled and observe(root) != observed):
-            print("ERROR: Cannot confirm PID 1 ownership before migrating watchdog.conf.")
-            return False
         if claimed:
-            replace_claim(config, original, info, root, observed)
+            if not (
+                original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+                and settings in LEGACY_SETTINGS and info.st_nlink == 1
+                and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+                and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+            ):
+                print("Configuration unchanged. Review watchdog.conf and the service journal.")
+                return False
+            replace_claim(config, original, info, root, observed, settings[:2])
         else:
             verify_config(config, info, original)
         # Repeat this barrier if the last run stopped after the rename.
@@ -330,7 +292,7 @@ def check_claim(root, setup, observed):
         if claimed:
             print("Commented out the legacy device and timeout.")
         if enabled:
-            print("watchdog.service remains enabled for load checks. Verify the checks and PID 1 ownership after reboot.")
+            print("WARNING: watchdog.service remains enabled. Verify its load checks and PID 1 ownership after reboot.")
         else:
             print("watchdog.service is not enabled. Verify PID 1 ownership after reboot.")
         return True
@@ -349,9 +311,9 @@ def verify_config(config, info, original):
         raise OSError("watchdog.conf changed during setup")
 
 
-def replace_claim(config, original, info, root, observed):
+def replace_claim(config, original, info, root, observed, claim):
     updated = "".join(
-        "# " + line if line.strip() in LEGACY_SETTINGS[:2] else line
+        "# " + line if line.strip() in claim else line
         for line in original.splitlines(keepends=True)
     )
     pending = config.with_name(MIGRATION_TEMP)
