@@ -161,6 +161,9 @@ if [ "${1:-}" = "--boot" ]; then
     activate_usb_stability --keep-live
     exit 0
   fi
+  if [ "$HAD_GADGET" -eq 1 ]; then
+    deactivate_usb_stability || exit 1
+  fi
   echo "Boot mode: skipping Samba/unmount/loop cleanup (nothing mounted yet)"
   log_timing "Boot mode — skipping cleanup"
 fi
@@ -307,6 +310,8 @@ sync
 # gadget exists yet. Skip them unless we're not in boot mode OR an unexpected
 # leftover gadget is actually present (~700ms saved per boot).
 if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
+  # A gadget can also appear after the initial boot check.
+  deactivate_usb_stability || exit 1
   # Stop conflicting rpi-usb-gadget service if running (Pi OS Bookworm+ default)
   # This service claims the UDC for a USB Ethernet gadget, blocking our mass-storage gadget
   for svc in rpi-usb-gadget.service usb-gadget.service; do

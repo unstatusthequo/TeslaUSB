@@ -521,3 +521,20 @@ esac""")
     trace, message = present(rc=1)
     assert "Leaving the gadget unchanged" in message
     assert not trace
+
+
+def test_boot_retry_without_confirmed_flag_preserves_other_gadgets(present, tmp_path):
+    gadget = tmp_path / "sys/kernel/config/usb_gadget/teslausb"
+    gadget.mkdir(parents=True)
+    (gadget / "UDC").touch()
+    command(tmp_path / "id", "echo 1000")
+    command(tmp_path / "lsmod", "echo g_mass_storage")
+    command(tmp_path / "sudo", """
+case "$*" in
+    *safe_mode.py*) echo "${!#}" >> "$TRACE"; exit 1 ;;
+    systemctl*stop*|rmmod*|tee*|rm*) echo "$*" >> "$TRACE" ;;
+    nsenter*) exit 1 ;;
+esac""")
+    trace, message = present("--boot", rc=1)
+    assert "Leaving the gadget unchanged" in message
+    assert trace == ["--poison", "boot retry deactivate rc=1", "confirm-poison"]

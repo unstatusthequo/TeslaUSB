@@ -4,7 +4,7 @@
 
 ### Hardware watchdog
 
-- Boot retries count Python startup against the timer deadline and skip activation after a confirmed failure. Activation reserves time to revoke credit and stop a stalled timer. A failed state update outside boot retries leaves the pending timer alone.
+- Boot retries check stability before stopping competing gadget services or unloading the legacy module. They count Python startup against the timer deadline and skip activation after a confirmed failure. Activation reserves time to revoke credit and stop a stalled timer. A failed state update outside boot retries leaves the pending timer alone.
 - Boombox uploads request one USB refresh per batch. Chimes, wraps, plates and Boombox report deferred refreshes and unconfirmed boot stability separately from file changes. USB file changes, including Boombox form uploads, report when the gadget reconnects without confirmed stability tracking. Setup warns when an active watchdog has no visible holder.
 - The dashboard warns when the web service cannot verify USB helper permissions at startup. The boot check removes interrupted marker writes from earlier boots without disturbing concurrent writers.
 
