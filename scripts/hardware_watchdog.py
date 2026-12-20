@@ -233,6 +233,7 @@ def check(root, *, setup=False):
 def check_claim(root, setup, observed):
     config = root / "etc/watchdog.conf"
     directory = None
+    enabled = None
 
     try:
         if setup:
@@ -262,8 +263,10 @@ def check_claim(root, setup, observed):
         try:
             info = config.lstat()
         except FileNotFoundError:
-            if setup and enabled:
+            if enabled:
                 print("WARNING: No /etc/watchdog.conf. Verify the enabled service's configuration manually.")
+            elif setup:
+                print("Setup did not configure load checks. PID 1 can keep feeding the watchdog while applications stall.")
             return True
         if not stat.S_ISREG(info.st_mode):
             print("WARNING: Unexpected watchdog.conf file type.")
