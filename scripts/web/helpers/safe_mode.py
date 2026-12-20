@@ -37,7 +37,7 @@ ARM_MARGIN_S = 10
 ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
 REBIND_BUDGET_S = 20
 LOCK_WAIT_S = 3
-# The boot shell allows five seconds including interpreter startup and poison.
+# This budget starts in deactivate. The shell separately limits the whole process to five seconds.
 BOOT_CANCEL_BUDGET_S = 4
 
 
@@ -651,11 +651,11 @@ def cancel_primary_timer(deadline=None):
         deadline,
     )
     cancelled = stopped is not None and _systemctl_done(stopped)
-    if deadline is not None and not cancelled:
-        return False
+    if deadline is not None:
+        # The next activation resets failed units before scheduling a new timer.
+        return cancelled
     reset = _run_timer_command(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
-        deadline,
     )
     if reset is None or reset.returncode != 0:
         detail = "timed out" if reset is None else (reset.stderr or reset.returncode)
@@ -756,9 +756,9 @@ def activate(keep_live=False):
             poison_primary("could not invalidate the USB timer")
         if scheduled:
             print("USB timer scheduling reached the arm cutoff.", file=sys.stderr)
-            cancel_primary_timer()
         else:
             print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
+        cancel_primary_timer()
         return False
 
 

@@ -1073,8 +1073,8 @@ def test_managed_disconnect_inventory():
     writes = {}
     target = re.compile(r'\bUDC\b|udc_file|lun\.0/(ro|file)|\$lun/file')
     write = re.compile(r'\btee\b|>\s*\{udc_file\}|\.write_(text|bytes)\(|>\s*"?\S*/UDC')
-    for directory in ("scripts", "templates"):
-        for path in (root / directory).rglob("*"):
+    for paths in (root.glob("*"), (root / "scripts").rglob("*"), (root / "templates").rglob("*")):
+        for path in paths:
             if path.suffix not in {".py", ".sh", ".service"}:
                 continue
             lines = path.read_text().splitlines()
@@ -1083,12 +1083,19 @@ def test_managed_disconnect_inventory():
                     continue
                 name = str(path.relative_to(root))
                 writes[name] = writes.get(name, 0) + 1
-                if path.suffix == ".sh" and 'echo ""' in line:
+                if name == "cleanup.sh":
+                    assert "/usb_gadget/pi_usb/UDC" in line
+                elif name == "setup_usb.sh":
+                    assert '"$other_gadget/UDC"' in line
+                    assert '  [ "$gadget_name" = "teslausb" ] && continue' in lines[:i]
+                elif path.suffix == ".sh" and 'echo ""' in line:
                     assert "deactivate_usb_stability" in "\n".join(lines[max(0, i - 7):i])
                 if path.name == "partition_mount_service.py":
                     assert 'note_stability(["deactivate", "--unless-pending"])' in "\n".join(lines[:i])
     # Shutdown detaches and flushes first. The session tests check that order.
     assert writes == {
+        "cleanup.sh": 1,
+        "setup_usb.sh": 1,
         "scripts/edit_usb.sh": 3,
         "scripts/present_usb.sh": 5,
         "scripts/web/helpers/session.py": 1,

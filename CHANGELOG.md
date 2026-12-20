@@ -4,7 +4,7 @@
 
 ### Hardware watchdog
 
-- Boot retries reserve time to flag a failed timer stop. Slow cleanup after a successful stop no longer disqualifies the boot. USB file changes report when the gadget reconnects without confirmed stability tracking. Setup warns when an active watchdog has no visible holder.
+- Boot retries defer timer cleanup until activation so a slow reset cannot disqualify a successful stop. If scheduling times out, TeslaUSB revokes credit before stopping the timer. USB file changes, including Boombox form uploads, report when the gadget reconnects without confirmed stability tracking. Setup warns when an active watchdog has no visible holder.
 - The dashboard warns when the web service cannot verify USB helper permissions at startup. The boot check removes interrupted marker writes from earlier boots without disturbing concurrent writers.
 
 - Startup and shutdown now use a separate lock for boot records. Shutdown detaches and flushes USB before cancelling the timer. Recovery counts unresolved boots in a rolling ten-minute window and rejects late or poisoned commits.

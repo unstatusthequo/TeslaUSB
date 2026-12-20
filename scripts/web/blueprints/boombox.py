@@ -21,6 +21,7 @@ from flask import (
 
 from config import IMG_MUSIC_PATH, MUSIC_ENABLED
 from utils import format_file_size, get_base_context
+from services.partition_mount_service import STABILITY_WARNING
 from services.wrap_service import REBIND_WARNING, RECONNECT_NOTE
 from services.boombox_service import (
     BOOMBOX_FOLDER,
@@ -136,7 +137,7 @@ def upload():
 
     if successes:
         message = f"Uploaded {successes} file(s)"
-        for note in (REBIND_WARNING, RECONNECT_NOTE):
+        for note in (REBIND_WARNING, STABILITY_WARNING, RECONNECT_NOTE):
             if any(r["message"].endswith(f"({note})") for r in results if r["success"]):
                 message += f" ({note})"
                 break
