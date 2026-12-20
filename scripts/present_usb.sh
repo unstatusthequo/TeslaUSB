@@ -48,7 +48,7 @@ deactivate_usb_stability() {
   if [ "$DEACTIVATED" -eq 1 ] || [ "$POISONED" -eq 1 ]; then
     return 0
   fi
-  if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "${HAD_GADGET:-0}" -eq 1 ]; then
+  if [ "${BOOT_MODE:-0}" -eq 1 ]; then
     local rc=0
     run_safe_mode deactivate --poison >/dev/null || rc=$?
     if [ "$rc" -eq 0 ]; then

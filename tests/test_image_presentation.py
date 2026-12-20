@@ -216,6 +216,7 @@ def test_mode_switch_excludes_quick_edits_and_presentation(present, tmp_path, mo
         fcntl.flock(fd, fcntl.LOCK_EX)
         trace, _ = present('--boot', rc=75)
         assert not trace
+        monkeypatch.setattr(mounts.os, "geteuid", lambda: 0)
         for operation in (mounts.quick_edit_part2, mounts.quick_edit_part3, mounts.rebind_usb_gadget):
             ok, reason = operation(lambda: pytest.fail("operation ran while switching modes"))
             assert not ok and 'busy' in reason

@@ -312,6 +312,10 @@ def test_non_root_rebind_preserves_generation_and_controller(monkeypatch, tmp_pa
     def helper(cmd):
         return subprocess.CompletedProcess(cmd, 0, "1\n", "")
 
+    def denied(*args):
+        pytest.fail("non-root refresh attempted to open a lock")
+
+    monkeypatch.setattr(os, "open", denied)
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper, euid=1000)
     assert calls == []
     assert not ok
@@ -922,11 +926,12 @@ def test_boot_retry_slow_stop_poisons_before_shell_timeout(run, monkeypatch, tmp
     assert waits and sum(waits) < 5
 
 
-def test_boot_retry_confirms_existing_flag_without_rewriting():
+@pytest.mark.parametrize("had_gadget", [0, 1])
+def test_boot_retry_confirms_existing_flag_without_rewriting(had_gadget):
     script = _present_functions() + """
-BOOT_MODE=1 HAD_GADGET=1
+BOOT_MODE=1 HAD_GADGET=$1
 run_safe_mode() {
-  echo "$1" >&2
+  echo "$*" >&2
   case "$1" in
     deactivate) return 2 ;;
     confirm-poison) return 0 ;;
@@ -935,9 +940,10 @@ run_safe_mode() {
 }
 deactivate_usb_stability
 """
-    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
+    result = subprocess.run(["bash", "-c", script, "retry", str(had_gadget)],
+                            text=True, capture_output=True, timeout=3)
     assert result.returncode == 0
-    assert result.stderr.splitlines()[:2] == ["deactivate", "confirm-poison"]
+    assert result.stderr.splitlines()[:2] == ["deactivate --poison", "confirm-poison"]
     assert "poison" not in result.stderr.splitlines()
 
 
@@ -1020,12 +1026,13 @@ def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp
     ("active", 3), ("activating", 3), ("inactive", 0), ("failed", 0),
     ("", 3), ("deactivating", 3),
 ])
-def test_elapsed_timer_protects_running_callback(run, monkeypatch, service, expected):
+@pytest.mark.parametrize("timer", ["elapsed", "dead", "failed"])
+def test_timer_protects_running_callback(run, monkeypatch, timer, service, expected):
     def query(cmd, deadline=None):
         if cmd[1] != "show":
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[-1].endswith(".timer"):
-            return subprocess.CompletedProcess(cmd, 0, "elapsed", "")
+            return subprocess.CompletedProcess(cmd, 0, timer, "")
         assert cmd[-1] == "teslausb-primary-stable.service"
         assert "--property=ActiveState" in cmd
         return subprocess.CompletedProcess(cmd, 0, service, "")
@@ -1096,7 +1103,7 @@ def test_ordinary_stop_uses_remaining_time_after_startup(run, monkeypatch):
 
 
 def test_elapsed_timer_is_not_waiting(monkeypatch):
-    for status, expected in [("waiting", True), ("dead", False), ("", None)]:
+    for status, expected in [("waiting", True), ("", None)]:
         monkeypatch.setattr(safe, "_run_timer_command",
                             lambda cmd, deadline=None: subprocess.CompletedProcess(cmd, 0, status, ""))
         assert _actual_timer_query() is expected

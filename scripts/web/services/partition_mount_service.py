@@ -1051,11 +1051,15 @@ class RebindNotice(str, Enum):
         return self.value
 
 
-@_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):
-    """Exclude session.finish from the whole disconnect and reconnect."""
     if os.geteuid() != 0:
         return False, "USB refresh requires the installed web service running as root."
+    return _rebind_with_lock(delay_seconds)
+
+
+@_with_gadget_lock
+def _rebind_with_lock(delay_seconds):
+    """Exclude session.finish from the whole disconnect and reconnect."""
     try:
         fd = os.open(SESSION_DIR, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:

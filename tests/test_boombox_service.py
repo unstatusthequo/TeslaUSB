@@ -586,7 +586,8 @@ class TestRebindAfterPresentModeWrites:
 
 
 @pytest.mark.parametrize("ajax", [False, True])
-def test_delete_warns_after_file_is_removed(fake_music_drive, monkeypatch, ajax):
+@pytest.mark.parametrize("upload", [False, True])
+def test_file_change_warns_after_failed_refresh(fake_music_drive, monkeypatch, ajax, upload):
     from flask import Flask
     from blueprints import boombox
     from services import boombox_service, partition_mount_service as mounts
@@ -601,16 +602,21 @@ def test_delete_warns_after_file_is_removed(fake_music_drive, monkeypatch, ajax)
     monkeypatch.setattr(boombox_service, "close_samba_share", lambda part: None)
     monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (False, "failed"))
     target = fake_music_drive["rw_boombox"] / "bell.mp3"
-    target.write_bytes(_build_minimal_mp3_bytes())
-
     client = app.test_client()
-    response = client.post("/boombox/delete/bell.mp3", headers={
-        "X-Requested-With": "XMLHttpRequest"} if ajax else {})
-    assert not target.exists()
+    headers = {"X-Requested-With": "XMLHttpRequest"} if ajax else {}
+    audio = _build_minimal_mp3_bytes()
+    if upload:
+        response = client.post("/boombox/upload", headers=headers, data={
+            "boombox_files": (io.BytesIO(audio), "bell.mp3")})
+        assert target.read_bytes() == audio
+    else:
+        target.write_bytes(audio)
+        response = client.post("/boombox/delete/bell.mp3", headers=headers)
+        assert not target.exists()
     if ajax:
         assert response.status_code == 200
         assert response.json["success"] and response.json["usb_warning"]
-        assert "Check that Dashcam is recording" in response.json["message"]
+        assert "Check that Dashcam is recording" in response.json["usb_notice" if upload else "message"]
     else:
         with client.session_transaction() as session:
             ((category, message),) = session["_flashes"]

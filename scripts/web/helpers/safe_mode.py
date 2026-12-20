@@ -720,21 +720,19 @@ def primary_timer_active(deadline=None):
     state = result.stdout.strip()
     if state in ("waiting", "running"):
         return True
-    if state == "elapsed":
-        # Check the service separately if the timer has already changed state.
+    if state in ("elapsed", "dead", "failed"):
+        # A transient timer can disappear before its callback exits.
         service = _run_timer_command([
             "systemctl", "show", "--property=ActiveState", "--value", f"{PRIMARY_TIMER}.service",
         ], deadline)
         if service is None or service.returncode:
             return None
         active = service.stdout.strip()
-        if active in ("active", "activating"):
+        if active in ("active", "activating", "deactivating"):
             return True
         if active in ("inactive", "failed"):
             return False
         return None
-    if state in ("dead", "failed"):
-        return False
     return None
 
 

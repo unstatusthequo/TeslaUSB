@@ -406,7 +406,7 @@ def test_commit_sync_at_deadline_cannot_resolve_boot(run, monkeypatch, tmp_path)
     assert next_boot(run) == (2, True, 3)
 
 
-def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
+def test_rebind_with_failed_drop_preserves_pending_timer(monkeypatch, tmp_path):
     import subprocess
 
     def helper(cmd):

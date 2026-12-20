@@ -4,8 +4,8 @@
 
 ### Hardware watchdog
 
-- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. Setup stops if it cannot verify ownership or the timeout. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.
-- Upgrades preserve load limits and service enablement. Setup recognizes both 60-second templates and the 90-second template. It preserves custom monitoring and stops on conflicting device claims. It checks ownership before migrating a configuration, starts an enabled monitor if needed and checks again. Setup and cleanup avoid automatic package removal so that existing monitoring stays installed.
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.
+- Upgrades preserve load limits and service enablement. Setup recognizes both 60-second templates and the 90-second template. It preserves custom monitoring and reports conflicting device claims. A temporary check before the first daemon start lets recognized upgrades keep load checks when systemd takes ownership. It checks ownership before migrating a configuration, starts an enabled monitor if needed and checks again. Setup and cleanup avoid automatic package removal so that existing monitoring stays installed.
 - Fresh installations rely on systemd and add no load-triggered reboots. An application can stall while systemd continues feeding the hardware watchdog. Verification on both Bookworm and Trixie remains open.
 
 ### USB startup and recovery

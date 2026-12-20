@@ -1,11 +1,13 @@
 """Inspect the Pi watchdog without opening it. Setup may retire a legacy claim."""
 import argparse
 import fcntl
+import hashlib
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -118,41 +120,48 @@ def _recognized_or_unreadable(device):
     return identity is None or identity == "Broadcom BCM2835 Watchdog timer"
 
 
-def write_runtime_dropin(path):
+def matches(path, content):
+    info = path.lstat()
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022 and path.read_bytes() == content)
+
+
+def install_file(path, content, *, runtime=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".teslausb-watchdog.conf.")
     try:
-        with os.fdopen(fd, "w") as out:
+        with os.fdopen(fd, "wb") as out:
             os.fchmod(out.fileno(), 0o644)
-            out.write(RUNTIME_DROPIN_TEXT)
+            out.write(content)
             out.flush()
             os.fsync(out.fileno())
         try:
             os.link(tmp, path)
         except FileExistsError:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or path.read_bytes() != RUNTIME_DROPIN_TEXT.encode():
-                print("Existing watchdog drop-in differs. Review it before continuing.")
+            if not matches(path, content):
+                print(f"Existing {path.name} differs. Review it before continuing.")
                 return False
-            print("RuntimeWatchdogSec=60s is already staged. Inspect systemd-analyze "
-                  "cat-config systemd/system.conf and journalctl -b _PID=1 --grep=watchdog.")
-            return False
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            if runtime:
+                print("RuntimeWatchdogSec=60s is already staged. Inspect systemd-analyze "
+                      "cat-config systemd/system.conf and journalctl -b _PID=1 --grep=watchdog.")
+                return False
+        for parent in (path.parent, path.parent.parent):
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         return True
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
-def _manager_property(name, *units, runner=None):
+def _manager_property(name, *units, runner=None, timeout=10):
     runner = subprocess.run if runner is None else runner
     try:
         result = runner(
             ["systemctl", "show", f"--property={name}", "--value", *units],
-            capture_output=True, text=True, check=False, timeout=10,
+            capture_output=True, text=True, check=False, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -197,18 +206,16 @@ def watchdog_service_enabled(runner=None):
     return None
 
 
-def configure_runtime_watchdog(root, *, pid1=None):
+def configure_runtime_watchdog(root, *, owner=None):
     device = root / "sys/class/watchdog/watchdog0"
     if not device.is_dir() or not _recognized_or_unreadable(device):
         return False
-    if pid1 is not None:
-        if observe(root) != pid1:
+    if owner is not None:
+        if observe(root) != owner:
             return False
-    else:
-        owners = list(holders(root))
-        if owners and not (len(owners) == 1 and owners[0][1] == "watchdog"):
-            return False
-    if not write_runtime_dropin(root / RUNTIME_DROPIN):
+    elif list(holders(root)):
+        return False
+    if not install_file(root / RUNTIME_DROPIN, RUNTIME_DROPIN_TEXT.encode(), runtime=True):
         return False
     print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
     return True
@@ -230,14 +237,18 @@ def check(root, *, setup=False):
             if runtime != 60:
                 print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
             if setup and runtime is not None and runtime >= 60:
-                configure_runtime_watchdog(root, pid1=observed)
+                configure_runtime_watchdog(root, owner=observed)
             return False
         print("systemd owns the device. Keeping OS settings.")
-        return check_claim(root, setup, observed)
+        if not check_claim(root, setup, observed):
+            return False
+        if setup:
+            remove_handoff(root)
+        return True
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
-        if setup and configure_runtime_watchdog(root):
-            print("Keeping watchdog.service enabled until setup verifies PID 1 after reboot.")
+        if setup and prepare_handoff(root, observed):
+            configure_runtime_watchdog(root, owner=observed)
         return False
     if name == "wd_keepalive":
         print("WARNING: wd_keepalive fallback owns the device. Check daemon failure.")
@@ -263,6 +274,11 @@ def restore_load_checks(root, observed, config, info, expected):
             print(f"ERROR: Cannot start load monitoring. Check watchdog.service: {error}")
             return False
         state = load_service_state()
+    for _ in range(3):
+        if state != "activating":
+            break
+        time.sleep(0.25)
+        state = _manager_property("ActiveState", "watchdog.service", timeout=1)
     verify_config(config, info, expected)
     if state != "active" or runtime_seconds() != 60 or observe(root) != observed:
         print("ERROR: Verify watchdog.service and PID 1 ownership before continuing.")
@@ -270,7 +286,80 @@ def restore_load_checks(root, observed, config, info, expected):
     return True
 
 
-def check_claim(root, setup, observed):
+HANDOFF = Path("etc/systemd/system/watchdog.service.d/teslausb-handoff.conf")
+PRE_START = f"[Service]\nExecStartPre=-/usr/bin/python3 -I -B /{HANDOFF.with_suffix('.py')} --handoff "
+
+
+def trusted_legacy(info, original):
+    return (
+        original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+        and info.st_nlink == 1 and info.st_uid == os.geteuid()
+        and info.st_gid == os.getegid() and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+    )
+
+
+def active_settings(original):
+    return tuple(line.strip() for line in original.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#"))
+
+
+def check_hook_directory(hook):
+    parent = hook.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        raise OSError("unsafe watchdog service directory")
+
+
+def prepare_handoff(root, observed):
+    """Stage before the manager drop-in. Never restart the current hardware owner."""
+    enabled = watchdog_service_enabled()
+    if enabled is not True:
+        return enabled is False
+    config = root / "etc/watchdog.conf"
+    info = config.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    text = config.read_bytes().decode()
+    if not trusted_legacy(info, text) or active_settings(text) not in LEGACY_SETTINGS:
+        print("Review custom watchdog settings before transferring ownership.")
+        return False
+    hook = root / HANDOFF
+    hook.parent.mkdir(exist_ok=True, parents=True)
+    check_hook_directory(hook)
+    if observe(root) != observed:
+        return False
+    verify_config(config, info, text)
+    program = hook.with_suffix(".py")
+    command = PRE_START + hashlib.sha256(text.encode()).hexdigest() + "\n"
+    for path, content in ((hook, command.encode()), (root / RUNTIME_DROPIN, RUNTIME_DROPIN_TEXT.encode())):
+        if os.path.lexists(path) and not matches(path, content):
+            print(f"Existing {path.name} differs. Review it before continuing.")
+            return False
+    return (install_file(program, Path(__file__).read_bytes())
+            and install_file(hook, command.encode()))
+
+
+def handoff(root, digest):
+    """Run before daemon startup. Leave the legacy owner available if PID 1 failed."""
+    observed = observe(root)
+    if not observed or observed[:2] != (1, "systemd") or observed[2] > 60:
+        return False
+    return check_claim(root, True, observed, digest=digest)
+
+
+def remove_handoff(root):
+    hook = root / HANDOFF
+    program = hook.with_suffix(".py")
+    if not hook.exists():
+        return
+    check_hook_directory(hook)
+    if (stat.S_ISREG(hook.lstat().st_mode)
+            and re.fullmatch(re.escape(PRE_START) + r"[0-9a-f]{64}\n", hook.read_text())
+            and program.exists() and matches(program, Path(__file__).read_bytes())):
+        hook.unlink()
+        program.unlink()
+
+
+def check_claim(root, setup, observed, *, digest=None):
     config = root / "etc/watchdog.conf"
     directory = None
     enabled = None
@@ -303,6 +392,8 @@ def check_claim(root, setup, observed):
         try:
             info = config.lstat()
         except FileNotFoundError:
+            if digest is not None:
+                return False
             if enabled:
                 print("WARNING: No /etc/watchdog.conf. Verify the enabled service's configuration manually.")
             elif setup:
@@ -312,21 +403,16 @@ def check_claim(root, setup, observed):
             print("WARNING: Unexpected watchdog.conf file type.")
             return False
         original = config.read_bytes().decode("utf-8")
-        settings = tuple(
-            line.strip() for line in original.splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        )
+        if digest is not None and (not enabled or hashlib.sha256(original.encode()).hexdigest() != digest):
+            return False
+        settings = active_settings(original)
         claimed = any(line.startswith("watchdog-device") for line in settings)
         if claimed:
             print("WARNING: watchdog0 is busy. Check the daemon device request in watchdog.conf.")
         if not setup:
             return not claimed
 
-        trusted = (
-            original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
-            and info.st_nlink == 1 and info.st_uid == os.geteuid()
-            and info.st_gid == os.getegid() and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
-        )
+        trusted = trusted_legacy(info, original)
         if claimed:
             if not trusted or settings not in LEGACY_SETTINGS:
                 print("Configuration unchanged. Review watchdog.conf and the service journal.")
@@ -339,6 +425,8 @@ def check_claim(root, setup, observed):
         os.fsync(directory)
         if claimed:
             print("Commented out the legacy device and timeout.")
+        if digest is not None:
+            return claimed
         if enabled:
             lines = set(original.splitlines())
             migrated = trusted and any(
@@ -393,8 +481,10 @@ def replace_claim(config, original, info, root, observed, claim):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--setup", action="store_true", help="migrate TeslaUSB's old daemon config")
+    parser.add_argument("--handoff", help=argparse.SUPPRESS)
+    args = parser.parse_args()
     try:
-        ok = check(Path("/"), setup=parser.parse_args().setup)
+        ok = handoff(Path("/"), args.handoff) if args.handoff else check(Path("/"), setup=args.setup)
     except (OSError, ValueError) as error:
         print(f"WARNING: Watchdog check incomplete: {error}")
         ok = False

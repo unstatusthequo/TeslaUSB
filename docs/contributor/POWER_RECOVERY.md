@@ -8,7 +8,7 @@ devices disconnected. From the repository root, run the following in Bash.
 
 ```bash
 python -m pytest -q -rs --tb=short \
-  tests/test_{safe_mode,safe_mode_b1,safe_mode_durability,safe_mode_c1,safe_mode_activate,safe_mode_writable,session,image_presentation,web_fsck,repair_copy}.py \
+  tests/test_{safe_mode,safe_mode_b1,safe_mode_durability,safe_mode_c1,safe_mode_activate,safe_mode_writable,usb_notices,session,image_presentation,web_fsck,repair_copy}.py \
   tests/test_{hardware_watchdog,session_recovery,archive_watchdog,archive_worker,archive_worker_staging}.py \
   tests/test_{archive_mount_reconciliation,reclaim_stationary_recent_clips,prune_destination}.py \
   tests/test_{archive_versions,archive_opaque,archive_opaque_store,pipeline_queue_dualwrite}.py \

@@ -16,4 +16,5 @@ python3 -m pytest -vv --tb=short \
   tests/test_license_plate_service.py \
   tests/test_license_plates_blueprint.py \
   tests/test_wrap_service.py \
+  tests/test_usb_notices.py \
   tests/test_hardware_watchdog.py

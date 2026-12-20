@@ -123,6 +123,105 @@ def test_setup_with_no_owner_configures_or_fails(pi, capsys):
     assert "WARNING: Check hardware watchdog ownership" not in setup
 
 
+@pytest.mark.parametrize("settles", [True, False])
+def test_load_monitor_starting_during_setup(pi, monkeypatch, settles):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "etc/watchdog.conf").write_text(MIGRATED)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: True)
+    states = iter(["activating", "active"] if settles else ["activating"] * 20)
+    monkeypatch.setattr(watchdog, "load_service_state", load_service_state)
+    monkeypatch.setattr(watchdog, "_manager_property", lambda *args, **kw: next(states))
+    assert watchdog.check(pi, setup=True) is settles
+
+
+@pytest.mark.parametrize("change", ["none", "config", "timeout", "no-owner", "daemon", "missing", "disabled"])
+def test_first_daemon_start_after_upgrade(pi, monkeypatch, change):
+    import shlex
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: True)
+    monkeypatch.setattr(watchdog, "load_service_state", lambda: pytest.fail("recursive service query"))
+    hook = pi / "etc/systemd/system/watchdog.service.d/teslausb-handoff.conf"
+    for _ in range(2):
+        assert not watchdog.check(pi, setup=True)
+        assert conf.read_text() == LEGACY
+        assert hook.is_file()
+        assert (pi / watchdog.RUNTIME_DROPIN).is_file()
+    command = shlex.split(hook.read_text().split("ExecStartPre=-")[1])
+    assert command[:3] == ["/usr/bin/python3", "-I", "-B"]
+    program = pi / command[3].lstrip("/")
+    assert program.read_bytes() == Path(watchdog.__file__).read_bytes()
+    assert command[4] == "--handoff"
+    if change != "daemon":
+        (pi / "proc/10/fd/9").unlink()
+        if change != "no-owner":
+            process(pi, 1, "systemd", "/dev/watchdog0")
+    if change == "config":
+        conf.write_text(LEGACY + "# operator edit\n")
+    if change == "timeout":
+        monkeypatch.setattr(watchdog, "runtime_seconds", lambda: 0)
+    if change == "disabled":
+        monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: False)
+    if change == "missing":
+        conf.unlink()
+        assert not watchdog.handoff(pi, command[5])
+        return
+    before = conf.read_text()
+    assert watchdog.handoff(pi, command[5]) is (change == "none")
+    if change != "none":
+        assert conf.read_text() == before
+        return
+    assert conf.read_text() == MIGRATED
+    monkeypatch.setattr(watchdog, "load_service_state", lambda: "active")
+    assert watchdog.check(pi, setup=True)
+    assert not hook.exists() and not program.exists()
+
+
+@pytest.mark.parametrize("fail_at", ["teslausb-handoff.conf", "teslausb-watchdog.conf"])
+def test_interrupted_handoff_can_resume(pi, monkeypatch, fail_at):
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: True)
+    link = os.link
+
+    def interrupt(src, dst):
+        if dst.name == fail_at:
+            raise OSError(errno.ENOSPC, "full")
+        link(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", interrupt)
+        with pytest.raises(OSError, match="full"):
+            watchdog.check(pi, setup=True)
+    assert not (pi / watchdog.RUNTIME_DROPIN).exists()
+    assert not watchdog.check(pi, setup=True)
+    assert (pi / watchdog.HANDOFF).is_file() and (pi / watchdog.RUNTIME_DROPIN).is_file()
+    assert conf.read_text() == LEGACY
+
+
+@pytest.mark.parametrize("case", ["custom", "unknown", "collision"])
+def test_handoff_never_overrides_operator_policy(pi, monkeypatch, case):
+    process(pi, 10, "watchdog", "/dev/watchdog")
+    conf = pi / "etc/watchdog.conf"
+    original = LEGACY + ("max-load-15 = 8\n" if case == "custom" else "")
+    conf.write_text(original)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: None if case == "unknown" else True)
+    hook = pi / "etc/systemd/system/watchdog.service.d/teslausb-handoff.conf"
+    if case == "collision":
+        hook.parent.mkdir(parents=True)
+        hook.write_text("# custom")
+    assert not watchdog.check(pi, setup=True)
+    assert conf.read_text() == original
+    assert not (pi / watchdog.RUNTIME_DROPIN).exists()
+    if case == "collision":
+        assert hook.read_text() == "# custom"
+        assert not hook.with_suffix(".py").exists()
+    else:
+        assert not hook.exists()
+
+
 def test_daemon_owned_upgrade_converges_to_pid1(pi, monkeypatch, capsys):
     process(pi, 1, "systemd")
     process(pi, 10, "watchdog", "/dev/watchdog")
