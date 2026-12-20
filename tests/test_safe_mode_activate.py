@@ -62,8 +62,10 @@ def test_failed_drop_and_arm_do_not_credit_the_old_generation(run, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(safe, "_write_state", fail_write)
-        assert run(1, 20, "drop")[0] == 1
-        assert run(1, 30, "arm")[0] == 1
+        run.prepare(1, 20)
+        assert not safe.drop()
+        run.prepare(1, 30)
+        assert safe.arm() is None
     assert safe._write_state is real_write
     assert run(1, 125, f"stable {generation}") == (1, False)
 
@@ -856,11 +858,12 @@ deactivate_usb_stability
     assert result.stdout.splitlines() == ["5", "5", "5"]
 
 
-def test_installed_web_service_runs_as_root():
+@pytest.mark.parametrize("name", ["gadget_web", "teslausb-deferred-tasks"])
+def test_installed_refresh_service_runs_as_root(name):
     from configparser import ConfigParser
 
     unit = ConfigParser()
-    unit.read(REPO / "templates/gadget_web.service")
+    unit.read(REPO / f"templates/{name}.service")
     assert unit["Service"]["User"] == "root"
 
 

@@ -13,7 +13,8 @@ from pathlib import Path
 
 MIGRATION_TEMP = ".teslausb-watchdog-migration.tmp"
 RUNTIME_DROPIN = "etc/systemd/system.conf.d/teslausb-watchdog.conf"
-RUNTIME_DROPIN_TEXT = "[Manager]\nRuntimeWatchdogSec=60s\n"
+REQUIRED_RUNTIME_S = 60
+RUNTIME_DROPIN_TEXT = f"[Manager]\nRuntimeWatchdogSec={REQUIRED_RUNTIME_S}s\n"
 
 DEVICE = "watchdog-device = /dev/watchdog"
 LOAD = "max-load-1 = 24"
@@ -231,12 +232,12 @@ def check(root, *, setup=False):
     print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")
     if (pid, name) == (1, "systemd"):
         runtime = runtime_seconds()
-        if timeout > 60 or runtime != 60:
-            if timeout > 60:
+        if timeout > REQUIRED_RUNTIME_S or runtime != REQUIRED_RUNTIME_S:
+            if timeout > REQUIRED_RUNTIME_S:
                 print("ERROR: Observed watchdog timeout is above 60 s.")
-            if runtime != 60:
+            if runtime != REQUIRED_RUNTIME_S:
                 print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
-            if setup and runtime is not None and runtime >= 60:
+            if setup and runtime is not None and runtime >= REQUIRED_RUNTIME_S:
                 configure_runtime_watchdog(root, owner=observed)
             return False
         print("systemd owns the device. Keeping OS settings.")
@@ -262,7 +263,8 @@ def load_service_state():
 def restore_load_checks(root, observed, config, info, expected):
     state = load_service_state()
     if state in ("failed", "inactive"):
-        if watchdog_service_enabled() is not True or runtime_seconds() != 60 or observe(root) != observed:
+        if (watchdog_service_enabled() is not True
+                or runtime_seconds() != REQUIRED_RUNTIME_S or observe(root) != observed):
             print("ERROR: Watchdog state changed. No service started.")
             return False
         verify_config(config, info, expected)
@@ -278,7 +280,7 @@ def restore_load_checks(root, observed, config, info, expected):
         time.sleep(0.25)
         state = _manager_property("ActiveState", "watchdog.service", timeout=1)
     verify_config(config, info, expected)
-    if state != "active" or runtime_seconds() != 60 or observe(root) != observed:
+    if state != "active" or runtime_seconds() != REQUIRED_RUNTIME_S or observe(root) != observed:
         print("ERROR: Verify watchdog.service and PID 1 ownership before continuing.")
         return False
     return True
@@ -307,6 +309,10 @@ def check_hook_directory(hook):
         raise OSError("unsafe watchdog service directory")
 
 
+def helper_header(source):
+    return f"# TeslaUSB helper SHA256 {hashlib.sha256(source).hexdigest()}\n"
+
+
 def prepare_handoff(root, observed):
     """Stage before the manager drop-in. Never restart the current hardware owner."""
     enabled = watchdog_service_enabled()
@@ -327,32 +333,52 @@ def prepare_handoff(root, observed):
         return False
     verify_config(config, info, text)
     program = hook.with_suffix(".py")
-    command = PRE_START + hashlib.sha256(text.encode()).hexdigest() + "\n"
+    source = Path(__file__).read_bytes()
+    command = helper_header(source) + PRE_START + hashlib.sha256(text.encode()).hexdigest() + "\n"
     for path, content in ((hook, command.encode()), (root / RUNTIME_DROPIN, RUNTIME_DROPIN_TEXT.encode())):
         if os.path.lexists(path) and not matches(path, content):
             print(f"Existing {path.name} differs. Review it before continuing.")
             return False
-    return (install_file(program, Path(__file__).read_bytes())
+    return (install_file(program, source)
             and install_file(hook, command.encode()))
 
 
 def handoff(root, digest):
     """Run before daemon startup. Leave the legacy owner available if PID 1 failed."""
     observed = observe(root)
-    if not observed or observed[:2] != (1, "systemd") or observed[2] > 60:
+    if not observed or observed[:2] != (1, "systemd") or observed[2] > REQUIRED_RUNTIME_S:
         return False
     return check_claim(root, True, observed, digest=digest)
+
+
+def matching_handoff(hook, program):
+    if (not stat.S_ISREG(hook.lstat().st_mode) or not program.exists()
+            or not stat.S_ISREG(program.lstat().st_mode)):
+        return False
+    text = hook.read_bytes()
+    source = program.read_bytes()
+    if not matches(hook, text) or not matches(program, source):
+        return False
+    header = helper_header(source).encode()
+    if text.startswith(header):
+        text = text[len(header):]
+    elif source != Path(__file__).read_bytes():
+        return False
+    return re.fullmatch(re.escape(PRE_START.encode()) + rb"[0-9a-f]{64}\n", text) is not None
 
 
 def remove_handoff(root):
     hook = root / HANDOFF
     program = hook.with_suffix(".py")
-    if not os.path.lexists(hook):
+    has_hook = os.path.lexists(hook)
+    if not has_hook and not os.path.lexists(program):
         return True
     check_hook_directory(hook)
-    if (stat.S_ISREG(hook.lstat().st_mode)
-            and re.fullmatch(re.escape(PRE_START) + r"[0-9a-f]{64}\n", hook.read_text())
-            and program.exists() and matches(program, Path(__file__).read_bytes())):
+    if not has_hook:
+        if matches(program, Path(__file__).read_bytes()):
+            program.unlink()
+        return True
+    if matching_handoff(hook, program):
         hook.unlink()
         program.unlink()
         return True
@@ -386,7 +412,7 @@ def check_claim(root, setup, observed, *, digest=None):
             if enabled is None:
                 print("ERROR: Cannot confirm watchdog.service state. Configuration unchanged.")
                 return False
-            if runtime_seconds() != 60 or observe(root) != observed:
+            if runtime_seconds() != REQUIRED_RUNTIME_S or observe(root) != observed:
                 print("ERROR: Cannot confirm PID 1 ownership after checking watchdog.service.")
                 return False
 

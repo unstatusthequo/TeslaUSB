@@ -381,7 +381,8 @@ def test_commit_refuses_when_sync_crosses_150(run, monkeypatch):
     assert run(1, 140, f"commit {activation}") == (1, False)
 
 
-def test_commit_sync_at_deadline_cannot_resolve_boot(run, monkeypatch, tmp_path):
+@pytest.mark.parametrize("state_failure", [False, True])
+def test_commit_sync_at_deadline_cannot_resolve_boot(run, monkeypatch, tmp_path, state_failure):
     assert run(1, 0) == run(2, 60) == (0, False)
     activation = run.arm(2, 100)
     assert run(2, 200, f"stable {activation}") == (0, False)
@@ -399,10 +400,48 @@ def test_commit_sync_at_deadline_cannot_resolve_boot(run, monkeypatch, tmp_path)
             safe._boot_seconds = lambda: 150.0
 
     with monkeypatch.context() as patch:
+        if state_failure:
+            def fail_revoke(state):
+                raise OSError("state storage unavailable")
+            patch.setattr(safe, "_write_state", fail_revoke)
         patch.setattr(os, "fsync", late_commit_sync)
         assert run(2, 200, f"commit {activation}")[0] != 0
     assert crossed
     assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+@pytest.mark.parametrize("fault", ["deadline", "read-only", "directory-sync"])
+def test_failed_marker_removal_cannot_resolve_boot(run, monkeypatch, tmp_path, fault):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    generation = run.arm(2, 100)
+    assert run(2, 200, f"stable {generation}") == (0, False)
+    marker = tmp_path / "boot_commit"
+    sync, unlink = os.fsync, os.unlink
+    injected = []
+
+    def fail_after_rename(fd):
+        sync(fd)
+        if not injected and marker.exists() and stat.S_ISDIR(os.fstat(fd).st_mode):
+            injected.append(fault)
+            if fault == "deadline":
+                safe._boot_seconds = lambda: 150.0
+            elif fault == "read-only":
+                run.usb["camera_ro"].write_text("1")
+            else:
+                raise OSError("marker directory sync failed")
+
+    def refuse_marker(path):
+        if Path(path) == marker:
+            raise OSError("marker unlink failed")
+        unlink(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_after_rename)
+        patch.setattr(os, "unlink", refuse_marker)
+        with pytest.raises(OSError, match="marker unlink failed"):
+            run(2, 200, f"commit {generation}")
+    assert injected == [fault] and marker.exists()
     assert next_boot(run) == (2, True, 3)
 
 

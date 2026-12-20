@@ -134,7 +134,9 @@ def test_load_monitor_starting_during_setup(pi, monkeypatch, settles):
     assert watchdog.check(pi, setup=True) is settles
 
 
-@pytest.mark.parametrize("change", ["none", "config", "timeout", "no-owner", "daemon", "missing", "disabled", "stale"])
+@pytest.mark.parametrize("change", [
+    "none", "config", "timeout", "no-owner", "daemon", "missing", "disabled", "stale", "upgrade", "orphan",
+])
 def test_first_daemon_start_after_upgrade(pi, monkeypatch, change, capsys):
     import shlex
     process(pi, 10, "watchdog", "/dev/watchdog")
@@ -168,13 +170,19 @@ def test_first_daemon_start_after_upgrade(pi, monkeypatch, change, capsys):
         assert not watchdog.handoff(pi, command[5])
         return
     before = conf.read_text()
-    migrated = change in ("none", "stale")
+    migrated = change in ("none", "stale", "upgrade", "orphan")
     assert watchdog.handoff(pi, command[5]) is migrated
     if not migrated:
         assert conf.read_text() == before
         return
     assert conf.read_text() == MIGRATED
     monkeypatch.setattr(watchdog, "load_service_state", lambda: "active")
+    if change == "upgrade":
+        newer = pi / "newer.py"
+        newer.write_text("# newer installer")
+        monkeypatch.setattr(watchdog, "__file__", str(newer))
+    if change == "orphan":
+        hook.unlink()
     if change == "stale":
         program.write_text("# different release")
         assert not watchdog.check(pi, setup=True)
@@ -183,6 +191,26 @@ def test_first_daemon_start_after_upgrade(pi, monkeypatch, change, capsys):
     else:
         assert watchdog.check(pi, setup=True)
         assert not hook.exists() and not program.exists()
+
+
+@pytest.mark.parametrize("case", ["legacy", "wrong-hash", "edited", "symlink", "orphan"])
+def test_handoff_cleanup_preserves_unknown_files(pi, case):
+    hook = pi / watchdog.HANDOFF
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    program = hook.with_suffix(".py")
+    source = Path(watchdog.__file__).read_bytes()
+    if case == "symlink":
+        program.symlink_to(watchdog.__file__)
+    else:
+        program.write_bytes(b"changed" if case == "orphan" else source)
+    if case != "orphan":
+        header = "" if case == "legacy" else watchdog.helper_header(source)
+        if case == "wrong-hash":
+            header = watchdog.helper_header(b"other")
+        hook.write_text(header + watchdog.PRE_START + "a" * 64 + "\n" + ("# edit" if case == "edited" else ""))
+    assert watchdog.remove_handoff(pi) is (case in ("legacy", "orphan"))
+    assert hook.exists() == (case not in ("legacy", "orphan"))
+    assert program.exists() == (case != "legacy")
 
 
 @pytest.mark.parametrize("fail_at", ["teslausb-handoff.conf", "teslausb-watchdog.conf"])

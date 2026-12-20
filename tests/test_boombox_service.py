@@ -507,7 +507,8 @@ class TestRebindAfterPresentModeWrites:
         expected = ("USB refresh failed. Check that Dashcam is recording." if failed
                     else mounts.RebindNotice.UNCONFIRMED.value)
         if ajax:
-            assert response.json["usb_warning"] is failed
+            assert response.json["usb_warning"] is True
+            assert expected in response.json["summary"]
             assert response.status_code == 200 and response.json["uploaded"] == 2
             assert all(expected in r["message"]
                        for r in response.json["results"])
@@ -515,7 +516,7 @@ class TestRebindAfterPresentModeWrites:
         assert response.status_code == 302
         with client.session_transaction() as session:
             assert session["_flashes"] == [
-                ("warning" if failed else "info", f"Uploaded 2 file(s) ({expected})")
+                ("warning", f"Uploaded 2 file(s) ({expected})")
             ]
 
     def test_present_upload_calls_safe_rebind(self, fake_music_drive,

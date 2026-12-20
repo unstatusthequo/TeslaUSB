@@ -42,7 +42,7 @@ def run(tmp_path, monkeypatch):
     usb["camera_ro"] = camera_ro
     usb["camera_file"] = camera_file
 
-    def invoke(boot, seconds, action="check"):
+    def prepare(boot, seconds):
         boot_id.write_text(f"{UUID(int=boot)}\n")
         origins.setdefault(boot, seconds)
         # /run is new each boot. Only /var/lib survives power loss.
@@ -53,24 +53,40 @@ def run(tmp_path, monkeypatch):
         )
         monkeypatch.setattr(safe_mode, "time", clock)
         monkeypatch.setattr(safe_mode, "_boot_seconds", lambda: seconds - origins[boot])
+        return flag
+
+    def invoke(boot, seconds, action="check"):
+        flag = prepare(boot, seconds)
         monkeypatch.setattr(sys, "argv", ["safe_mode.py", *str(action).split()])
         return safe_mode.main(), flag.exists()
 
     def arm(boot, seconds):
         usb["bound"] = True
-        assert invoke(boot, seconds, "arm") == (0, False)
-        return safe_mode._read_state()["activation"]
+        prepare(boot, seconds)
+        generation = safe_mode.arm()
+        assert generation is not None
+        return generation
 
     def drop(boot, seconds):
         usb["bound"] = False
-        assert invoke(boot, seconds, "drop") == (0, False)
+        prepare(boot, seconds)
+        assert safe_mode.drop()
 
+    invoke.prepare = prepare
     invoke.delays = delays
     invoke.arm = arm
     invoke.drop = drop
     invoke.usb = usb
     invoke.origins = origins
     return invoke
+
+
+@pytest.mark.parametrize("verb", ["arm", "drop", "cancel"])
+def test_reject_unscheduled_changes(run, verb, monkeypatch, capsys):
+    monkeypatch.setattr(safe_mode, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    assert run(1, 10, verb) == (1, False)
+    assert "Unknown action" in capsys.readouterr().err
 
 
 def finish_primary(run, boot, seconds, generation):

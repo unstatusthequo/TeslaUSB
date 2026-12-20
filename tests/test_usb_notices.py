@@ -32,7 +32,7 @@ def client(monkeypatch):
 @pytest.mark.parametrize("ok, notice, category", [
     (False, "synthetic error", "warning"),
     (True, mounts.RebindNotice.DEFERRED, "info"),
-    (True, mounts.RebindNotice.UNCONFIRMED, "info"),
+    (True, mounts.RebindNotice.UNCONFIRMED, "warning"),
     (True, "OK", "success"),
 ])
 def test_batch_notice(client, monkeypatch, path, field, ajax, ok, notice, category):
@@ -58,7 +58,7 @@ def test_batch_notice(client, monkeypatch, path, field, ajax, ok, notice, catego
     if ajax:
         assert response.status_code == 200
         assert response.json["success"] and response.json["total_uploaded"] == 2
-        assert response.json["usb_warning"] is (not ok)
+        assert response.json["usb_warning"] is (category == "warning")
         message = response.json["summary"]
     else:
         assert response.status_code == 302
@@ -69,7 +69,7 @@ def test_batch_notice(client, monkeypatch, path, field, ajax, ok, notice, catego
     if not ok:
         assert "Check that Dashcam is recording" in message
         assert "synthetic error" not in message
-    elif category == "info":
+    elif category != "success":
         assert notice.value in message
     else:
         assert "USB" not in message

@@ -11,10 +11,10 @@
 ### USB startup and recovery
 
 - The third consecutive unresolved startup in a rolling ten-minute window enters recovery. On a Pi without a real-time clock, clock rollback can make failures appear closer together.
-- Primary success requires systemd to start the timer before second 45, a writable camera drive for 95 seconds and a matching commit before second 150. Interrupted scheduling or a detected loss of write access invalidates the pending timer. The ten-minute fallback can resolve the streak separately.
+- Primary success requires systemd to start the timer before second 45, a writable camera drive for 95 seconds and a matching commit before second 150. Interrupted scheduling or a detected loss of write access invalidates the pending timer. If a primary check fails during publication, TeslaUSB tries to revoke the record even when it cannot remove the marker. The ten-minute fallback can resolve the streak separately.
 - If a boot retry cannot cancel the old timer, it must confirm a failure flag for this boot before changing USB. The flag blocks both primary and fallback success. Shutdown detaches and flushes USB before attempting cancellation. A damaged revocation record blocks primary success. The fallback can tolerate an unchanged damaged record if the runtime flag check passes. See [USB startup and recovery](docs/ARCHITECTURE.md#usb-startup-and-recovery) for timing, interrupted writes and recovery checks.
 - Rerun setup after upgrading to install the helper permissions for manual USB commands. A non-root web process refuses a refresh before it can cancel the timer or disconnect USB.
-- While a startup check is pending, refreshes from second 25 can wait until the next reconnect. This includes random chime selection. Boombox uploads request one refresh per batch. The dashboard distinguishes saved files from failed or deferred USB refreshes. If a refresh fails, check that Dashcam is recording before driving.
+- While a startup check is pending, refreshes from second 25 can wait until the next reconnect. This includes random chime selection. Boombox uploads request one refresh per batch. The dashboard distinguishes saved files from failed or deferred USB refreshes. A failed refresh or unconfirmed boot stability triggers a warning to check that Dashcam is recording before driving.
 
 ### Private alerts
 

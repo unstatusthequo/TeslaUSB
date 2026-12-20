@@ -201,7 +201,8 @@ class FileChangeMessage(str):
 def file_change_category(message):
     if not isinstance(message, FileChangeMessage) or not message.note:
         return "success"
-    return "warning" if message.note == REBIND_WARNING else "info"
+    from services.partition_mount_service import RebindNotice
+    return "info" if message.note == RebindNotice.DEFERRED.value else "warning"
 
 
 def safe_rebind_usb_gadget(**kwargs):

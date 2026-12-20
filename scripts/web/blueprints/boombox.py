@@ -142,6 +142,7 @@ def upload():
         return jsonify({
             'success': successes > 0,
             'uploaded': successes,
+            'summary': str(message),
             'usb_warning': category == "warning",
             'usb_notice': note,
             'results': results,

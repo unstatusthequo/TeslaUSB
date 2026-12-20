@@ -11,7 +11,8 @@ def test_arm_refuses_read_only_camera_lun(run):
     run.usb["camera_ro"].write_text("1\n")
     assert run(1, 0) == (0, False)
     run.usb["bound"] = True
-    assert run(1, 10, "arm") == (1, False)
+    run.prepare(1, 10)
+    assert safe.arm() is None
     assert safe._read_state()["activation"] == 0
 
 

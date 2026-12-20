@@ -634,6 +634,16 @@ def _publish_commit(state, token):
         return (_check_continuity_locked(state, token["activation"], publishing=True)
                 and _boot_seconds() < PRIMARY_DEADLINE)
 
+    def discard():
+        # A failed unlink must not leave a matching primary record on disk.
+        if token["kind"] == "primary":
+            state["primary_activation"] = None
+            try:
+                _write_state(state)
+            except OSError as error:
+                print(f"Cannot revoke primary record: {error}", file=sys.stderr)
+        _clear_commit()
+
     try:
         if not _write_token(_commit_path(), token, eligible):
             return False
@@ -641,9 +651,9 @@ def _publish_commit(state, token):
             return True
     except OSError:
         # A failed directory sync can leave the rename visible.
-        _clear_commit()
+        discard()
         raise
-    _clear_commit()
+    discard()
     return False
 
 
@@ -861,8 +871,7 @@ def main():
         return 1
     if len(sys.argv) < 2:
         print(
-            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison|confirm-poison]\n"
-            "Test-only: arm, drop, cancel",
+            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison|confirm-poison]",
             file=sys.stderr,
         )
         return 1
@@ -877,19 +886,6 @@ def main():
                   file=sys.stderr)
             return 2  # Exit code 2 = safe mode activated
         return 0  # Normal boot
-
-    if action == "arm":
-        generation = arm()
-        if generation is None:
-            return 1
-        print(generation)
-        return 0
-
-    if action == "drop":
-        return 0 if drop() else 1
-
-    if action == "cancel":
-        return 0 if cancel_primary_timer() else 1
 
     if action == "activate":
         if sys.argv[2:] not in ([], ["--keep-live"]):
