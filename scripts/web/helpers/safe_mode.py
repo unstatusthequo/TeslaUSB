@@ -36,6 +36,7 @@ PRIMARY_DEADLINE = 150
 ARM_MARGIN_S = 10
 ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
 REBIND_BUDGET_S = 20
+DISCONNECT_BUDGET_S = REBIND_BUDGET_S / 2  # Leave half for reconnecting.
 LOCK_WAIT_S = 3
 BOOT_CANCEL_BUDGET_S = 4
 BOOT_CANCEL_CUTOFF_S = 4.5  # Reserve half a second for the flag before timeout 5.
@@ -815,8 +816,12 @@ def deactivate(poison_on_failure=False, unless_pending=False):
     leave the gadget unchanged.
     """
     try:
-        deadline = min(_process_start() + BOOT_CANCEL_CUTOFF_S,
-                       _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
+        start = _process_start()
+        if poison_on_failure:
+            deadline = min(start + BOOT_CANCEL_CUTOFF_S,
+                           _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
+        else:
+            deadline = start + DISCONNECT_BUDGET_S
         with _locked(min(LOCK_WAIT_S, deadline - _clock.monotonic())):
             if unless_pending and _pending_window(deadline):
                 now = _boot_seconds()
