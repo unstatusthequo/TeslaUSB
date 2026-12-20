@@ -330,11 +330,12 @@ def resolve_boombox_file_path(filename: str) -> str:
     return file_path
 
 
-def upload_boombox_file(uploaded_file, filename: str) -> Tuple[bool, str]:
+def upload_boombox_file(uploaded_file, filename: str, *, defer_rebind=False) -> Tuple[bool, str]:
     """Validate and persist a boombox file. Mode-aware.
 
     In present mode uses ``quick_edit_part3`` for a short RW window plus a
-    USB rebind so Tesla notices. In edit mode writes directly to the RW
+    USB rebind. Batch uploads defer the rebind and report its result once.
+    In edit mode writes directly to the RW
     mount. Atomic write (temp-in-same-dir + fsync + ``os.replace``) is
     used in both modes so a crash mid-write can never leave a partial
     file that Tesla then tries to play.
@@ -429,12 +430,7 @@ def upload_boombox_file(uploaded_file, filename: str) -> Tuple[bool, str]:
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-        if success:
-            # Tesla caches the USB filesystem; without this the new
-            # sound doesn't appear in the in-car Boombox menu until
-            # the next natural rebind. Failure of the rebind itself
-            # is non-fatal — the file is on disk and the safe_rebind
-            # helper logs a warning for operators.
+        if success and not defer_rebind:
             note = safe_rebind_usb_gadget()
             if note:
                 msg = f"{msg} ({note})"

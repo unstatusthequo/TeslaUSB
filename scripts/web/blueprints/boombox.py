@@ -21,8 +21,8 @@ from flask import (
 
 from config import IMG_MUSIC_PATH, MUSIC_ENABLED
 from utils import format_file_size, get_base_context
-from services.partition_mount_service import STABILITY_WARNING
-from services.wrap_service import REBIND_WARNING, RECONNECT_NOTE
+from services import mode_service
+from services.wrap_service import safe_rebind_usb_gadget
 from services.boombox_service import (
     BOOMBOX_FOLDER,
     BoomboxServiceError,
@@ -114,7 +114,7 @@ def upload():
             })
             continue
         try:
-            ok, msg = upload_boombox_file(f, f.filename)
+            ok, msg = upload_boombox_file(f, f.filename, defer_rebind=True)
         except BoomboxServiceError as exc:
             ok, msg = False, str(exc)
         except Exception as exc:  # pylint: disable=broad-except
@@ -127,6 +127,14 @@ def upload():
             successes += 1
             accepted += 1
 
+    note = None
+    if successes and mode_service.current_mode() == "present":
+        note = safe_rebind_usb_gadget()
+        if note:
+            for result in results:
+                if result["success"]:
+                    result["message"] += f" ({note})"
+
     if is_ajax:
         status = 200 if successes else 400
         return jsonify({
@@ -137,10 +145,8 @@ def upload():
 
     if successes:
         message = f"Uploaded {successes} file(s)"
-        for note in (REBIND_WARNING, STABILITY_WARNING, RECONNECT_NOTE):
-            if any(r["message"].endswith(f"({note})") for r in results if r["success"]):
-                message += f" ({note})"
-                break
+        if note:
+            message += f" ({note})"
         flash(message, "success")
     failures = [r for r in results if not r['success']]
     for r in failures:

@@ -6,6 +6,7 @@ while in Present mode without disrupting Tesla recording on partition 1.
 """
 
 import fcntl
+from enum import Enum
 from functools import wraps
 import os
 import subprocess
@@ -22,8 +23,6 @@ logger = logging.getLogger(__name__)
 
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
-REBIND_DEFERRED = "deferred"
-STABILITY_WARNING = "USB reconnected. Boot stability tracking was not confirmed. Check that Dashcam is recording."
 SESSION_DIR = "/var/lib/teslausb"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
@@ -1044,6 +1043,11 @@ def quick_edit_part3(operation_callback, timeout=10):
         return False, f"Unexpected error: {str(e)}"
 
 
+class RebindNotice(str, Enum):
+    DEFERRED = "applies on next reconnect"
+    UNCONFIRMED = "USB reconnected. Boot stability tracking was not confirmed. Check that Dashcam is recording."
+
+
 @_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):
     """Exclude session.finish from the whole disconnect and reconnect."""
@@ -1145,7 +1149,7 @@ def _rebind_in_session(delay_seconds):
             logger.warning(
                 "USB rebind deferred; the change applies on next reconnect."
             )
-            return True, REBIND_DEFERRED
+            return True, RebindNotice.DEFERRED
         if deactivated is None or deactivated.returncode != 0:
             return False, "USB stability bookkeeping failed before unbind"
 
@@ -1233,7 +1237,7 @@ def _rebind_in_session(delay_seconds):
                         logger.warning("Music LUN backing verification failed after rebind")
 
                 if activation is None or activation.returncode != 0:
-                    return True, STABILITY_WARNING
+                    return True, RebindNotice.UNCONFIRMED
                 return True, "USB gadget rebound successfully"
             else:
                 logger.error(f"UDC verification failed: expected '{udc_device}', got '{current_udc}'")

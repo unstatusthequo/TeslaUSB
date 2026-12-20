@@ -273,7 +273,7 @@ def test_late_rebind_skips_unbind_during_the_primary_window(monkeypatch, tmp_pat
 
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
-    assert message == mounts.REBIND_DEFERRED
+    assert message == mounts.RebindNotice.DEFERRED
     assert any("--unless-pending" in cmd for cmd in calls)
     assert not any(
         any(isinstance(part, str) and 'echo ""' in part for part in cmd)
@@ -297,7 +297,7 @@ def test_rebind_deferral_starts_at_25s(run, monkeypatch, tmp_path, start, deferr
     )
     if deferred:
         from services import partition_mount_service as mounts
-        assert message == mounts.REBIND_DEFERRED
+        assert message == mounts.RebindNotice.DEFERRED
         assert not unbound
         assert safe._read_state()["activation"] == generation
         assert safe._read_state()["bound"] is True
@@ -335,7 +335,12 @@ def test_early_rebind_still_deactivates(monkeypatch, tmp_path):
 
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
-    assert any("deactivate" in cmd for cmd in calls)
+    teardown = next(i for i, cmd in enumerate(calls) if "deactivate" in cmd)
+    writes = [i for i, cmd in enumerate(calls)
+              if any("echo " in str(arg) and "/UDC" in str(arg) for arg in cmd)]
+    activate = next(i for i, cmd in enumerate(calls) if "activate" in cmd)
+    assert len(writes) == 2
+    assert teardown < writes[0] < writes[1] < activate
 
 
 @pytest.mark.parametrize("timeout", [True, False])
@@ -1067,17 +1072,32 @@ def test_quick_edit_cannot_restore_camera_backing(monkeypatch):
 
 def test_managed_disconnect_inventory():
     """Flag new direct writes for the same continuity checks as existing paths."""
+    import ast
     import re
 
     root = Path(__file__).resolve().parents[1]
     writes = {}
-    target = re.compile(r'\bUDC\b|udc_file|lun\.0/(ro|file)|\$lun/file')
+    target = re.compile(r'\bUDC\b|udc_(file|fd)|lun\.0/(ro|file)|\$lun/file')
     write = re.compile(r'\btee\b|>\s*\{udc_file\}|\.write_(text|bytes)\(|>\s*"?\S*/UDC')
     for paths in (root.glob("*"), (root / "scripts").rglob("*"), (root / "templates").rglob("*")):
         for path in paths:
             if path.suffix not in {".py", ".sh", ".service"}:
                 continue
-            lines = path.read_text().splitlines()
+            source = path.read_text()
+            if not target.search(source):
+                continue
+            lines = source.splitlines()
+            if path.suffix == ".py":
+                tree = ast.parse(source)
+                for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+                    if not target.search(ast.unparse(call)):
+                        continue
+                    name = ast.unparse(call.func)
+                    if name.endswith(".write"):
+                        pytest.fail(f"Check direct gadget write at {path}:{call.lineno}")
+                    if name == "open" or name.endswith(".open"):
+                        assert not re.search(r"""['"]([wax][bt+]*|r[bt]*\+[bt]*)['"]|O_(WRONLY|RDWR)""",
+                                             ast.unparse(call)), (path, call.lineno)
             for i, line in enumerate(lines):
                 if not target.search(line) or not write.search(line):
                     continue
@@ -1091,7 +1111,10 @@ def test_managed_disconnect_inventory():
                 elif path.suffix == ".sh" and 'echo ""' in line:
                     assert "deactivate_usb_stability" in "\n".join(lines[max(0, i - 7):i])
                 if path.name == "partition_mount_service.py":
-                    assert 'note_stability(["deactivate", "--unless-pending"])' in "\n".join(lines[:i])
+                    rebind = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                                  and n.name == "_rebind_in_session")
+                    assert rebind.lineno <= i + 1 <= rebind.end_lineno
+                    assert 'note_stability(["deactivate", "--unless-pending"])' in "\n".join(lines[rebind.lineno:i])
     # Shutdown detaches and flushes first. The session tests check that order.
     assert writes == {
         "cleanup.sh": 1,

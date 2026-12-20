@@ -1011,7 +1011,7 @@ def test_failed_usb_reconnect_is_not_a_deferral(monkeypatch, tmp_path):
     assert any('echo ""' in str(cmd) for cmd in calls)
     monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: result)
     assert "recording" in wrap_service.safe_rebind_usb_gadget()
-    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (True, mounts.REBIND_DEFERRED))
+    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (True, mounts.RebindNotice.DEFERRED))
     assert wrap_service.safe_rebind_usb_gadget() == "applies on next reconnect"
 
 
