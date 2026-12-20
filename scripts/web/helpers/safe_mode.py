@@ -414,15 +414,17 @@ def drop():
         return _drop()
 
 
-def _continuous(state, generation):
-    return (
-        state.get("bound")
-        and state.get("activation") == generation
-        and _usb_bound()
-        and _camera_writable()
-        and _camera_backed()
-        and type(state.get("armed_boot_s")) in (int, float)
-    )
+def _check_continuity_locked(state, generation, *, publishing=False):
+    if not state.get("bound") or state.get("activation") != generation:
+        return False
+    if (type(state.get("armed_boot_s")) in (int, float)
+            and _usb_bound() and _camera_writable() and _camera_backed()):
+        return True
+    # A marker visible during publication has not passed its final sample.
+    if publishing or not _resolved(state):
+        if not _invalidate_locked(state):
+            poison_primary("lost USB continuity")
+    return False
 
 
 def _runtime_poison():
@@ -476,7 +478,7 @@ def mark_primary(generation):
         state = _same_boot_state()
         if not state or _legacy(state) or generation is None:
             return False
-        if not _continuous(state, generation):
+        if not _check_continuity_locked(state, generation):
             return False
         armed = state.get("armed_boot_s")
         now = _boot_seconds()
@@ -489,10 +491,10 @@ def mark_primary(generation):
             return False
         if state.get("primary_activation") == generation:
             _sync_published_state()
-            return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
+            return _check_continuity_locked(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
         state["primary_activation"] = generation
         _write_state(state)
-        return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
+        return _check_continuity_locked(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
 
 
 def commit_primary(generation):
@@ -507,13 +509,15 @@ def commit_primary(generation):
             or _legacy(state)
             or generation is None
             or state.get("primary_activation") != generation
-            or not _continuous(state, generation)
+            or not _check_continuity_locked(state, generation)
         ):
             return False
         _sync_published_state()
         now = _boot_seconds()
         if now >= PRIMARY_DEADLINE:
             return False
+        if _resolved(state):
+            return not _poisoned() and _boot_seconds() < PRIMARY_DEADLINE
         return _publish_commit(state, {
             "boot_id": state["boot_id"],
             "kind": "primary",
@@ -548,7 +552,8 @@ def _publish_commit(state, token):
             return False
         if token["kind"] == "fallback":
             return True
-        return _continuous(state, token["activation"]) and _boot_seconds() < PRIMARY_DEADLINE
+        return (_check_continuity_locked(state, token["activation"], publishing=True)
+                and _boot_seconds() < PRIMARY_DEADLINE)
 
     try:
         if not _write_token(_commit_path(), token, eligible):
@@ -652,9 +657,7 @@ def activate(keep_live=False):
             return False
         state = _same_boot_state()
         if keep_live and state and not _legacy(state) and state.get("bound"):
-            if not _continuous(state, state.get("activation")):
-                if not _invalidate_locked(state):
-                    poison_primary("boot retry lost USB continuity")
+            if not _check_continuity_locked(state, state.get("activation")):
                 return False
             if primary_timer_active():
                 return True
