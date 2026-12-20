@@ -4,7 +4,8 @@
 
 ### Hardware watchdog
 
-- Boot retries defer timer cleanup until activation so a slow reset cannot disqualify a successful stop. If scheduling times out, TeslaUSB revokes credit before stopping the timer. USB file changes, including Boombox form uploads, report when the gadget reconnects without confirmed stability tracking. Setup warns when an active watchdog has no visible holder.
+- Boot retries count Python startup against the timer deadline and skip activation after a confirmed failure. Activation reserves time to revoke credit and stop a stalled timer. A failed state update outside boot retries leaves the pending timer alone.
+- Boombox uploads request one USB refresh per batch. Chimes, wraps, plates and Boombox report deferred refreshes and unconfirmed boot stability separately from file changes. USB file changes, including Boombox form uploads, report when the gadget reconnects without confirmed stability tracking. Setup warns when an active watchdog has no visible holder.
 - The dashboard warns when the web service cannot verify USB helper permissions at startup. The boot check removes interrupted marker writes from earlier boots without disturbing concurrent writers.
 
 - Startup and shutdown now use a separate lock for boot records. Shutdown detaches and flushes USB before cancelling the timer. Recovery counts unresolved boots in a rolling ten-minute window and rejects late or poisoned commits.
