@@ -702,10 +702,10 @@ def primary_timer_active(deadline=None):
     if result is None or result.returncode:
         return None
     state = result.stdout.strip()
-    if state == "waiting":
+    if state in ("waiting", "running"):
         return True
     if state == "elapsed":
-        # The timer fires before the service finishes publishing the commit.
+        # Check the service separately if the timer has already changed state.
         service = _run_timer_command([
             "systemctl", "show", "--property=ActiveState", "--value", f"{PRIMARY_TIMER}.service",
         ], deadline)

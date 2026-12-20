@@ -1197,3 +1197,19 @@ def test_missing_stability_permissions_are_visible_until_restart(monkeypatch):
             for _ in range(2):
                 html = render_template("base.html")
                 assert ("Rerun setup_usb.sh before changing USB mode" in html) is missing
+
+
+def test_running_timer_defers_disconnect_until_callback_commits(run, monkeypatch):
+    def query(cmd, deadline=None):
+        assert cmd[-1] == "teslausb-primary-stable.timer"
+        return subprocess.CompletedProcess(cmd, 0, "running\n", "")
+
+    monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
+    monkeypatch.setattr(safe, "_run_timer_command", query)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert safe.primary_timer_active() is True
+    assert run(1, 110, "deactivate --unless-pending")[0] == 3
+    assert safe._read_state()["bound"]
+    assert run(1, 111, f"stable {generation}")[0] == 0
+    assert run(1, 112, f"commit {generation}")[0] == 0
