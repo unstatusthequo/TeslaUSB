@@ -1090,7 +1090,7 @@ def test_ordinary_stop_uses_remaining_time_after_startup(run, monkeypatch):
     monkeypatch.setattr(safe.subprocess, "run", blocked)
     assert run(1, 20, "deactivate")[0] == 0
     assert not safe._read_state()["bound"]
-    assert waits and sum(waits) <= 2.5
+    assert waits == [8.0]  # Ten seconds total minus two seconds of startup.
 
 
 def test_elapsed_timer_is_not_waiting(monkeypatch):
@@ -1279,3 +1279,45 @@ def test_failed_timer_confirmation_revokes_before_cleanup(run, monkeypatch):
     assert run(1, 10, "activate") == (1, False)
     assert stops == [False, False]
     assert run(1, 110, f"stable {timers[0]}") == (1, False)
+
+
+@pytest.mark.parametrize("action, expected, elapsed", [
+    ("deactivate", 0, 6.0),
+    ("deactivate --unless-pending", 0, 6.0),
+    ("deactivate --poison", 2, 4.5),
+])
+def test_slow_start_and_lock_wait_use_the_callers_budget(
+        run, monkeypatch, tmp_path, action, expected, elapsed):
+    from types import SimpleNamespace
+
+    assert run(1, 0) == (0, False)
+    run.arm(1, 5)
+    now = 3.0
+    flock = safe.fcntl.flock
+    stops = []
+
+    def sleep(seconds):
+        nonlocal now
+        now = round(now + seconds, 3)
+
+    def busy(fd, mode):
+        if mode & safe.fcntl.LOCK_NB and now < 5.0:
+            raise BlockingIOError
+        flock(fd, mode)
+
+    def stop(cmd, *, timeout, **kwargs):
+        stops.append(cmd[1])
+        sleep(min(1.0, timeout))
+        if timeout < 1.0:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(safe, "POISON_FILE", str(tmp_path / "poison"))
+    monkeypatch.setattr(safe, "_process_start", lambda: 0)
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(safe.fcntl, "flock", busy)
+    monkeypatch.setattr(safe.subprocess, "run", stop)
+    assert run(1, 20, action)[0] == expected
+    assert now == elapsed
+    assert safe._runtime_poison() is (expected == 2)
+    assert stops == ([] if expected == 2 else ["stop"])
