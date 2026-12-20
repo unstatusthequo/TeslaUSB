@@ -473,6 +473,31 @@ class TestUploadDeleteCycleEditMode:
 
 class TestRebindAfterPresentModeWrites:
 
+    def test_upload_form_reports_unconfirmed_stability(self, fake_music_drive, monkeypatch):
+        from flask import Flask
+        from blueprints import boombox
+        from services import boombox_service, partition_mount_service as mounts
+
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(boombox.boombox_bp)
+        monkeypatch.setattr(boombox, "MUSIC_ENABLED", True)
+        monkeypatch.setattr(boombox, "IMG_MUSIC_PATH", __file__)
+        _set_mode(monkeypatch, "present")
+        monkeypatch.setattr(boombox_service, "quick_edit_part3", lambda fn, timeout: fn())
+        monkeypatch.setattr("services.samba_service.close_samba_share", lambda part: None)
+        monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (True, mounts.STABILITY_WARNING))
+
+        client = app.test_client()
+        response = client.post("/boombox/upload", data={
+            "boombox_file": (io.BytesIO(_build_minimal_mp3_bytes()), "horn.mp3"),
+        })
+        assert response.status_code == 302
+        with client.session_transaction() as session:
+            assert session["_flashes"] == [
+                ("success", f"Uploaded 1 file(s) ({mounts.STABILITY_WARNING})")
+            ]
+
     def test_present_upload_calls_safe_rebind(self, fake_music_drive,
                                               monkeypatch):
         from services import boombox_service

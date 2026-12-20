@@ -27,6 +27,7 @@ def test_cancel_blocks_and_returns_systemctl_status(monkeypatch):
 
     monkeypatch.setattr(safe.subprocess, "run", fake_run)
     assert safe.cancel_primary_timer() is False
+    assert [cmd[1] for cmd in calls] == ["stop", "reset-failed"]
     assert calls[0][:2] == ["systemctl", "stop"]
     assert "--no-block" not in calls[0]
 
@@ -613,6 +614,24 @@ def test_activate_refuses_when_cancel_crosses_the_cutoff(run, monkeypatch):
     assert state.get("armed_boot_s") is None
 
 
+def test_schedule_timeout_stops_the_unit_after_revoking_credit(run, monkeypatch):
+    bound_at_stop = []
+
+    def systemd(cmd, **kwargs):
+        if cmd[0] == "systemd-run":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if cmd[1] == "stop":
+            bound_at_stop.append(safe._read_state().get("bound", False))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", systemd)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 10, "activate") == (1, False)
+    assert bound_at_stop == [False, False]
+    assert safe._read_state()["armed_boot_s"] is None
+
+
 def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: False)
@@ -762,7 +781,7 @@ def test_boot_retry_shares_cancel_budget_after_lock_wait(run, monkeypatch, tmp_p
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
-    now = 0
+    now = 1.5  # Cold interpreter startup counts against the shell timeout.
     monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
     drop = safe._drop
 
@@ -773,6 +792,8 @@ def test_boot_retry_shares_cancel_budget_after_lock_wait(run, monkeypatch, tmp_p
 
     def systemctl(cmd, *, timeout, **kwargs):
         nonlocal now
+        if cmd[1] == "stop":
+            assert timeout == 1.5
         duration = 0.5 if cmd[1] == "stop" else 6
         now += min(duration, timeout)
         if duration > timeout:
