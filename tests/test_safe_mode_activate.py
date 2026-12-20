@@ -403,7 +403,7 @@ def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
 
     calls = {"n": 0}
 
-    def slow_cancel(deadline=None):
+    def slow_cancel(deadline=None, *, reset=True):
         calls["n"] += 1
         if calls["n"] == 1:
             entered.set()
@@ -805,7 +805,7 @@ sm.POISON_FILE = str(root / "poison")
 sm.UDC_FILE = str(root / "UDC")
 sm._camera_path = lambda name: str(root / ("lun0_" + name))
 sm._boot_seconds = lambda: 5.0
-sm.cancel_primary_timer = lambda deadline=None: True
+sm.cancel_primary_timer = lambda deadline=None, *, reset=True: True
 sm.schedule_primary_timer = lambda generation, deadline=None: True
 if sys.argv[3] == "activate":
     sys.exit(0 if sm.activate() else 1)
@@ -889,7 +889,7 @@ def test_boot_retry_confirms_existing_flag_without_rewriting():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1
 run_safe_mode() {
-  echo "$1"
+  echo "$1" >&2
   case "$1" in
     deactivate) return 2 ;;
     confirm-poison) return 0 ;;
@@ -900,7 +900,8 @@ deactivate_usb_stability
 """
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
     assert result.returncode == 0
-    assert result.stdout.splitlines() == ["deactivate", "confirm-poison"]
+    assert result.stderr.splitlines()[:2] == ["deactivate", "confirm-poison"]
+    assert "poison" not in result.stderr.splitlines()
 
 
 def test_poisoned_retry_skips_activation_after_bind():

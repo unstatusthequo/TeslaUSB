@@ -704,12 +704,25 @@ def primary_timer_active(deadline=None):
     state = result.stdout.strip()
     if state == "waiting":
         return True
-    if state in ("elapsed", "dead", "failed"):
+    if state == "elapsed":
+        # The timer fires before the service finishes publishing the commit.
+        service = _run_timer_command([
+            "systemctl", "show", "--property=ActiveState", "--value", f"{PRIMARY_TIMER}.service",
+        ], deadline)
+        if service is None or service.returncode:
+            return None
+        active = service.stdout.strip()
+        if active in ("active", "activating"):
+            return True
+        if active in ("inactive", "failed"):
+            return False
+        return None
+    if state in ("dead", "failed"):
         return False
     return None
 
 
-def _pending_window():
+def _pending_window(deadline):
     if _poisoned():
         return False
     state = _same_boot_state()
@@ -720,7 +733,7 @@ def _pending_window():
         and type(state.get("activation")) is int
         and state["activation"] >= 1
         and not _resolved(state)
-        and primary_timer_active() is not False
+        and primary_timer_active(deadline) is not False
     )
 
 
@@ -785,24 +798,20 @@ def deactivate(poison_on_failure=False, unless_pending=False):
     leave the gadget unchanged.
     """
     try:
-        timeout = None
-        if poison_on_failure:
-            deadline = min(_process_start() + BOOT_CANCEL_CUTOFF_S,
-                           _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
-            timeout = min(LOCK_WAIT_S, deadline - _clock.monotonic())
-        with _locked(timeout):
-            if unless_pending and _pending_window():
+        deadline = min(_process_start() + BOOT_CANCEL_CUTOFF_S,
+                       _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
+        with _locked(min(LOCK_WAIT_S, deadline - _clock.monotonic())):
+            if unless_pending and _pending_window(deadline):
                 now = _boot_seconds()
                 if now < PRIMARY_DEADLINE and now + REBIND_BUDGET_S >= ARM_CUTOFF_S:
                     return 3
-            dropped = _drop()
+            if _drop():
+                # An ordinary disconnect is safe once the generation is invalid.
+                cancelled = cancel_primary_timer(deadline, reset=False)
+                if cancelled or not poison_on_failure:
+                    return 0
             if not poison_on_failure:
-                if not dropped:
-                    return 1
-                cancel_primary_timer()
-                return 0
-            if dropped and cancel_primary_timer(deadline, reset=False):
-                return 0
+                return 1
             if poison_primary("boot retry deactivate failed"):
                 return 2
             return 1

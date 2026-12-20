@@ -56,7 +56,9 @@ deactivate_usb_stability() {
       return 0
     fi
     # Python also exits 2 for a missing script. Confirm poison explicitly.
-    if run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null ||
+    # A timed-out writer can leave a valid same-boot flag behind.
+    if run_safe_mode confirm-poison >/dev/null ||
+       run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null ||
        run_safe_mode confirm-poison >/dev/null; then
       echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
       POISONED=1
