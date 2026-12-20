@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -117,11 +118,6 @@ def _recognized_or_unreadable(device):
     return identity is None or identity == "Broadcom BCM2835 Watchdog timer"
 
 
-def _daemon_holds(root):
-    owners = list(holders(root))
-    return len(owners) == 1 and owners[0][1] == "watchdog"
-
-
 def write_runtime_dropin(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".teslausb-watchdog.conf.")
@@ -138,6 +134,9 @@ def write_runtime_dropin(path):
             if not stat.S_ISREG(info.st_mode) or path.read_bytes() != RUNTIME_DROPIN_TEXT.encode():
                 print("Existing watchdog drop-in differs. Review it before continuing.")
                 return False
+            print("RuntimeWatchdogSec=60s is already staged. Inspect systemd-analyze "
+                  "cat-config systemd/system.conf and journalctl -b _PID=1 --grep=watchdog.")
+            return False
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
@@ -160,8 +159,18 @@ def _manager_property(name, *units, runner=None):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def runtime_minute_configured(runner=None):
-    return _manager_property("RuntimeWatchdogUSec", runner=runner) in ("1min", "60s")
+def runtime_seconds(runner=None):
+    value = _manager_property("RuntimeWatchdogUSec", runner=runner)
+    if not value:
+        return None
+    units = {"h": 3600, "min": 60, "s": 1}
+    seconds = 0
+    for part in value.split():
+        match = re.fullmatch(r"([0-9]+)(h|min|s)", part)
+        if not match:
+            return None
+        seconds += int(match[1]) * units[match[2]]
+    return seconds
 
 
 def watchdog_service_enabled(runner=None):
@@ -188,13 +197,17 @@ def watchdog_service_enabled(runner=None):
     return None
 
 
-def configure_runtime_watchdog(root):
+def configure_runtime_watchdog(root, *, pid1=None):
     device = root / "sys/class/watchdog/watchdog0"
     if not device.is_dir() or not _recognized_or_unreadable(device):
         return False
-    owners = list(holders(root))
-    if owners and not _daemon_holds(root):
-        return False
+    if pid1 is not None:
+        if observe(root) != pid1:
+            return False
+    else:
+        owners = list(holders(root))
+        if owners and not (len(owners) == 1 and owners[0][1] == "watchdog"):
+            return False
     if not write_runtime_dropin(root / RUNTIME_DROPIN):
         return False
     print("Wrote RuntimeWatchdogSec=60s. Reboot, then verify that systemd owns watchdog0.")
@@ -210,11 +223,14 @@ def check(root, *, setup=False):
     pid, name, timeout, _ = observed
     print(f"Hardware watchdog0 active, PID {pid}, timeout {timeout} s.")
     if (pid, name) == (1, "systemd"):
-        if timeout > 60:
-            print("ERROR: Observed watchdog timeout is above 60 s.")
-            return False
-        if not runtime_minute_configured():
-            print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
+        runtime = runtime_seconds()
+        if timeout > 60 or runtime != 60:
+            if timeout > 60:
+                print("ERROR: Observed watchdog timeout is above 60 s.")
+            if runtime != 60:
+                print("ERROR: PID 1 did not confirm a 60 s RuntimeWatchdogUSec. Check system.conf and drop-ins.")
+            if setup and runtime is not None and runtime >= 60:
+                configure_runtime_watchdog(root, pid1=observed)
             return False
         print("systemd owns the device. Keeping OS settings.")
         return check_claim(root, setup, observed)
@@ -228,6 +244,30 @@ def check(root, *, setup=False):
     else:
         print("WARNING: Device busy with an unknown owner. Settings unchanged.")
     return False
+
+
+def load_service_state():
+    return _manager_property("ActiveState", "watchdog.service")
+
+
+def restore_load_checks(root, observed, config, info, expected):
+    state = load_service_state()
+    if state in ("failed", "inactive"):
+        if watchdog_service_enabled() is not True or runtime_seconds() != 60 or observe(root) != observed:
+            print("ERROR: Watchdog state changed. No service started.")
+            return False
+        verify_config(config, info, expected)
+        try:
+            subprocess.run(["systemctl", "start", "watchdog.service"], check=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"ERROR: Cannot start load monitoring. Check watchdog.service: {error}")
+            return False
+        state = load_service_state()
+    verify_config(config, info, expected)
+    if state != "active" or runtime_seconds() != 60 or observe(root) != observed:
+        print("ERROR: Verify watchdog.service and PID 1 ownership before continuing.")
+        return False
+    return True
 
 
 def check_claim(root, setup, observed):
@@ -256,7 +296,7 @@ def check_claim(root, setup, observed):
             if enabled is None:
                 print("ERROR: Cannot confirm watchdog.service state. Configuration unchanged.")
                 return False
-            if not runtime_minute_configured() or observe(root) != observed:
+            if runtime_seconds() != 60 or observe(root) != observed:
                 print("ERROR: Cannot confirm PID 1 ownership after checking watchdog.service.")
                 return False
 
@@ -282,16 +322,17 @@ def check_claim(root, setup, observed):
         if not setup:
             return not claimed
 
+        trusted = (
+            original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
+            and info.st_nlink == 1 and info.st_uid == os.geteuid()
+            and info.st_gid == os.getegid() and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
+        )
         if claimed:
-            if not (
-                original.startswith("# TeslaUSB Hardware Watchdog Configuration\n")
-                and settings in LEGACY_SETTINGS and info.st_nlink == 1
-                and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
-                and stat.S_IMODE(info.st_mode) in (0o600, 0o644)
-            ):
+            if not trusted or settings not in LEGACY_SETTINGS:
                 print("Configuration unchanged. Review watchdog.conf and the service journal.")
                 return False
-            replace_claim(config, original, info, root, observed, settings[:2])
+            original = replace_claim(config, original, info, root, observed, settings[:2])
+            info = config.lstat()
         else:
             verify_config(config, info, original)
         # Repeat this barrier if the last run stopped after the rename.
@@ -299,6 +340,14 @@ def check_claim(root, setup, observed):
         if claimed:
             print("Commented out the legacy device and timeout.")
         if enabled:
+            lines = set(original.splitlines())
+            migrated = trusted and any(
+                settings == template[2:] and all("# " + line in lines for line in template[:2])
+                for template in LEGACY_SETTINGS
+            )
+            if claimed or migrated:
+                if not restore_load_checks(root, observed, config, info, original):
+                    return False
             print("WARNING: watchdog.service remains enabled. Verify its load checks and PID 1 ownership after reboot.")
         else:
             print("watchdog.service is not enabled. Verify PID 1 ownership after reboot.")
@@ -311,7 +360,8 @@ def check_claim(root, setup, observed):
 def verify_config(config, info, original):
     current = config.lstat()
     if (
-        not os.path.samestat(info, current)
+        not stat.S_ISREG(current.st_mode)
+        or not os.path.samestat(info, current)
         or current.st_ctime_ns != info.st_ctime_ns
         or config.read_bytes().decode("utf-8") != original
     ):
@@ -335,6 +385,7 @@ def replace_claim(config, original, info, root, observed, claim):
             raise OSError("watchdog owner, state or timeout changed during setup")
         verify_config(config, info, original)
         os.replace(pending, config)
+        return updated
     finally:
         pending.unlink(missing_ok=True)
 

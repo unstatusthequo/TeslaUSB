@@ -4,6 +4,7 @@
 
 ### Hardware watchdog
 
+- Setup starts a stopped or failed load monitor after a recognized migration if the service is enabled, then rechecks PID 1 ownership. For excessive PID 1 timeouts it stages a one-minute request once and reports conflicting settings on reruns.
 - Fresh installations no longer install the `watchdog` daemon or configure load-triggered reboots. Setup reports when it adds no load checks on a system with no enabled daemon and no default configuration. Upgrades preserve existing load limits and service enablement.
 - USB rebinds wait for a running stability callback after its timer fires. Disconnections limit timer cancellation time and leave the reset to the next activation. Boot retries reuse a confirmed flag for the current boot.
 - Boot retries check stability before stopping competing gadget services or unloading the legacy module. They count Python startup against the timer deadline and skip activation after a confirmed failure. Activation reserves time to revoke credit and stop a stalled timer. A failed state update outside boot retries leaves the pending timer alone.

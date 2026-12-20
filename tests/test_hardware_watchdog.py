@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import hardware_watchdog as watchdog
-from scripts.hardware_watchdog import watchdog_service_enabled
+from scripts.hardware_watchdog import (
+    load_service_state, runtime_seconds, watchdog_service_enabled,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -86,8 +88,9 @@ def pi(tmp_path, monkeypatch):
     (device / "timeout").write_text("60\n")
     (tmp_path / "etc").mkdir()
     (tmp_path / "proc").mkdir()
-    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: True)
+    monkeypatch.setattr(watchdog, "runtime_seconds", lambda: 60)
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda runner=None: False)
+    monkeypatch.setattr(watchdog, "load_service_state", lambda: "active")
     return tmp_path
 
 
@@ -489,7 +492,7 @@ import os, sys
 from pathlib import Path
 from scripts import hardware_watchdog
 hardware_watchdog.descriptor_number = lambda fd: "240:0"
-hardware_watchdog.runtime_minute_configured = lambda: True
+hardware_watchdog.runtime_seconds = lambda: 60
 hardware_watchdog.watchdog_service_enabled = lambda runner=None: False
 replace = os.replace
 def interrupt(source, target):
@@ -635,7 +638,7 @@ def test_service_query_recognizes_disabled_state(rc, output, ok):
 def test_setup_rejects_wrong_runtime_even_when_hardware_is_clamped(pi, monkeypatch):
     process(pi, 1, "systemd", "/dev/watchdog0")
     (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
-    monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: False)
+    monkeypatch.setattr(watchdog, "runtime_seconds", lambda: None)
     assert not watchdog.check(pi, setup=True)
 
 
@@ -647,7 +650,7 @@ def test_runtime_manager_property(rc, value, ok):
         assert cmd == ["systemctl", "show", "--property=RuntimeWatchdogUSec", "--value"]
         return subprocess.CompletedProcess(cmd, rc, value, "")
 
-    assert watchdog.runtime_minute_configured(query) is ok
+    assert (watchdog.runtime_seconds(query) == 60) is ok
 
 
 def test_absent_daemon_requires_independent_load_state():
@@ -699,7 +702,7 @@ def test_migration_requires_valid_config_and_fresh_ownership(pi, monkeypatch, re
         if reason == "owner":
             (pi / "proc/1/fd/9").unlink()
         if reason == "runtime":
-            monkeypatch.setattr(watchdog, "runtime_minute_configured", lambda: False)
+            monkeypatch.setattr(watchdog, "runtime_seconds", lambda: None)
         return True
 
     monkeypatch.setattr(watchdog, "watchdog_service_enabled", enabled)
@@ -714,3 +717,96 @@ def test_migration_requires_valid_config_and_fresh_ownership(pi, monkeypatch, re
     else:
         assert not watchdog.check(pi, setup=True)
     assert config.read_text() == original
+
+
+@pytest.mark.parametrize("config", [LEGACY, MIGRATED])
+@pytest.mark.parametrize("outcome", ["active", "failed", "timeout", "stopped", "owner", "disabled"])
+def test_recover_enabled_load_service_after_handoff(pi, monkeypatch, config, outcome):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(config)
+    conf.chmod(0o644)
+    commands = []
+
+    def service(cmd, **kwargs):
+        commands.append(cmd)
+        assert 0 < kwargs["timeout"] <= 15
+        if cmd[1] == "is-enabled":
+            if outcome == "disabled":
+                return subprocess.CompletedProcess(cmd, 1, "disabled", "")
+            return subprocess.CompletedProcess(cmd, 0, "enabled", "")
+        if cmd[1] == "show":
+            assert cmd[2:] == ["--property=ActiveState", "--value", "watchdog.service"]
+            running = any(c[1] == "start" for c in commands) and outcome != "stopped"
+            return subprocess.CompletedProcess(cmd, 0, "active" if running else "failed", "")
+        assert cmd == ["systemctl", "start", "watchdog.service"]
+        assert conf.read_text() == MIGRATED
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 15)
+        if outcome == "owner":
+            (pi / "proc/1/fd/9").unlink()
+        if outcome == "failed":
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", watchdog_service_enabled)
+    monkeypatch.setattr(watchdog.subprocess, "run", service)
+    monkeypatch.setattr(watchdog, "load_service_state", load_service_state)
+    assert watchdog.check(pi, setup=True) is (outcome in ("active", "disabled"))
+    assert sum(c[1] == "start" for c in commands) == int(outcome != "disabled")
+    if outcome == "active":
+        assert watchdog.check(pi, setup=True)
+        assert sum(c[1] == "start" for c in commands) == 1
+
+
+def test_oversized_pid1_timeout_requests_once(pi, capsys):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("120")
+    dropin = pi / watchdog.RUNTIME_DROPIN
+    assert not watchdog.check(pi)
+    assert not dropin.exists()
+    assert not watchdog.check(pi, setup=True)
+    assert dropin.read_text() == watchdog.RUNTIME_DROPIN_TEXT
+    assert "Wrote" in capsys.readouterr().out
+    assert not watchdog.check(pi, setup=True)
+    assert "cat-config" in capsys.readouterr().out
+
+
+def test_repeated_missing_owner_explains_dropin_precedence(pi, capsys):
+    assert not watchdog.check(pi, setup=True)
+    assert "Wrote" in capsys.readouterr().out
+    assert not watchdog.check(pi, setup=True)
+    message = capsys.readouterr().out
+    assert "Wrote" not in message and "Reboot" not in message
+    assert "cat-config" in message and "journalctl" in message
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("2min", True), ("1min 30s", True), ("90s", True), ("1h", True),
+    ("30s", False), ("0", False), ("unknown", False), (None, False),
+])
+def test_clamped_watchdog_stages_only_long_manager_intervals(pi, monkeypatch, value, expected):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    (pi / "sys/class/watchdog/watchdog0/timeout").write_text("15")
+    monkeypatch.setattr(watchdog, "runtime_seconds", runtime_seconds)
+    monkeypatch.setattr(watchdog, "_manager_property", lambda *args, **kwargs: value)
+    assert not watchdog.check(pi, setup=True)
+    assert (pi / watchdog.RUNTIME_DROPIN).exists() is expected
+
+
+def test_edit_during_load_service_check_blocks_start(pi, monkeypatch):
+    process(pi, 1, "systemd", "/dev/watchdog0")
+    conf = pi / "etc/watchdog.conf"
+    conf.write_text(LEGACY)
+    conf.chmod(0o644)
+    monkeypatch.setattr(watchdog, "watchdog_service_enabled", lambda: True)
+
+    def stopped():
+        conf.write_text("watchdog-device = /dev/watchdog0\n")
+        return "inactive"
+
+    monkeypatch.setattr(watchdog, "load_service_state", stopped)
+    monkeypatch.setattr(watchdog.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected service start"))
+    with pytest.raises(OSError, match="changed during setup"):
+        watchdog.check(pi, setup=True)
+    assert conf.read_text() == "watchdog-device = /dev/watchdog0\n"
