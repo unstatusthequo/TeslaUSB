@@ -559,7 +559,7 @@ The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explic
 
 **If database recovery stops**, check free space and competing writers first. Cloud tracking leaves an unreadable database in place. Preserve the database and its adjacent `-wal` and `-shm` files together while offline. Retry after resolving storage errors. Older geodata upgrades need room for a verified snapshot and the migration itself.
 
-**If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. The third unresolved startup in any rolling ten-minute window skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
+**If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. A resolved boot resets the streak. The third consecutive unresolved startup within a rolling ten-minute window skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
 
 A new boot removes abandoned temporary markers tagged with older boot IDs. It leaves current writers alone. If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 

@@ -1047,6 +1047,9 @@ class RebindNotice(str, Enum):
     DEFERRED = "applies on next reconnect"
     UNCONFIRMED = "USB reconnected. Boot stability tracking was not confirmed. Check that Dashcam is recording."
 
+    def __str__(self):
+        return self.value
+
 
 @_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):

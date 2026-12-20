@@ -1124,3 +1124,25 @@ def test_managed_disconnect_inventory():
         "scripts/web/helpers/session.py": 1,
         "scripts/web/services/partition_mount_service.py": 4,
     }
+
+
+def test_rebind_notices_format_as_operator_text():
+    from services.partition_mount_service import RebindNotice
+
+    for notice in RebindNotice:
+        assert str(notice) == f"{notice}" == notice.value
+
+
+def test_only_shared_refresh_helper_calls_rebind_directly():
+    import ast
+
+    web = Path(__file__).resolve().parents[1] / "scripts/web"
+    callers = []
+    for path in web.rglob("*.py"):
+        source = path.read_text()
+        if "rebind_usb_gadget" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "rebind_usb_gadget":
+                callers.append(str(path.relative_to(web)))
+    assert callers == ["services/wrap_service.py"]

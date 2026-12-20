@@ -114,6 +114,13 @@ def test_interrupted_startups_trip_recovery_even_with_retries(run):
         assert run(boot, start + 5) == expected
 
 
+def test_resolved_boot_between_unresolved_boots_resets_streak(run):
+    assert run(1, 0) == run(2, 100) == (0, False)
+    assert stabilize(run, 2, 101, 196) == (0, False)
+    assert run(3, 200) == run(4, 300) == (0, False)
+    assert run(5, 400) == (2, True)
+
+
 def test_retry_after_stability_cannot_reopen_streak(run):
     assert run(1, 0) == (0, False)
     assert stabilize(run, 1, 10, 105) == (0, False)
