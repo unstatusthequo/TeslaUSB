@@ -3,6 +3,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from helpers import safe_mode as safe
 from test_safe_mode import run
 
@@ -632,6 +634,40 @@ def test_schedule_timeout_stops_the_unit_after_revoking_credit(run, monkeypatch)
     assert safe._read_state()["armed_boot_s"] is None
 
 
+def test_activation_reserves_time_to_revoke_a_stalled_schedule(run, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 2.0
+    stops = []
+
+    def command(cmd, *, timeout, **kwargs):
+        nonlocal now
+        if cmd[0] == "systemd-run":
+            now += timeout
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if cmd[1] == "stop":
+            stops.append((now, safe._read_state().get("bound", False)))
+        now += min(9, timeout)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe, "_process_start", lambda: 0, raising=False)
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(safe.subprocess, "run", command)
+    assert run(1, 0) == (0, False)
+    assert run(1, 10, "activate")[0] == 1
+    assert stops == [(2, False), (25, False)]
+    assert now < 30
+
+
+def test_failed_drop_leaves_the_pending_timer_alone(run, monkeypatch):
+    calls = []
+    monkeypatch.setattr(safe, "_drop", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: calls.append("stop"))
+    assert run(1, 0) == (0, False)
+    assert run(1, 10, "deactivate")[0] == 1
+    assert not calls
+
+
 def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
     monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
     monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: False)
@@ -774,27 +810,31 @@ sys.exit(sm.deactivate())
     assert not session.UDC.read_text().strip()
 
 
-def test_boot_retry_shares_cancel_budget_after_lock_wait(run, monkeypatch, tmp_path):
+@pytest.mark.parametrize("startup,wait,stop,expected", [
+    (1.5, 2.5, 0.5, 0), (2, 1.5, 0.4, 0), (2, 1.5, 1.65, 2),
+])
+def test_boot_retry_shares_cancel_budget_after_lock_wait(
+    run, monkeypatch, tmp_path, startup, wait, stop, expected,
+):
     from types import SimpleNamespace
 
     poison = tmp_path / "poison"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
-    now = 1.5  # Cold interpreter startup counts against the shell timeout.
+    now = startup
+    monkeypatch.setattr(safe, "_process_start", lambda: 0, raising=False)
     monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
     drop = safe._drop
 
     def delayed_drop():
         nonlocal now
-        now += 2.5  # Time already spent getting the lock and writing state.
+        now += wait  # Time already spent getting the lock and writing state.
         return drop()
 
     def systemctl(cmd, *, timeout, **kwargs):
         nonlocal now
-        if cmd[1] == "stop":
-            assert timeout == 1.5
-        duration = 0.5 if cmd[1] == "stop" else 6
+        duration = stop if cmd[1] == "stop" else 6
         now += min(duration, timeout)
         if duration > timeout:
             raise subprocess.TimeoutExpired(cmd, timeout)
@@ -802,9 +842,9 @@ def test_boot_retry_shares_cancel_budget_after_lock_wait(run, monkeypatch, tmp_p
 
     monkeypatch.setattr(safe, "_drop", delayed_drop)
     monkeypatch.setattr(safe.subprocess, "run", systemctl)
-    assert run(1, 20, "deactivate --poison")[0] == 0
+    assert run(1, 20, "deactivate --poison")[0] == expected
     assert now < 5
-    assert not poison.exists()
+    assert safe._runtime_poison() is (expected == 2)
     assert not safe._read_state()["bound"]
 
 
