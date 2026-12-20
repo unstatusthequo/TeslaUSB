@@ -126,11 +126,6 @@
     </nav>
 
     <main class="main-content{% if expandable %} expandable{% endif %}" role="main">
-        {% if config.get('STABILITY_ACCESS_FAILED') %}
-        <div class="messages" role="alert">
-            <p class="error">Could not verify USB stability permissions. Rerun setup_usb.sh before changing USB mode.</p>
-        </div>
-        {% endif %}
         {% if videos_available %}
         <!-- Phase 2c: archive watchdog banner. Hidden by default; the
              polling JS below shows it when /api/archive/status returns

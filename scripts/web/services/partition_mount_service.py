@@ -1054,6 +1054,8 @@ class RebindNotice(str, Enum):
 @_with_gadget_lock
 def rebind_usb_gadget(delay_seconds=1):
     """Exclude session.finish from the whole disconnect and reconnect."""
+    if os.geteuid() != 0:
+        return False, "USB refresh requires the installed web service running as root."
     try:
         fd = os.open(SESSION_DIR, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
@@ -1130,8 +1132,6 @@ def _rebind_in_session(delay_seconds):
 
         def note_stability(args):
             command = [sys.executable, "-I", helper, *args]
-            if os.geteuid() != 0:
-                command = ["sudo", "-n", "/usr/bin/python3", "-I", helper, *args]
             try:
                 result = subprocess.run(
                     command,
@@ -1159,8 +1159,6 @@ def _rebind_in_session(delay_seconds):
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
         unbind = ['sh', '-c', f'echo "" > {udc_file}']
-        if os.geteuid() != 0:
-            unbind = ['sudo', '-n', 'sh', '-c', f'echo "" > {udc_file}']
         result = subprocess.run(
             unbind,
             capture_output=True,
@@ -1193,8 +1191,6 @@ def _rebind_in_session(delay_seconds):
         # Step 4: Rebind UDC (reconnect to Tesla)
         logger.info(f"Rebinding UDC: {udc_device}")
         rebind = ['sh', '-c', f'echo "{udc_device}" > {udc_file}']
-        if os.geteuid() != 0:
-            rebind = ['sudo', '-n', 'sh', '-c', f'echo "{udc_device}" > {udc_file}']
         result = subprocess.run(
             rebind,
             capture_output=True,

@@ -306,21 +306,17 @@ def test_present_usb_warns_when_activate_fails(tmp_path):
     assert "WARNING" in result.stderr
 
 
-def test_rebind_uses_sudo_when_not_root(monkeypatch, tmp_path):
-    import subprocess
+def test_non_root_rebind_preserves_generation_and_controller(monkeypatch, tmp_path):
     from test_safe_mode_c1 import rebind_with
-    from services import partition_mount_service as mounts
-
-    monkeypatch.setattr(mounts.os, "geteuid", lambda: 1000)
 
     def helper(cmd):
         return subprocess.CompletedProcess(cmd, 0, "1\n", "")
 
-    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
-    assert ok, message
-    helper_calls = [cmd for cmd in calls if any(str(part).endswith("safe_mode.py") for part in cmd)]
-    assert helper_calls
-    assert all(cmd[:4] == ["sudo", "-n", "/usr/bin/python3", "-I"] for cmd in helper_calls)
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper, euid=1000)
+    assert calls == []
+    assert not ok
+    assert "root" in message
+    assert (tmp_path / "gadget/UDC").read_text() == "controller"
 
 
 def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, caplog):
@@ -790,12 +786,28 @@ def test_resolved_requires_an_integer_primary_activation(run, tmp_path):
     assert safe._resolved(safe._read_state()) is False
 
 
-def test_sudoers_lists_exact_deactivate_forms():
-    setup = (REPO / "setup_usb.sh").read_text()
-    assert "safe_mode.py deactivate *\n" not in setup
-    assert "safe_mode.py deactivate --unless-pending\n" in setup
-    assert "safe_mode.py deactivate\n" in setup
-    assert "safe_mode.py activate\n" in setup
+def test_manual_stability_commands_match_installed_sudoers(tmp_path):
+    setup = (REPO / "setup_usb.sh").read_text().replace("$GADGET_DIR", str(REPO))
+    rules = {line for line in setup.splitlines() if "NOPASSWD:" in line and "safe_mode.py" in line}
+    helper = f"/usr/bin/python3 -I {HELPER}"
+    assert rules == {f"$TARGET_USER ALL=(ALL) NOPASSWD: {helper} {action}"
+                     for action in ("activate", "deactivate")}
+    for functions, commands, actions in (
+        (_present_functions(), "deactivate_usb_stability; activate_usb_stability", ["deactivate", "activate"]),
+        (_edit_functions(), "deactivate_usb_stability", ["deactivate"]),
+    ):
+        log = tmp_path / "calls"
+        log.write_text("")
+        script = """
+set -eu
+SCRIPT_DIR="$1/scripts"
+log="$2"
+id() { echo 1000; }
+timeout() { echo "$*" >> "$log"; }
+"""
+        subprocess.run(["bash", "-c", script + functions + commands, "manual", REPO, log], check=True)
+        calls = log.read_text().splitlines()
+        assert calls == [f"30 sudo -n {helper} {action}" for action in actions]
 
 
 def test_non_boot_present_deactivates_before_configfs_writes():
@@ -954,22 +966,12 @@ deactivate_usb_stability
     assert result.stdout.splitlines() == ["5", "5", "5"]
 
 
-def test_web_startup_checks_exact_sudo_commands(monkeypatch):
-    from web_control import _check_stability_access
+def test_installed_web_service_runs_as_root():
+    from configparser import ConfigParser
 
-    checked = []
-    monkeypatch.setattr(os, "geteuid", lambda: 1000)
-
-    def query(cmd, **kwargs):
-        checked.append(cmd)
-        return subprocess.CompletedProcess(cmd, int("--unless-pending" in cmd))
-
-    assert not _check_stability_access(str(REPO), query)
-    setup = (REPO / "setup_usb.sh").read_text().replace("$GADGET_DIR", str(REPO))
-    assert len(checked) == 3
-    for cmd in checked:
-        assert cmd[:5] == ["sudo", "-n", "-l", "/usr/bin/python3", "-I"]
-        assert "NOPASSWD: " + " ".join(cmd[3:]) + "\n" in setup
+    unit = ConfigParser()
+    unit.read(REPO / "templates/gadget_web.service")
+    assert unit["Service"]["User"] == "root"
 
 
 _actual_timer_query = safe.primary_timer_active
@@ -1185,18 +1187,6 @@ deactivate_usb_stability
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
     assert result.returncode == 0, result.stderr
     assert "Poisoned" in result.stderr
-
-
-def test_missing_stability_permissions_are_visible_until_restart(monkeypatch):
-    from flask import render_template
-    from web_control import app
-
-    with app.test_request_context("/"):
-        for missing in (True, False):
-            monkeypatch.setitem(app.config, "STABILITY_ACCESS_FAILED", missing)
-            for _ in range(2):
-                html = render_template("base.html")
-                assert ("Rerun setup_usb.sh before changing USB mode" in html) is missing
 
 
 def test_running_timer_defers_disconnect_until_callback_commits(run, monkeypatch):

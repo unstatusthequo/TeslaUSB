@@ -575,7 +575,7 @@ If a file change reports that USB reconnected but boot stability tracking was no
 
 The ten-minute timer is a fallback. After 600 seconds it may resolve the boot streak. It never counts as primary success. Exposure means the UDC is bound. The helper does not wait for the host to finish enumeration.
 
-Rerun setup after upgrading. The boot, timer and USB helpers use Python isolated mode (`-I`) and the web service checks the exact sudo commands at startup. Keep the installed checkout and its parent directories under trusted administration. Isolated mode excludes local imports but still executes the installed script as root.
+The boot, timer and USB helpers use Python isolated mode (`-I`). Keep the installed checkout and its parent directories under trusted administration. Isolated mode excludes local imports but still executes the installed script as root.
 
 On a `present_usb.sh --boot` retry, the shell allows five seconds for the helper. The helper allows up to four seconds for the state lock, state write and timer stop. It also limits that work to 4.5 seconds from process start, including Python startup. The remaining half second gives it time to record a failure. A stalled disk can still delay writes.
 
@@ -583,7 +583,9 @@ For mode changes and web refreshes, the helper allows ten seconds from process s
 
 If `deactivate` fails on a boot retry, TeslaUSB checks `/run/teslausb/primary-poisoned` for the current boot ID. It reuses a matching flag. Otherwise it tries to write the flag and checks again if the write fails or times out. `stable`, `commit`, and the fallback refuse while that flag matches the current boot, so the boot stays unresolved. After a timeout, presentation can proceed only if the helper confirms a matching runtime flag. A missing or unreadable flag stops the retry before TeslaUSB stops competing gadget services, unloads the legacy module or changes the USB gadget. The helper saves the revoked boot ID separately so a concurrent timer cannot undo the decision on the next boot. It also tries to remove the old marker even when the card has no space for the revocation. If the card is read-only, USB presentation can continue with the runtime flag alone. In that case a previously saved marker may survive a power loss. The flag lives in `/run` and clears on reboot. Edit, rebind, and a non-boot present still refuse when `deactivate` fails.
 
-The web service allows two seconds for each permission check. A slow response can trigger the same warning as missing permissions. If the dashboard or web service log warns about USB stability permissions, rerun setup before changing USB mode. The dashboard shows the warning until the web service restarts and verifies access. Upgrade the helper, `present_usb.sh`, both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units, and re-run setup so the new sudoers rule for `safe_mode.py` is installed. `present_usb.sh` calls `activate`. An old boot unit still calls bare `stable`, which fails closed before 600 seconds.
+Use the installed [web service](templates/gadget_web.service) for USB refreshes. It runs as root. A non-root web process refuses a refresh before it can cancel the stability timer or disconnect USB. If you already saved a file, the change stays on disk.
+
+Upgrade the helper, both USB scripts and the [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together. Rerun setup to install the helper permissions for manual use of `present_usb.sh` and `edit_usb.sh`. An old boot unit still calls bare `stable`, which fails closed before 600 seconds.
 
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 

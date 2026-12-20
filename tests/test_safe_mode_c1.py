@@ -167,10 +167,11 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def rebind_with(monkeypatch, tmp_path, helper, sleep=None, *, fail_rebind=False):
+def rebind_with(monkeypatch, tmp_path, helper, sleep=None, *, fail_rebind=False, euid=0):
     import subprocess
     from services import partition_mount_service as mounts
 
+    monkeypatch.setattr(mounts.os, "geteuid", lambda: euid)
     gadget = tmp_path / "gadget"
     gadget.mkdir(exist_ok=True)
     monkeypatch.setattr(mounts, "GADGET_DIR", str(gadget))
@@ -185,7 +186,9 @@ def rebind_with(monkeypatch, tmp_path, helper, sleep=None, *, fail_rebind=False)
         calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
         if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
             return helper(cmd)
-        if isinstance(cmd, list) and cmd and cmd[0] in ("sh", "sudo"):
+        if cmd[:3] == ["sudo", "-n", "sh"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "shell command not permitted")
+        if isinstance(cmd, list) and cmd and cmd[0] == "sh":
             text = " ".join(str(part) for part in cmd)
             if fail_rebind and 'echo "controller"' in text:
                 return subprocess.CompletedProcess(cmd, 1, "", "device unavailable")
@@ -1122,7 +1125,7 @@ def test_managed_disconnect_inventory():
         "scripts/edit_usb.sh": 3,
         "scripts/present_usb.sh": 5,
         "scripts/web/helpers/session.py": 1,
-        "scripts/web/services/partition_mount_service.py": 4,
+        "scripts/web/services/partition_mount_service.py": 2,
     }
 
 

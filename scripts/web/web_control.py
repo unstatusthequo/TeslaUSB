@@ -13,7 +13,6 @@ import threading
 
 from flask import Flask
 import os
-import subprocess
 
 # Configure logging to stderr (captured by systemd journal)
 logging.basicConfig(
@@ -176,28 +175,7 @@ def _start_teslacam_workers(teslacam):
         print(f"Warning: Cloud archive worker start failed: {e}")
 
 
-def _check_stability_access(directory, runner=subprocess.run):
-    """List privileges without changing USB state or running the helper."""
-    if os.geteuid() == 0:
-        return True
-    helper = os.path.join(directory, "scripts/web/helpers/safe_mode.py")
-    for args in (["activate"], ["deactivate"], ["deactivate", "--unless-pending"]):
-        try:
-            result = runner(
-                ["sudo", "-n", "-l", "/usr/bin/python3", "-I", helper, *args],
-                capture_output=True, timeout=2, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        if result.returncode:
-            return False
-    return True
-
-
 if __name__ == "__main__":
-    app.config["STABILITY_ACCESS_FAILED"] = not _check_stability_access(GADGET_DIR)
-    if app.config["STABILITY_ACCESS_FAILED"]:
-        print("ERROR: Cannot verify USB stability permissions. Rerun setup_usb.sh before changing USB mode.")
     print(f"Starting Tesla USB Gadget Web Control")
     print(f"Gadget directory: {GADGET_DIR}")
     print(f"Access the interface at: http://0.0.0.0:{WEB_PORT}/")

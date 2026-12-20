@@ -154,8 +154,6 @@ def finish():
         os.sync()
         helper = str(Path(__file__).with_name('safe_mode.py'))
         command = [sys.executable, '-I', helper, 'deactivate']
-        if os.geteuid() != 0:
-            command = ['sudo', '-n', '/usr/bin/python3', '-I', helper, 'deactivate']
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True, check=False, timeout=5,

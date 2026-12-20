@@ -1,6 +1,7 @@
 import errno
 import json
 import subprocess
+import sys
 from configparser import ConfigParser
 from pathlib import Path
 from uuid import UUID
@@ -102,6 +103,7 @@ def test_shutdown_unbinds_when_deactivate_fails(boot, monkeypatch, hang):
 
     def run(cmd, **kwargs):
         if 'deactivate' in cmd:
+            assert cmd[:2] == [sys.executable, '-I']
             assert flushed == ['\n']
             assert kwargs['timeout'] <= 5
             if hang:
