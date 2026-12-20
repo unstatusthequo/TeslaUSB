@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -181,11 +182,63 @@ def _clear_commit():
         os.close(directory)
 
 
+@contextmanager
+def _revocation_lock(mode):
+    # Poison writers must work even when boot_count.lock is wedged. They
+    # can publish concurrently, but cannot race a quarantine rename.
+    fd = os.open(os.path.join(STATE_DIR, "boot_revoked.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _revocation_identity():
+    try:
+        info = os.lstat(os.path.join(STATE_DIR, "boot_revoked"))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        print(f"Cannot identify USB revocation: {error}", file=sys.stderr)
+        return None
+    return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size]
+
+
+def _quarantine_revocation(previous, current):
+    identity = current.get("revocation_identity")
+    if not identity:
+        return
+    status = _revocation_id()
+    # A read error can hide a valid revocation for this boot. Require
+    # evidence that the same file survived a prior Linux boot.
+    if status == "unreadable":
+        if not previous or previous.get("revocation_identity") != identity:
+            return
+    elif status != "malformed":
+        return
+    path = os.path.join(STATE_DIR, "boot_revoked")
+    try:
+        with _revocation_lock(fcntl.LOCK_EX | fcntl.LOCK_NB):
+            if _revocation_identity() != identity or _runtime_poison() is not False:
+                return
+            destination = f"{path}.damaged.{UUID(current['boot_id']).hex}"
+            if os.path.lexists(destination):
+                raise FileExistsError(destination)
+            os.rename(path, destination)
+            _sync_published_state()
+    except OSError as error:
+        print(f"Cannot quarantine damaged USB revocation: {error}", file=sys.stderr)
+
+
 def _revocation_id():
-    # An unlocked poison writer can race a timer that is already publishing.
+    # A poison writer can race a timer that is already publishing.
     # Its independent revocation survives both the rename and loss of /run.
     try:
-        with open(os.path.join(STATE_DIR, "boot_revoked")) as stream:
+        path = os.path.join(STATE_DIR, "boot_revoked")
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return "unreadable"
+        with open(path) as stream:
             record = json.load(stream)
         return str(UUID(record["boot_id"]))
     except FileNotFoundError:
@@ -320,15 +373,11 @@ def check_and_increment():
         current = _fresh_boot_state(boot_id, count, recent[0])
         current["boot_times"] = recent
         _discard_abandoned_tokens(boot_id)
+        identity = _revocation_identity()
+        if identity:
+            current["revocation_identity"] = identity
         _write_state(current)
-        # Only a new boot can retire damaged evidence, after counting the
-        # previous attempt as unresolved. Same-boot retries return above.
-        if _revocation_id() == "malformed":
-            try:
-                os.unlink(os.path.join(STATE_DIR, "boot_revoked"))
-                _sync_published_state()
-            except OSError as error:
-                print(f"Cannot retire damaged revocation: {error}", file=sys.stderr)
+        _quarantine_revocation(state, current)
         try:
             _clear_commit()
         except OSError:
@@ -458,7 +507,8 @@ def poison_primary(reason):
     # A protected /run flag is enough to keep recording on a read-only card.
     # Persist revocation independently when the card still accepts writes.
     try:
-        _write_token(os.path.join(STATE_DIR, "boot_revoked"), {"boot_id": boot_id})
+        with _revocation_lock(fcntl.LOCK_SH):
+            _write_token(os.path.join(STATE_DIR, "boot_revoked"), {"boot_id": boot_id})
     except OSError as error:
         print(f"Could not persist USB revocation: {error}", file=sys.stderr)
     try:

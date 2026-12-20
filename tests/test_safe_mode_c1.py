@@ -890,6 +890,119 @@ def test_unreadable_revocation_is_preserved(run, tmp_path):
     assert record.is_dir() and safe._poisoned()
 
 
+@pytest.mark.parametrize("directory", [True, False])
+def test_persistent_unreadable_revocation_recovers_after_an_unresolved_boot(
+        run, tmp_path, monkeypatch, directory):
+    record = tmp_path / "boot_revoked"
+    assert run(1, 0) == (0, False)
+    if directory:
+        record.mkdir()
+        (record / "evidence").write_text("keep")
+    else:
+        record.write_text("keep")
+        original = open
+
+        def unreadable(path, *args, **kwargs):
+            if path == str(record) and record.exists():
+                raise OSError("I/O error")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(safe, "open", unreadable, raising=False)
+
+    assert run(2, 120) == run(2, 121) == (0, False)
+    assert safe._read_state()["count"] == 2 and safe._poisoned()
+    assert run(3, 650) == (0, False)
+    assert safe._read_state()["count"] == 2
+    assert finish_primary(run, 3, 760, run.arm(3, 660)) == (0, False)
+    assert run(4, 770) == (0, False)
+    assert safe._read_state()["count"] == 1
+    saved, = tmp_path.glob("boot_revoked.damaged.*")
+    assert (saved / "evidence" if directory else saved).read_text() == "keep"
+
+
+def test_quarantine_defers_to_revocation_writer(run, tmp_path):
+    import fcntl
+
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.write_text("{")
+    with (tmp_path / "boot_revoked.lock").open("w") as writer:
+        fcntl.flock(writer, fcntl.LOCK_SH)
+        assert run(2, 120) == (0, False)
+        assert record.read_text() == "{" and safe._poisoned()
+    assert run(3, 650) == (0, False)
+    assert not safe._poisoned()
+
+
+def test_replaced_unreadable_record_needs_its_own_boot(run, tmp_path):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.mkdir()
+    assert run(2, 120) == (0, False)
+    record.rename(tmp_path / "first")
+    record.mkdir()
+    assert run(3, 650) == (0, False)
+    assert record.is_dir() and safe._poisoned()
+
+
+def test_nonregular_revocation_is_never_opened(run, tmp_path, monkeypatch):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    os.mkfifo(record)
+
+    def regular_only(path, *args, **kwargs):
+        if path == str(record):
+            pytest.fail("reading the FIFO would hang boot")
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(safe, "open", regular_only, raising=False)
+    assert run(2, 120) == (0, False)
+    assert safe._poisoned()
+
+
+def test_failed_quarantine_retries_only_next_boot(run, tmp_path, monkeypatch, capsys):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.write_text("{")
+    rename = os.rename
+
+    def full(src, dst):
+        if Path(src) == record:
+            raise OSError("disk full")
+        return rename(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", full)
+        assert run(2, 120) == (0, False)
+    assert "disk full" in capsys.readouterr().err
+    assert run(2, 121) == (0, False)
+    assert record.read_text() == "{" and safe._poisoned()
+    assert run(3, 650) == (0, False)
+    assert not safe._poisoned()
+
+
+def test_boot_check_cannot_retire_concurrent_revocation(run, tmp_path, monkeypatch):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.write_text("{")
+    flag = tmp_path / "poison"
+    monkeypatch.setattr(safe, "POISON_FILE", str(flag))
+    read = safe._revocation_id
+    published = []
+
+    def concurrent():
+        result = read()
+        if not published and safe._read_state()["boot_id"] == safe._boot_id():
+            published.append(safe.poison_primary("retry"))
+        return result
+
+    monkeypatch.setattr(safe, "_revocation_id", concurrent)
+    assert run(2, 120) == (0, False)
+    assert published == [True]
+    flag.unlink()
+    assert read() == safe._boot_id()
+
+
 @pytest.mark.parametrize("name", ["boot_commit", "boot_revoked"])
 def test_interrupted_token_is_reclaimed_only_on_a_later_boot(run, tmp_path, monkeypatch, name):
     assert run(1, 0) == (0, False)
