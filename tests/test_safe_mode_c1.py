@@ -1146,3 +1146,74 @@ def test_only_shared_refresh_helper_calls_rebind_directly():
             if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "rebind_usb_gadget":
                 callers.append(str(path.relative_to(web)))
     assert callers == ["services/wrap_service.py"]
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_damaged_revocation_does_not_block_fallback_forever(
+        run, tmp_path, monkeypatch, unreadable):
+    import json
+
+    record = tmp_path / "boot_revoked"
+    record.write_text("{")
+    rename = os.rename
+
+    def refuse_quarantine(src, dst):
+        if Path(src) == record:
+            raise OSError("cannot quarantine")
+        return rename(src, dst)
+
+    def read(path, *args, **kwargs):
+        if unreadable and Path(path) == record:
+            raise OSError("cannot read revocation")
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(safe, "open", read, raising=False)
+    monkeypatch.setattr(os, "rename", refuse_quarantine)
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert safe._read_state()["count"] == 2
+    generation = run.arm(2, 70)
+    assert run(2, 170, f"stable {generation}") == (1, False)
+    assert run(2, 659, "fallback") == (1, False)
+    assert run(2, 660, "fallback") == (0, False)
+    assert json.loads((tmp_path / "boot_commit").read_text())["kind"] == "fallback"
+    # The next boot's wall clock can roll back on a Pi without an RTC.
+    assert run(3, 120) == (0, False)
+    assert safe._read_state()["count"] == 1
+    assert record.read_text() == "{"
+
+
+@pytest.mark.parametrize("replace_after_commit", [False, True])
+def test_new_unreadable_revocation_still_blocks_fallback(
+        run, tmp_path, replace_after_commit):
+    assert run(1, 0) == (0, False)
+    record = tmp_path / "boot_revoked"
+    record.mkdir()
+    assert run(2, 60) == (0, False)
+    if replace_after_commit:
+        assert run(2, 660, "fallback") == (0, False)
+    record.rename(tmp_path / "old")
+    record.mkdir()
+    if not replace_after_commit:
+        assert run(2, 660, "fallback") == (1, False)
+    assert run(3, 120) == (2, True)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_revocation_change_during_fallback_refuses_credit(run, tmp_path, monkeypatch, when):
+    record = tmp_path / "boot_revoked"
+    record.mkdir()
+    assert run(1, 0) == (0, False)
+    replace = os.replace
+
+    def race(src, dst):
+        assert Path(dst) == tmp_path / "boot_commit"
+        if when == "after":
+            replace(src, dst)
+        record.rename(tmp_path / "old")
+        record.mkdir()
+        if when == "before":
+            replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", race)
+    assert run(1, 600, "fallback") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
