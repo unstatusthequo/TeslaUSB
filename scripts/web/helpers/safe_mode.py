@@ -423,7 +423,7 @@ def _invalidate_locked(state):
         return False
 
 
-def _arm(*, cutoff=None):
+def _arm(*, pending_timer=False):
     state = _same_boot_state()
     if (
         not state
@@ -434,7 +434,7 @@ def _arm(*, cutoff=None):
     ):
         return None
     armed = _boot_seconds()
-    if cutoff is not None and armed >= cutoff:
+    if pending_timer and armed >= ARM_CUTOFF_S:
         if state.get("bound"):
             _invalidate_locked(state)
         return None
@@ -443,18 +443,21 @@ def _arm(*, cutoff=None):
     # after a failed drop would credit the previous presentation.
     state["activation"] = int(state.get("activation") or 0) + 1
     state["armed_boot_s"] = armed
-    state["bound"] = True
+    # Reserve the generation before systemd can see it. Until scheduling
+    # finishes on time, neither a callback nor a retry may use this bind.
+    state["bound"] = not pending_timer
     try:
         _write_state(state)
     except OSError:
         _invalidate_locked(previous)
         return None
-    return state["activation"]
+    return state
 
 
 def arm():
     with _locked():
-        return _arm()
+        state = _arm()
+        return state["activation"] if state else None
 
 
 def _drop():
@@ -698,7 +701,7 @@ def schedule_primary_timer(generation, deadline=None):
     )
     result = _run_timer_command(
         [
-            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect", "--no-block",
+            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect",
             "--on-active=95s", "--timer-property=AccuracySec=1s",
             "/bin/sh", "-c", command,
         ],
@@ -782,22 +785,24 @@ def activate(keep_live=False):
                 poison_primary("could not invalidate the USB timer")
             print("USB activation was not scheduled: pending timer cancel failed or timed out.", file=sys.stderr)
             return False
-        generation = _arm(cutoff=ARM_CUTOFF_S)
-        if generation is None:
+        state = _arm(pending_timer=True)
+        if state is None:
             print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
-        scheduled = schedule_primary_timer(generation, deadline)
-        if scheduled and _boot_seconds() < ARM_CUTOFF_S:
-            return True
-        # A late or timed-out request can leave a live unit behind. Revoke
-        # credit before trying to stop it, since the stop can also time out.
-        state = _same_boot_state()
-        if state and not _invalidate_locked(state):
-            poison_primary("could not invalidate the USB timer")
-        if scheduled:
+        if not schedule_primary_timer(state["activation"], deadline):
+            print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
+        elif _boot_seconds() >= ARM_CUTOFF_S:
             print("USB timer scheduling reached the arm cutoff.", file=sys.stderr)
         else:
-            print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
+            state["bound"] = True
+            try:
+                _write_state(state)
+                return True
+            except OSError as error:
+                print(f"Could not confirm USB timer scheduling: {error}", file=sys.stderr)
+
+        if not _invalidate_locked(state):
+            poison_primary("could not invalidate the USB timer")
         cancel_primary_timer(start + CLEANUP_CUTOFF_S, reset=False)
         return False
 
