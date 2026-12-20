@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
 REBIND_DEFERRED = "deferred"
+STABILITY_WARNING = "USB reconnected. Boot stability tracking was not confirmed. Check that Dashcam is recording."
 SESSION_DIR = "/var/lib/teslausb"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
@@ -1195,8 +1196,6 @@ def _rebind_in_session(delay_seconds):
             timeout=5
         )
 
-        if result.returncode == 0:
-            note_stability(["activate"])
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")
@@ -1205,6 +1204,8 @@ def _rebind_in_session(delay_seconds):
             if music_img_path and os.path.isfile(music_img_path):
                 _restore_lun_backing(music_img_path, max_retries=3, lun_number=2)
             return False, f"Failed to rebind UDC: {stderr}"
+
+        activation = note_stability(["activate"])
 
         # Step 5: Verify rebind was successful
         result = subprocess.run(
@@ -1231,6 +1232,8 @@ def _rebind_in_session(delay_seconds):
                     if not _restore_lun_backing(music_img_path, max_retries=3, lun_number=2):
                         logger.warning("Music LUN backing verification failed after rebind")
 
+                if activation is None or activation.returncode != 0:
+                    return True, STABILITY_WARNING
                 return True, "USB gadget rebound successfully"
             else:
                 logger.error(f"UDC verification failed: expected '{udc_device}', got '{current_udc}'")

@@ -191,7 +191,7 @@ REBIND_WARNING = "USB refresh failed. Check that Dashcam is recording."
 
 def safe_rebind_usb_gadget():
     """Report USB status separately from the file change already on disk."""
-    from services.partition_mount_service import REBIND_DEFERRED, rebind_usb_gadget
+    from services.partition_mount_service import REBIND_DEFERRED, STABILITY_WARNING, rebind_usb_gadget
     try:
         success, msg = rebind_usb_gadget()
     except Exception:
@@ -200,6 +200,8 @@ def safe_rebind_usb_gadget():
     if not success:
         logger.warning("USB rebind failed after file change: %s", msg)
         return REBIND_WARNING
+    if msg == STABILITY_WARNING:
+        return msg
     if msg == REBIND_DEFERRED:
         logger.warning("USB rebind deferred until next reconnect")
         return RECONNECT_NOTE

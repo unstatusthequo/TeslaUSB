@@ -441,7 +441,7 @@ def test_poison_deactivate_writes_the_flag_before_returning(run, monkeypatch, tm
 
     poison = tmp_path / "primary-poisoned"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     assert run(1, 20, "deactivate --poison") == (2, False)
@@ -456,7 +456,7 @@ def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path)
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     monkeypatch.setattr(safe, "POISON_FILE", str(blocker / "primary-poisoned"))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 20, "deactivate --poison") == (1, False)
@@ -755,6 +755,54 @@ sys.exit(sm.deactivate())
     assert not session.UDC.read_text().strip()
 
 
+def test_boot_retry_shares_cancel_budget_after_lock_wait(run, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    poison = tmp_path / "poison"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    now = 0
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
+    drop = safe._drop
+
+    def delayed_drop():
+        nonlocal now
+        now += 2.5  # Time already spent getting the lock and writing state.
+        return drop()
+
+    def systemctl(cmd, *, timeout, **kwargs):
+        nonlocal now
+        duration = 0.5 if cmd[1] == "stop" else 6
+        now += min(duration, timeout)
+        if duration > timeout:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe, "_drop", delayed_drop)
+    monkeypatch.setattr(safe.subprocess, "run", systemctl)
+    assert run(1, 20, "deactivate --poison")[0] == 0
+    assert now < 5
+    assert not poison.exists()
+    assert not safe._read_state()["bound"]
+
+
+def test_boot_retry_slow_stop_poisons_before_shell_timeout(run, monkeypatch, tmp_path):
+    monkeypatch.setattr(safe, "POISON_FILE", str(tmp_path / "poison"))
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    waits = []
+
+    def systemctl(cmd, *, timeout, **kwargs):
+        waits.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(safe.subprocess, "run", systemctl)
+    assert run(1, 20, "deactivate --poison")[0] == 2
+    assert safe._runtime_poison() is True
+    assert waits and sum(waits) < 5
+
+
 def test_boot_retry_limits_both_prebind_commands():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic
@@ -821,7 +869,7 @@ def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp
     monkeypatch.setattr(safe, "_write_token", lambda path, token:
                         write_token(path, token) if path == str(poison) else readonly())
     monkeypatch.setattr(safe, "_clear_commit", readonly)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
     assert run(1, 20, "deactivate --poison")[0] == 2
     assert poison.exists()
     assert run(1, 120, "stable 1")[0] == 1

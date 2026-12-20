@@ -256,6 +256,7 @@ def test_post_commit_rebind_at_120s_unbinds(run, monkeypatch, tmp_path):
     clock["now"] = 120.0
     (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
     assert ok, message
+    assert message == "USB gadget rebound successfully"
     assert any(
         any(isinstance(part, str) and 'echo ""' in part for part in cmd)
         for cmd in calls
@@ -337,16 +338,27 @@ def test_early_rebind_still_deactivates(monkeypatch, tmp_path):
     assert any("deactivate" in cmd for cmd in calls)
 
 
-def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_path):
+@pytest.mark.parametrize("timeout", [True, False])
+def test_arm_failure_after_bind_reports_reconnect_and_warning(monkeypatch, tmp_path, timeout):
     import subprocess
 
     def helper(cmd):
         if "activate" in cmd:
-            raise subprocess.TimeoutExpired(cmd, 5)
+            if timeout:
+                raise subprocess.TimeoutExpired(cmd, 5)
+            return subprocess.CompletedProcess(cmd, 1, "", "arm refused")
         return subprocess.CompletedProcess(cmd, 0, "1\n", "")
 
-    (ok, message), _ = rebind_with(monkeypatch, tmp_path, helper)
-    assert ok, message
+    from services import lock_chime_service, mode_service, partition_mount_service as mounts, wrap_service
+
+    result, _ = rebind_with(monkeypatch, tmp_path, helper)
+    assert result[0] and "stability" in result[1]
+    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda **kwargs: result)
+    assert wrap_service.safe_rebind_usb_gadget() == result[1]
+    monkeypatch.setattr(mode_service, "current_mode", lambda: "present")
+    monkeypatch.setattr(mounts, "quick_edit_part2", lambda *a, **kw: (True, "Saved"))
+    ok, msg = lock_chime_service.set_active_chime("test.wav", None)
+    assert ok and result[1] in msg
 
 
 def test_commit_refuses_when_sync_crosses_150(run, monkeypatch):

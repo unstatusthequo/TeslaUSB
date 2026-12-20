@@ -1056,7 +1056,9 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
         (success: bool, message: str)
     """
     from services.mode_service import current_mode
-    from services.partition_mount_service import REBIND_DEFERRED, quick_edit_part2, rebind_usb_gadget
+    from services.partition_mount_service import (
+        REBIND_DEFERRED, STABILITY_WARNING, quick_edit_part2, rebind_usb_gadget,
+    )
     from config import LOCK_CHIME_FILENAME, CHIMES_FOLDER
 
     mode = current_mode()
@@ -1125,6 +1127,8 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
             rebind_success, rebind_msg = rebind_usb_gadget(delay_seconds=2)
 
             if rebind_success:
+                if rebind_msg == STABILITY_WARNING:
+                    return True, f"{message} ({rebind_msg})"
                 if rebind_msg == REBIND_DEFERRED:
                     logger.warning("Chime saved. USB rebind deferred; applies on next reconnect.")
                     return True, message + " (applies on next reconnect)"

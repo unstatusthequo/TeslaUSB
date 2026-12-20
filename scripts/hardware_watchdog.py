@@ -101,6 +101,10 @@ def observe(root):
     except ValueError:
         print("WARNING: watchdog0 active but owner or timeout unverified.")
         return None
+    if not owners:
+        print("WARNING: watchdog0 active with no visible holder. Ownership is unverified. "
+              "The Pi may reset unexpectedly. Check PID 1 and watchdog.service immediately.")
+        return None
     if len(owners) != 1 or timeout <= 0 or not watchdog_fd(owners[0][2], root):
         print("WARNING: watchdog0 active but owner or timeout unverified.")
         return None

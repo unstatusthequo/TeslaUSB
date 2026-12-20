@@ -37,6 +37,8 @@ ARM_MARGIN_S = 10
 ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
 REBIND_BUDGET_S = 20
 LOCK_WAIT_S = 3
+# The boot shell allows five seconds including interpreter startup and poison.
+BOOT_CANCEL_BUDGET_S = 4
 
 
 def _boot_id():
@@ -625,31 +627,40 @@ def _systemctl_done(result):
     return result.returncode in (0, 5)
 
 
-def _run_timer_command(command):
+def _run_timer_command(command, deadline=None):
+    timeout = 10 if deadline is None else deadline - _clock.monotonic()
+    if timeout <= 0:
+        print(f"Timer command {command[0]} missed its deadline.", file=sys.stderr)
+        return None
     try:
         return subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=10,
+            command, capture_output=True, text=True, check=False, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"Timer command {command[0]} failed: {error}", file=sys.stderr)
         return None
 
 
-def cancel_primary_timer():
+def cancel_primary_timer(deadline=None):
     """Stop a pending primary timer. reset-failed is best effort."""
     # systemctl returns one status for the whole stop. A collected timer can
-    # make that status 5 even when the service stop failed. The drop runs first,
-    # and a leftover unit name makes the next systemd-run fail closed.
+    # mask a service failure with status 5. Accept absence because a dropped
+    # generation cannot commit and a name conflict blocks the next schedule.
     stopped = _run_timer_command(
         ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+        deadline,
     )
+    cancelled = stopped is not None and _systemctl_done(stopped)
+    if deadline is not None and not cancelled:
+        return False
     reset = _run_timer_command(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+        deadline,
     )
     if reset is None or reset.returncode != 0:
         detail = "timed out" if reset is None else (reset.stderr or reset.returncode)
         print(f"reset-failed did not clear the primary timer: {detail}", file=sys.stderr)
-    return stopped is not None and _systemctl_done(stopped)
+    return cancelled
 
 
 def schedule_primary_timer(generation):
@@ -713,6 +724,10 @@ def activate(keep_live=False):
                 return True
         now = _boot_seconds()
         if now >= ARM_CUTOFF_S:
+            # Reconnecting after a committed boot needs no new timer.
+            if (not keep_live and state and not state.get("bound")
+                    and not _legacy(state) and _resolved(state)):
+                return True
             if not keep_live and state and state.get("bound"):
                 _invalidate_locked(state)
             print(
@@ -754,6 +769,7 @@ def deactivate(poison_on_failure=False, unless_pending=False):
     3 when a pending window must stay in place, and 1 when the caller must
     leave the gadget unchanged.
     """
+    deadline = _clock.monotonic() + BOOT_CANCEL_BUDGET_S if poison_on_failure else None
     timeout = LOCK_WAIT_S if poison_on_failure else None
     try:
         with _locked(timeout):
@@ -762,10 +778,12 @@ def deactivate(poison_on_failure=False, unless_pending=False):
                 if now < PRIMARY_DEADLINE and now + REBIND_BUDGET_S >= ARM_CUTOFF_S:
                     return 3
             dropped = _drop()
-            cancelled = cancel_primary_timer()
-            if dropped and (cancelled or not poison_on_failure):
+            if not poison_on_failure:
+                cancel_primary_timer()
+                return 0 if dropped else 1
+            if dropped and cancel_primary_timer(deadline):
                 return 0
-            if poison_on_failure and poison_primary("boot retry deactivate failed"):
+            if poison_primary("boot retry deactivate failed"):
                 return 2
             return 1
     except Exception as error:
