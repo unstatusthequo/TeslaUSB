@@ -323,8 +323,8 @@ def test_slow_rebind_at_24_9_can_miss_the_cutoff(run, monkeypatch, tmp_path):
         any(isinstance(part, str) and 'echo ""' in part for part in cmd)
         for cmd in calls
     )
-    assert safe._read_state()["activation"] != generation or safe._read_state()["bound"] is False
-    assert finish_primary(run, 1, 141, safe._read_state().get("activation") or generation)[0] == 1
+    assert safe._read_state()["bound"] is False
+    assert finish_primary(run, 1, 141, generation)[0] == 1
 
 
 def test_early_rebind_still_deactivates(monkeypatch, tmp_path):

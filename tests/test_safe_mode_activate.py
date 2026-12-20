@@ -68,19 +68,44 @@ def test_failed_drop_and_arm_do_not_credit_the_old_generation(run, monkeypatch):
     assert run(1, 125, f"stable {generation}") == (1, False)
 
 
-def test_failed_stable_shell_does_not_run_commit(tmp_path):
-    stub = tmp_path / "helper"
-    marker = tmp_path / "commit-ran"
-    stub.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1\" = stable ]; then exit 1; fi\n"
-        f"echo ran > {marker}\n"
+@pytest.mark.parametrize("status", [0, 1])
+def test_scheduled_command_commits_only_after_success(tmp_path, monkeypatch, status):
+    helper = tmp_path / "stability helper.py"
+    helper.write_text(
+        "import sys\n"
+        "with open('actions', 'a') as log: print(*sys.argv[1:], file=log)\n"
+        f"sys.exit({status} if sys.argv[1] == 'stable' else 0)\n"
     )
-    stub.chmod(0o755)
-    command = f"{stub} stable 1 && exec {stub} commit 1"
-    result = subprocess.run(["/bin/sh", "-c", command], check=False)
-    assert result.returncode == 1
-    assert not marker.exists()
+    commands = []
+
+    def capture(cmd, deadline):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(safe, "__file__", str(helper))
+    monkeypatch.setattr(safe, "_run_timer_command", capture)
+    assert safe.schedule_primary_timer(7)
+    command, = commands
+    result = subprocess.run(command[command.index("/bin/sh"):], cwd=tmp_path, timeout=5)
+    assert result.returncode == status
+    expected = ["stable 7"] if status else ["stable 7", "commit 7"]
+    assert (tmp_path / "actions").read_text().splitlines() == expected
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process clock")
+def test_process_start_includes_interpreter_startup():
+    import sys
+    import time
+
+    before = time.monotonic()
+    output = subprocess.check_output([
+        sys.executable, "-B", "-c",
+        "import safe_mode, time; print(time.monotonic()); "
+        "time.sleep(0.1); print(safe_mode._process_start())",
+    ], cwd=HELPER.parent, text=True, timeout=5)
+    tick = 1 / os.sysconf("SC_CLK_TCK")
+    imported, started = map(float, output.splitlines())
+    assert before - 2 * tick <= started <= imported
 
 
 def _stub_helper(directory, log, fail):

@@ -198,9 +198,15 @@ def test_only_successful_usb_start_arms_short_timer_and_recovery_keeps_ap():
     assert fallback_cmd[-4:] == ["/usr/bin/python3", "-I", helper, "fallback"]
 
 
-@pytest.mark.parametrize("reset", [15, 60], ids=["bcm2835-clamp", "trixie"])
-def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch, reset):
+@pytest.mark.parametrize("clamped", [True, False], ids=["bcm2835-clamp", "trixie"])
+def test_watchdog_resets_and_recording_cuts_across_clock_jumps(run, tmp_path, monkeypatch, clamped):
     from helpers import session
+    from scripts.hardware_watchdog import RUNTIME_DROPIN_TEXT
+
+    runtime = ConfigParser()
+    runtime.read_string(RUNTIME_DROPIN_TEXT)
+    assert runtime["Manager"]["RuntimeWatchdogSec"] == "60s"
+    reset = 15 if clamped else int(runtime["Manager"]["RuntimeWatchdogSec"][:-1])
 
     usb = unit("present_usb_on_boot")["Service"]
     helper = Path(__file__).resolve().parents[1] / "scripts/web/helpers/safe_mode.py"

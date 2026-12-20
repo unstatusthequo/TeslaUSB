@@ -523,6 +523,36 @@ esac""")
     assert not trace
 
 
+def test_boot_retry_reuses_real_helper_flag_after_failed_stop(present, tmp_path):
+    gadget = tmp_path / "sys/kernel/config/usb_gadget/teslausb"
+    gadget.mkdir(parents=True)
+    (gadget / "UDC").touch()
+    boot = "00000000-0000-0000-0000-000000000001"
+    (tmp_path / "boot_id").write_text(boot)
+    command(tmp_path / "id", "echo 0")
+    command(tmp_path / "systemctl", 'if [[ "$1" == stop ]]; then exit 1; fi')
+    helper = tmp_path / "scripts/web/helpers/safe_mode.py"
+    helper.write_text(f"""
+import os, sys
+sys.path.insert(0, {str(ROOT / 'scripts/web/helpers')!r})
+import safe_mode as sm
+root = {str(tmp_path)!r}
+sm.STATE_DIR = root
+sm.STATE_FILE = root + "/boot_count"
+sm.BOOT_ID_FILE = root + "/boot_id"
+sm.POISON_FILE = root + "/flag"
+sm.os.geteuid = lambda: 0
+with open(os.environ["TRACE"], "a") as log:
+    print(*sys.argv[1:], file=log)
+sys.exit(sm.main())
+""")
+    trace, message = present("--boot", enabled=False)
+    assert trace == ["deactivate --poison", "confirm-poison", "bind"]
+    assert "Poisoned primary credit" in message
+    for name in ("flag", "boot_revoked"):
+        assert json.loads((tmp_path / name).read_text())["boot_id"] == boot
+
+
 def test_boot_retry_without_confirmed_flag_preserves_other_gadgets(present, tmp_path):
     gadget = tmp_path / "sys/kernel/config/usb_gadget/teslausb"
     gadget.mkdir(parents=True)
