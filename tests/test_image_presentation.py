@@ -537,4 +537,4 @@ case "$*" in
 esac""")
     trace, message = present("--boot", rc=1)
     assert "Leaving the gadget unchanged" in message
-    assert trace == ["--poison", "boot retry deactivate rc=1", "confirm-poison"]
+    assert trace == ["--poison", "confirm-poison", "boot retry deactivate rc=1", "confirm-poison"]

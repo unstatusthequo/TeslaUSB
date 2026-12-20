@@ -885,6 +885,24 @@ def test_boot_retry_slow_stop_poisons_before_shell_timeout(run, monkeypatch, tmp
     assert waits and sum(waits) < 5
 
 
+def test_boot_retry_confirms_existing_flag_without_rewriting():
+    script = _present_functions() + """
+BOOT_MODE=1 HAD_GADGET=1
+run_safe_mode() {
+  echo "$1"
+  case "$1" in
+    deactivate) return 2 ;;
+    confirm-poison) return 0 ;;
+    poison) return 124 ;;
+  esac
+}
+deactivate_usb_stability
+"""
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == ["deactivate", "confirm-poison"]
+
+
 def test_poisoned_retry_skips_activation_after_bind():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1
@@ -894,11 +912,11 @@ activate_usb_stability
 """
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
     assert result.returncode == 0
-    assert result.stderr.splitlines()[:2] == ["deactivate", "poison"]
+    assert result.stderr.splitlines()[:3] == ["deactivate", "confirm-poison", "poison"]
     assert "activate" not in result.stderr.splitlines()
 
 
-def test_boot_retry_limits_both_prebind_commands():
+def test_boot_retry_limits_each_prebind_command():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic
 timeout() { echo "$1" >&3; [[ "$*" == *" poison "* ]] && return 0; return 124; }
@@ -907,7 +925,7 @@ deactivate_usb_stability
     result = subprocess.run(["bash", "-c", "exec 3>&1\n" + script],
                             text=True, capture_output=True, timeout=3)
     assert result.returncode == 0
-    assert result.stdout.splitlines() == ["5", "5"]
+    assert result.stdout.splitlines() == ["5", "5", "5"]
 
 
 def test_web_startup_checks_exact_sudo_commands(monkeypatch):
@@ -970,8 +988,87 @@ def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp
     assert run(1, 120, "stable 1")[0] == 1
 
 
+@pytest.mark.parametrize("service,expected", [
+    ("active", 3), ("activating", 3), ("inactive", 0), ("failed", 0),
+    ("", 3), ("deactivating", 3),
+])
+def test_elapsed_timer_protects_running_callback(run, monkeypatch, service, expected):
+    def query(cmd, deadline=None):
+        if cmd[1] != "show":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[-1].endswith(".timer"):
+            return subprocess.CompletedProcess(cmd, 0, "elapsed", "")
+        assert cmd[-1] == "teslausb-primary-stable.service"
+        assert "--property=ActiveState" in cmd
+        return subprocess.CompletedProcess(cmd, 0, service, "")
+
+    monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
+    monkeypatch.setattr(safe, "_run_timer_command", query)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 110, "deactivate --unless-pending")[0] == expected
+    assert safe._read_state()["bound"] is (expected == 3)
+    if expected == 3:
+        assert run(1, 111, f"stable {generation}")[0] == 0
+        assert run(1, 112, f"commit {generation}")[0] == 0
+
+
+@pytest.mark.parametrize("query_delay", [0.01, 4])
+def test_rebind_with_slow_systemctl(run, monkeypatch, query_delay):
+    from types import SimpleNamespace
+
+    assert run(1, 0) == (0, False)
+    old = run.arm(1, 10)
+    now = 24.9
+    calls = []
+
+    def command(cmd, *, timeout, **kwargs):
+        nonlocal now
+        calls.append(cmd[1] if cmd[0] == "systemctl" else cmd[0])
+        duration = query_delay if cmd[1] == "show" else 4
+        now += min(duration, timeout)
+        if timeout < duration:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0, "waiting", "")
+
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: now)
+    monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
+    monkeypatch.setattr(safe.subprocess, "run", command)
+    if query_delay == 4:
+        assert safe.deactivate(unless_pending=True) == 3
+        assert calls == ["show"]
+        assert safe._read_state()["bound"]
+        return
+    assert safe.deactivate(unless_pending=True) == 0
+    now += 2
+    assert safe.activate()
+    assert now < 45
+    assert calls.count("reset-failed") == 1
+    assert safe._read_state()["activation"] != old
+
+
+def test_ordinary_stop_uses_remaining_time_after_startup(run, monkeypatch):
+    from types import SimpleNamespace
+
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    waits = []
+
+    def blocked(cmd, *, timeout, **kwargs):
+        waits.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(safe, "_process_start", lambda: 0)
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: 2))
+    monkeypatch.setattr(safe.subprocess, "run", blocked)
+    assert run(1, 20, "deactivate")[0] == 0
+    assert not safe._read_state()["bound"]
+    assert waits and sum(waits) <= 2.5
+
+
 def test_elapsed_timer_is_not_waiting(monkeypatch):
-    for status, expected in [("waiting", True), ("elapsed", False), ("dead", False), ("", None)]:
+    for status, expected in [("waiting", True), ("dead", False), ("", None)]:
         monkeypatch.setattr(safe, "_run_timer_command",
                             lambda cmd, deadline=None: subprocess.CompletedProcess(cmd, 0, status, ""))
         assert _actual_timer_query() is expected
@@ -1051,7 +1148,12 @@ def test_retry_after_helper_timeout_requires_current_boot_flag(tmp_path, monkeyp
 def test_retry_can_confirm_flag_after_both_writers_time_out():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic
-timeout() { [[ "$*" == *" confirm-poison" ]] && return 0; return 124; }
+attempted=0
+timeout() {
+    if [[ "$*" == *" poison "* ]]; then attempted=1; fi
+    if [[ "$*" == *" confirm-poison" && "$attempted" == 1 ]]; then return 0; fi
+    return 124
+}
 deactivate_usb_stability
 """
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
