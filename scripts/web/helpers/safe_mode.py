@@ -37,8 +37,19 @@ ARM_MARGIN_S = 10
 ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
 REBIND_BUDGET_S = 20
 LOCK_WAIT_S = 3
-# This budget starts in deactivate. The shell separately limits the whole process to five seconds.
 BOOT_CANCEL_BUDGET_S = 4
+BOOT_CANCEL_CUTOFF_S = 4.5  # Reserve half a second for the flag before timeout 5.
+ACTIVATE_BUDGET_S = 25
+CLEANUP_CUTOFF_S = 28
+
+
+def _process_start():
+    """Linux reports field 22 in boot ticks, including interpreter startup."""
+    with open("/proc/self/stat") as stat_file:
+        ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
+    start = ticks / os.sysconf("SC_CLK_TCK")
+    now = _clock.monotonic()
+    return now - (_clock.clock_gettime(_clock.CLOCK_BOOTTIME) - start)
 
 
 def _boot_id():
@@ -628,7 +639,7 @@ def _systemctl_done(result):
 
 
 def _run_timer_command(command, deadline=None):
-    timeout = 10 if deadline is None else deadline - _clock.monotonic()
+    timeout = 10 if deadline is None else min(10, deadline - _clock.monotonic())
     if timeout <= 0:
         print(f"Timer command {command[0]} missed its deadline.", file=sys.stderr)
         return None
@@ -641,7 +652,7 @@ def _run_timer_command(command, deadline=None):
         return None
 
 
-def cancel_primary_timer(deadline=None):
+def cancel_primary_timer(deadline=None, *, reset=True):
     """Stop a pending primary timer. reset-failed is best effort."""
     # systemctl returns one status for the whole stop. A collected timer can
     # mask a service failure with status 5. Accept absence because a dropped
@@ -651,19 +662,20 @@ def cancel_primary_timer(deadline=None):
         deadline,
     )
     cancelled = stopped is not None and _systemctl_done(stopped)
-    if deadline is not None:
+    if not reset:
         # The next activation resets failed units before scheduling a new timer.
         return cancelled
-    reset = _run_timer_command(
+    result = _run_timer_command(
         ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+        deadline,
     )
-    if reset is None or reset.returncode != 0:
-        detail = "timed out" if reset is None else (reset.stderr or reset.returncode)
+    if result is None or result.returncode != 0:
+        detail = "timed out" if result is None else (result.stderr or result.returncode)
         print(f"reset-failed did not clear the primary timer: {detail}", file=sys.stderr)
     return cancelled
 
 
-def schedule_primary_timer(generation):
+def schedule_primary_timer(generation, deadline=None):
     """Schedule the primary timer for one accepted activation."""
     if generation is None:
         return False
@@ -678,14 +690,15 @@ def schedule_primary_timer(generation):
             "--on-active=95s", "--timer-property=AccuracySec=1s",
             "/bin/sh", "-c", command,
         ],
+        deadline,
     )
     return result is not None and result.returncode == 0
 
 
-def primary_timer_active():
+def primary_timer_active(deadline=None):
     result = _run_timer_command([
         "systemctl", "show", "--property=SubState", "--value", f"{PRIMARY_TIMER}.timer",
-    ])
+    ], deadline)
     if result is None or result.returncode:
         return None
     state = result.stdout.strip()
@@ -713,14 +726,16 @@ def _pending_window():
 
 def activate(keep_live=False):
     """Only the already-bound boot path may retain the existing clock."""
-    with _locked():
+    start = _process_start()
+    deadline = start + ACTIVATE_BUDGET_S
+    with _locked(deadline - _clock.monotonic()):
         if _poisoned():
             return False
         state = _same_boot_state()
         if keep_live and state and not _legacy(state) and state.get("bound"):
             if not _check_continuity_locked(state, state.get("activation")):
                 return False
-            if primary_timer_active():
+            if primary_timer_active(deadline):
                 return True
         now = _boot_seconds()
         if now >= ARM_CUTOFF_S:
@@ -736,17 +751,17 @@ def activate(keep_live=False):
                 file=sys.stderr,
             )
             return False
-        if not cancel_primary_timer():
+        if not cancel_primary_timer(deadline) or _clock.monotonic() >= deadline:
             state = _same_boot_state()
-            if state and not _legacy(state):
-                _invalidate_locked(state)
-            print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
+            if state and not _legacy(state) and not _invalidate_locked(state):
+                poison_primary("could not invalidate the USB timer")
+            print("USB activation was not scheduled: pending timer cancel failed or timed out.", file=sys.stderr)
             return False
         generation = _arm(cutoff=ARM_CUTOFF_S)
         if generation is None:
             print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
-        scheduled = schedule_primary_timer(generation)
+        scheduled = schedule_primary_timer(generation, deadline)
         if scheduled and _boot_seconds() < ARM_CUTOFF_S:
             return True
         # A late or timed-out request can leave a live unit behind. Revoke
@@ -758,7 +773,7 @@ def activate(keep_live=False):
             print("USB timer scheduling reached the arm cutoff.", file=sys.stderr)
         else:
             print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
-        cancel_primary_timer()
+        cancel_primary_timer(start + CLEANUP_CUTOFF_S, reset=False)
         return False
 
 
@@ -769,9 +784,12 @@ def deactivate(poison_on_failure=False, unless_pending=False):
     3 when a pending window must stay in place, and 1 when the caller must
     leave the gadget unchanged.
     """
-    deadline = _clock.monotonic() + BOOT_CANCEL_BUDGET_S if poison_on_failure else None
-    timeout = LOCK_WAIT_S if poison_on_failure else None
     try:
+        timeout = None
+        if poison_on_failure:
+            deadline = min(_process_start() + BOOT_CANCEL_CUTOFF_S,
+                           _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
+            timeout = min(LOCK_WAIT_S, deadline - _clock.monotonic())
         with _locked(timeout):
             if unless_pending and _pending_window():
                 now = _boot_seconds()
@@ -779,9 +797,11 @@ def deactivate(poison_on_failure=False, unless_pending=False):
                     return 3
             dropped = _drop()
             if not poison_on_failure:
+                if not dropped:
+                    return 1
                 cancel_primary_timer()
-                return 0 if dropped else 1
-            if dropped and cancel_primary_timer(deadline):
+                return 0
+            if dropped and cancel_primary_timer(deadline, reset=False):
                 return 0
             if poison_primary("boot retry deactivate failed"):
                 return 2
@@ -842,7 +862,11 @@ def main():
     if action == "activate":
         if sys.argv[2:] not in ([], ["--keep-live"]):
             return 1
-        return 0 if activate(keep_live=bool(sys.argv[2:])) else 1
+        try:
+            return 0 if activate(keep_live=bool(sys.argv[2:])) else 1
+        except (OSError, ValueError, IndexError) as error:
+            print(f"USB activation failed: {error}", file=sys.stderr)
+            return 1
 
     if action == "deactivate":
         extra = sys.argv[2:]

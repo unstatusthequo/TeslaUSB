@@ -320,8 +320,8 @@ def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, ca
 
 def test_activate_schedules_only_the_generation_arm_returned(run, monkeypatch):
     scheduled = []
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: scheduled.append(generation) or True)
     assert run(1, 0) == (0, False)
     assert run(1, 10, "activate") == (0, False)
     assert scheduled == [safe._read_state()["activation"]]
@@ -332,8 +332,8 @@ def test_late_activate_keeps_the_armed_generation(run, monkeypatch):
     from test_safe_mode_c1 import next_boot
 
     cancelled = []
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: cancelled.append("cancel") or True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: cancelled.append("cancel") or True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     assert run(1, 80, "activate --keep-live") == (1, False)
@@ -346,8 +346,8 @@ def test_late_activate_keeps_the_armed_generation(run, monkeypatch):
 
 def test_activate_skips_impossible_deadline(run, monkeypatch):
     scheduled = []
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: scheduled.append(generation) or True)
     assert run(1, 0) == (0, False)
     run.usb["bound"] = True
     code, _ = run(1, 55, "activate")
@@ -358,8 +358,8 @@ def test_activate_skips_impossible_deadline(run, monkeypatch):
 
 def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
     scheduled = []
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: scheduled.append(generation) or True)
     run.usb["camera_file"].write_text("")
     assert run(1, 0) == (0, False)
     code, _ = run(1, 10, "activate")
@@ -368,27 +368,27 @@ def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
 
 
 def test_failed_cancel_then_bind_refuses_the_old_generation(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 15, "deactivate")[0] == 0
     run.usb["bound"] = False
     assert run(1, 130, f"stable {old}") == (1, False)
     run.usb["bound"] = True
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     assert run(1, 20, "activate") == (0, False)
     assert run(1, 130, f"stable {old}") == (1, False)
     assert safe._read_state()["activation"] != old
 
 
 def test_activate_cancel_failure_invalidates_the_live_generation(run, monkeypatch):
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 20, "activate") == (1, False)
     assert safe._read_state()["bound"] is False
     assert run(1, 130, f"stable {old}") == (1, False)
@@ -403,7 +403,7 @@ def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
 
     calls = {"n": 0}
 
-    def slow_cancel():
+    def slow_cancel(deadline=None):
         calls["n"] += 1
         if calls["n"] == 1:
             entered.set()
@@ -411,7 +411,7 @@ def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
         return True
 
     monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
 
@@ -444,7 +444,7 @@ def test_poison_deactivate_writes_the_flag_before_returning(run, monkeypatch, tm
 
     poison = tmp_path / "primary-poisoned"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     assert run(1, 20, "deactivate --poison") == (2, False)
@@ -459,7 +459,7 @@ def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path)
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     monkeypatch.setattr(safe, "POISON_FILE", str(blocker / "primary-poisoned"))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 20, "deactivate --poison") == (1, False)
@@ -469,7 +469,7 @@ def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path)
 def _armed_poison(run, monkeypatch, tmp_path):
     poison = tmp_path / "primary-poisoned"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     return poison
@@ -522,7 +522,7 @@ def test_poison_deactivate_on_held_lock(run, monkeypatch, tmp_path):
 
     poison = tmp_path / "primary-poisoned"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     fd = os.open(safe._lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
@@ -542,7 +542,7 @@ def test_poison_deactivate_on_held_lock(run, monkeypatch, tmp_path):
 
 
 def test_failed_cancel_still_clears_bound(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     assert run(1, 20, "deactivate")[0] == 0
@@ -567,8 +567,8 @@ def test_schedule_primary_timer_passes_both_generations(monkeypatch):
 
 
 def test_activate_logs_why_it_did_not_schedule(run, monkeypatch, capsys):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
     assert run(1, 0) == (0, False)
     run.usb["bound"] = True
     code, _ = run(1, 55, "activate")
@@ -581,13 +581,13 @@ def test_activate_logs_why_it_did_not_schedule(run, monkeypatch, capsys):
 def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch):
     cancelled = []
 
-    def slow_cancel():
+    def slow_cancel(deadline=None):
         cancelled.append("cancel")
         return True
 
     monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: True, raising=False)
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
     cancelled.clear()
@@ -600,14 +600,14 @@ def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch
 def test_activate_refuses_when_cancel_crosses_the_cutoff(run, monkeypatch):
     clock = {"now": 44.0}
 
-    def slow_cancel():
+    def slow_cancel(deadline=None):
         clock["now"] = 46.0
         safe._boot_seconds = lambda: clock["now"]
         return True
 
     monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: False, raising=False)
     assert run(1, 0) == (0, False)
     run.usb["bound"] = True
     assert run(1, 44, "activate") == (1, False)
@@ -650,7 +650,7 @@ def test_activation_reserves_time_to_revoke_a_stalled_schedule(run, monkeypatch)
         now += min(9, timeout)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(safe, "_process_start", lambda: 0, raising=False)
+    monkeypatch.setattr(safe, "_process_start", lambda: 0)
     monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(safe.subprocess, "run", command)
     assert run(1, 0) == (0, False)
@@ -659,32 +659,53 @@ def test_activation_reserves_time_to_revoke_a_stalled_schedule(run, monkeypatch)
     assert now < 30
 
 
+def test_exhausted_reset_cannot_leave_a_cancelled_generation_live(run, monkeypatch):
+    from types import SimpleNamespace
+
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    now = 16
+
+    def systemctl(cmd, *, timeout, **kwargs):
+        nonlocal now
+        if cmd[1] == "reset-failed":
+            now += timeout
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe, "_process_start", lambda: 0)
+    monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(safe.subprocess, "run", systemctl)
+    assert run(1, 12, "activate")[0] == 1
+    assert not safe._read_state()["bound"]
+
+
 def test_failed_drop_leaves_the_pending_timer_alone(run, monkeypatch):
     calls = []
     monkeypatch.setattr(safe, "_drop", lambda: False)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: calls.append("stop"))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: calls.append("stop"))
     assert run(1, 0) == (0, False)
     assert run(1, 10, "deactivate")[0] == 1
     assert not calls
 
 
 def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: False)
     assert run(1, 0) == (0, False)
     run.usb["bound"] = True
     assert run(1, 10, "activate") == (1, False)
     state = safe._read_state()
     assert state.get("bound") is False
     assert state.get("armed_boot_s") is None
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: False, raising=False)
     assert run(1, 30, "deactivate --unless-pending")[0] == 0
 
 
 def test_interleaved_activate_earns_no_credit_after_unbind(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: False, raising=False)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 20, "deactivate")[0] == 0
@@ -701,9 +722,9 @@ def test_interleaved_activate_earns_no_credit_after_unbind(run, monkeypatch):
 def test_pending_window_ignores_poison_and_a_missing_timer(run, monkeypatch, tmp_path):
     poison = tmp_path / "primary-poisoned"
     monkeypatch.setattr(safe, "POISON_FILE", str(poison))
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: True, raising=False)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 30, "deactivate --unless-pending")[0] == 3
@@ -711,12 +732,12 @@ def test_pending_window_ignores_poison_and_a_missing_timer(run, monkeypatch, tmp
     assert run(1, 30, "deactivate --unless-pending")[0] == 0
     poison.unlink()
     run.arm(1, 10)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: False, raising=False)
     assert run(1, 30, "deactivate --unless-pending")[0] == 0
 
 
 def test_unbound_drop_survives_a_directory_sync_error(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     assert run(1, 15, "deactivate")[0] == 0
@@ -784,8 +805,8 @@ sm.POISON_FILE = str(root / "poison")
 sm.UDC_FILE = str(root / "UDC")
 sm._camera_path = lambda name: str(root / ("lun0_" + name))
 sm._boot_seconds = lambda: 5.0
-sm.cancel_primary_timer = lambda: True
-sm.schedule_primary_timer = lambda generation: True
+sm.cancel_primary_timer = lambda deadline=None: True
+sm.schedule_primary_timer = lambda generation, deadline=None: True
 if sys.argv[3] == "activate":
     sys.exit(0 if sm.activate() else 1)
 sys.exit(sm.deactivate())
@@ -823,7 +844,7 @@ def test_boot_retry_shares_cancel_budget_after_lock_wait(
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
     now = startup
-    monkeypatch.setattr(safe, "_process_start", lambda: 0, raising=False)
+    monkeypatch.setattr(safe, "_process_start", lambda: 0)
     monkeypatch.setattr(safe, "_clock", SimpleNamespace(monotonic=lambda: now))
     drop = safe._drop
 
@@ -914,9 +935,9 @@ def test_uncertain_timer_defers_rebind(run, monkeypatch):
     monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
     assert run(1, 0) == (0, False)
     run.arm(1, 10)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
     for result in (None, subprocess.CompletedProcess([], 1, "", "bus failure")):
-        monkeypatch.setattr(safe, "_run_timer_command", lambda cmd: result)
+        monkeypatch.setattr(safe, "_run_timer_command", lambda cmd, deadline=None: result)
         assert run(1, 30, "deactivate --unless-pending")[0] == 3
         assert safe._read_state()["bound"]
 
@@ -943,7 +964,7 @@ def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp
     monkeypatch.setattr(safe, "_write_token", lambda path, token:
                         write_token(path, token) if path == str(poison) else readonly())
     monkeypatch.setattr(safe, "_clear_commit", readonly)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None: False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: False)
     assert run(1, 20, "deactivate --poison")[0] == 2
     assert poison.exists()
     assert run(1, 120, "stable 1")[0] == 1
@@ -952,24 +973,24 @@ def test_readonly_state_still_allows_poisoned_presentation(run, monkeypatch, tmp
 def test_elapsed_timer_is_not_waiting(monkeypatch):
     for status, expected in [("waiting", True), ("elapsed", False), ("dead", False), ("", None)]:
         monkeypatch.setattr(safe, "_run_timer_command",
-                            lambda cmd: subprocess.CompletedProcess(cmd, 0, status, ""))
+                            lambda cmd, deadline=None: subprocess.CompletedProcess(cmd, 0, status, ""))
         assert _actual_timer_query() is expected
 
 
 def test_scheduling_at_cutoff_invalidates_before_timer_cleanup(run, monkeypatch):
     calls = []
 
-    def schedule(generation):
+    def schedule(generation, deadline=None):
         monkeypatch.setattr(safe, "_boot_seconds", lambda: safe.ARM_CUTOFF_S)
         return True
 
-    def cancel():
+    def cancel(deadline=None, **kw):
         calls.append(safe._read_state().get("bound"))
         return len(calls) == 1
 
     monkeypatch.setattr(safe, "schedule_primary_timer", schedule)
     monkeypatch.setattr(safe, "cancel_primary_timer", cancel)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: True)
     assert run(1, 0) == (0, False)
     assert run(1, 44, "activate") == (1, False)
     assert len(calls) == 2 and calls[-1] is False
@@ -995,9 +1016,9 @@ def test_failed_usb_reconnect_is_not_a_deferral(monkeypatch, tmp_path):
 
 
 def test_fresh_bind_does_not_reuse_interleaved_activation(run, monkeypatch):
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: True)
     assert run(1, 0) == (0, False)
     run.arm(1, 5)
     assert run(1, 20, "deactivate") == (0, False)

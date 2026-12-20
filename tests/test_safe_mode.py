@@ -20,6 +20,7 @@ def unit(name):
 
 @pytest.fixture
 def run(tmp_path, monkeypatch):
+    monkeypatch.setattr(safe_mode, "_process_start", lambda: safe_mode._clock.monotonic())
     boot_id = tmp_path / "boot_id"
     delays = []
     origins = {}
@@ -37,7 +38,7 @@ def run(tmp_path, monkeypatch):
         lambda name: str(camera_ro if name == "ro" else camera_file),
     )
     monkeypatch.setattr(safe_mode.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(safe_mode, "primary_timer_active", lambda: False)
+    monkeypatch.setattr(safe_mode, "primary_timer_active", lambda deadline=None: False)
     usb["camera_ro"] = camera_ro
     usb["camera_file"] = camera_file
 

@@ -207,9 +207,9 @@ def _dispatch_helper(monkeypatch, clock):
     import sys
 
     monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: clock.get("timer", True), raising=False)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation, deadline=None: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: clock.get("timer", True), raising=False)
     monkeypatch.setattr(safe.os, "geteuid", lambda: 0)
 
     def helper(cmd):
@@ -804,8 +804,8 @@ def test_activation_cutoff_includes_camera_reads(run, monkeypatch):
         return True
 
     monkeypatch.setattr(safe, "_camera_backed", delayed_read)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
-    monkeypatch.setattr(safe, "schedule_primary_timer", lambda n: scheduled.append(n) or True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda n, deadline=None: scheduled.append(n) or True)
     assert run(1, 44.9, "activate")[0] == 1
     assert not scheduled and not safe._read_state()["bound"]
 
@@ -814,7 +814,7 @@ def test_activation_cutoff_includes_camera_reads(run, monkeypatch):
 def test_boot_retry_observing_lost_writability_revokes_timer(run, monkeypatch, attribute, value):
     assert run(1, 0) == (0, False)
     generation = run.arm(1, 10)
-    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline=None: True)
     path = run.usb[attribute]
     original = path.read_text()
     path.write_text(value)
