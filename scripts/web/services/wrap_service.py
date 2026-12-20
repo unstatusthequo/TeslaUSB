@@ -188,6 +188,22 @@ def validate_wrap_file(file_bytes, filename):
 REBIND_WARNING = "USB refresh failed. Check that Dashcam is recording."
 
 
+class FileChangeMessage(str):
+    """Keep service messages printable for CLI callers and carry USB status to Flask."""
+
+    def __new__(cls, message, note):
+        text = f"{message} ({note})" if note else message
+        result = super().__new__(cls, text)
+        result.note = note
+        return result
+
+
+def file_change_category(message):
+    if not isinstance(message, FileChangeMessage) or not message.note:
+        return "success"
+    return "warning" if message.note == REBIND_WARNING else "info"
+
+
 def safe_rebind_usb_gadget(**kwargs):
     """Report USB status separately from the file change already on disk."""
     from services.partition_mount_service import RebindNotice, rebind_usb_gadget
@@ -294,9 +310,7 @@ def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,
                 # the next natural rebind.
                 note = None if defer_rebind else safe_rebind_usb_gadget()
                 message = f"Successfully uploaded {filename} ({dimensions[0]}x{dimensions[1]})"
-                if note:
-                    message += f" ({note})"
-                return True, message, dimensions
+                return True, FileChangeMessage(message, note), dimensions
             else:
                 return False, copy_msg, None
 
@@ -403,8 +417,7 @@ def delete_wrap_file(filename, part2_mount_path=None, defer_rebind=False):
             # Force Tesla to invalidate its USB cache so the deleted
             # wrap disappears from the in-car Background selector.
             note = safe_rebind_usb_gadget()
-            if note:
-                msg = f"{msg} ({note})"
+            msg = FileChangeMessage(msg, note)
         return success, msg
     else:
         # Normal edit mode operation — gadget is unbound, no rebind needed.

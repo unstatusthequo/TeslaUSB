@@ -36,6 +36,8 @@ import logging
 import tempfile
 import struct
 
+from services.wrap_service import FileChangeMessage
+
 logger = logging.getLogger(__name__)
 
 # License-plate folder name (at the root of the USB drive)
@@ -263,9 +265,7 @@ def upload_plate_file(uploaded_file, filename, part2_mount_path=None,
                     f"Successfully uploaded {filename} "
                     f"({dimensions[0]}x{dimensions[1]})"
                 )
-                if note:
-                    message += f" ({note})"
-                return True, message, dimensions
+                return True, FileChangeMessage(message, note), dimensions
             return False, copy_msg, None
 
         except Exception as e:
@@ -340,8 +340,7 @@ def delete_plate_file(filename, part2_mount_path=None, defer_rebind=False):
         success, msg = quick_edit_part2(_do_delete)
         if success and not defer_rebind:
             note = _safe_rebind_usb_gadget()
-            if note:
-                msg = f"{msg} ({note})"
+            msg = FileChangeMessage(msg, note)
         return success, msg
 
     return _do_delete()

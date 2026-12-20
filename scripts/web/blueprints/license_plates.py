@@ -22,12 +22,12 @@ from utils import format_file_size, get_base_context
 from services.mode_service import current_mode
 from services.partition_service import get_mount_path, iter_all_partitions
 from services.partition_mount_service import check_operation_in_progress
+from services.wrap_service import FileChangeMessage, file_change_category, safe_rebind_usb_gadget
 from services.license_plate_service import (
     upload_plate_file,
     delete_plate_file,
     list_plate_files,
     get_plate_count_any_mode,
-    safe_rebind_usb_gadget,
     LICENSE_PLATE_FOLDER,
     MAX_PLATE_COUNT,
     MAX_PLATE_SIZE,
@@ -232,27 +232,23 @@ def upload_multiple_plates():
     if mode == "present" and total_uploaded > 0:
         note = safe_rebind_usb_gadget()
 
+    summary = f"Uploaded {total_uploaded} license plate(s)"
     if is_ajax:
-        success_count = sum(1 for r in results if r['success'])
-        summary = (
-            f"Successfully uploaded {total_uploaded} license "
-            f"plate(s) from {success_count}/{len(results)} file(s)"
-        )
-        if note:
-            summary += f" ({note})"
+        summary += f" from {total_uploaded}/{len(results)} file(s)"
+    message = FileChangeMessage(summary, note)
+    category = file_change_category(message)
+    if is_ajax:
         return jsonify({
-            'success': success_count > 0,
+            'success': total_uploaded > 0,
             'results': results,
             'total_uploaded': total_uploaded,
-            'summary': summary,
+            'summary': message,
+            'usb_warning': category == "warning",
+            'usb_notice': note,
         }), 200
 
-    success_count = sum(1 for r in results if r['success'])
-    if success_count > 0:
-        message = f"Successfully uploaded {total_uploaded} license plate(s)"
-        if note:
-            message += f" ({note})"
-        flash(message, "success")
+    if total_uploaded:
+        flash(message, category)
     else:
         flash("Failed to upload license plates", "error")
 
@@ -292,7 +288,7 @@ def upload_plate():
     )
 
     if success:
-        flash(message, "success")
+        flash(message, file_change_category(message))
         if mode == "edit":
             try:
                 close_samba_share('gadget_part2')
@@ -327,7 +323,7 @@ def delete_plate(partition, filename):
     success, message = delete_plate_file(filename, part2_mount_path)
 
     if success:
-        flash(message, "success")
+        flash(message, file_change_category(message))
         if mode == "edit":
             try:
                 close_samba_share('gadget_part2')

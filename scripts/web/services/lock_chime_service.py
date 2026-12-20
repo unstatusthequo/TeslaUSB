@@ -1057,7 +1057,7 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
     """
     from services.mode_service import current_mode
     from services.partition_mount_service import quick_edit_part2
-    from services.wrap_service import safe_rebind_usb_gadget
+    from services.wrap_service import FileChangeMessage, safe_rebind_usb_gadget
     from config import LOCK_CHIME_FILENAME, CHIMES_FOLDER
 
     mode = current_mode()
@@ -1121,8 +1121,10 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
         success, message = quick_edit_part2(_do_chime_replacement, timeout=30)
 
         if success:
-            note = safe_rebind_usb_gadget(delay_seconds=2) or "USB re-enumerated"
-            return True, f"{message} ({note})"
+            note = safe_rebind_usb_gadget(delay_seconds=2)
+            if note:
+                return True, FileChangeMessage(message, note)
+            return True, f"{message} (USB re-enumerated)"
         return success, message
     else:
         # Normal edit mode operation

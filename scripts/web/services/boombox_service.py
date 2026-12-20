@@ -36,7 +36,7 @@ from services.samba_service import close_samba_share
 from services.music_service import _fsync_dir, _fsync_path, _sanitize_name
 # Generic USB-rebind helper made public in PR #60. Boombox uses the same
 # Tesla cache invalidation pattern as wraps.
-from services.wrap_service import safe_rebind_usb_gadget
+from services.wrap_service import FileChangeMessage, safe_rebind_usb_gadget
 
 logger = logging.getLogger(__name__)
 
@@ -432,8 +432,7 @@ def upload_boombox_file(uploaded_file, filename: str, *, defer_rebind=False) -> 
 
         if success and not defer_rebind:
             note = safe_rebind_usb_gadget()
-            if note:
-                msg = f"{msg} ({note})"
+            msg = FileChangeMessage(msg, note)
         return success, msg
 
     # Edit mode: gadget is unbound, no rebind needed.
@@ -478,8 +477,7 @@ def delete_boombox_file(filename: str) -> Tuple[bool, str]:
         success, msg = quick_edit_part3(_quick_callback, timeout=30)
         if success:
             note = safe_rebind_usb_gadget()
-            if note:
-                msg = f"{msg} ({note})"
+            msg = FileChangeMessage(msg, note)
         return success, msg
 
     rw_mount = os.path.join(MNT_DIR, 'part3')
