@@ -824,6 +824,19 @@ def test_boot_retry_slow_stop_poisons_before_shell_timeout(run, monkeypatch, tmp
     assert waits and sum(waits) < 5
 
 
+def test_poisoned_retry_skips_activation_after_bind():
+    script = _present_functions() + """
+BOOT_MODE=1 HAD_GADGET=1
+run_safe_mode() { echo "$1" >&2; [[ "$1" == poison ]]; }
+deactivate_usb_stability || exit 1
+activate_usb_stability
+"""
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=3)
+    assert result.returncode == 0
+    assert result.stderr.splitlines()[:2] == ["deactivate", "poison"]
+    assert "activate" not in result.stderr.splitlines()
+
+
 def test_boot_retry_limits_both_prebind_commands():
     script = _present_functions() + """
 BOOT_MODE=1 HAD_GADGET=1 SCRIPT_DIR=/synthetic

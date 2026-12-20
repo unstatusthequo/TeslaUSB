@@ -35,6 +35,9 @@ run_safe_mode() {
 }
 
 activate_usb_stability() {
+  if [ "$POISONED" -eq 1 ]; then
+    return 0
+  fi
   run_safe_mode activate "$@" >/dev/null ||
     echo "WARNING: USB activation was not recorded for stability." >&2
 }
