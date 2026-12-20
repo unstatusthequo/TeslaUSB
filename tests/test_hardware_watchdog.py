@@ -259,6 +259,7 @@ def test_fresh_install_and_reboot_preserve_systemd(pi, capsys):
         assert watchdog.check(pi, setup=setup)
         status = capsys.readouterr().out
         assert "systemd owns" in status and "timeout 60 s" in status
+        assert ("load checks" in status) is setup
         assert not list((pi / "etc").iterdir())
 
 
@@ -550,7 +551,7 @@ def test_is_enabled_timeout_fails_closed():
     def runner(cmd, **kwargs):
         raise subprocess.TimeoutExpired(cmd, 10)
 
-    assert watchdog.watchdog_service_enabled(runner) is not True
+    assert watchdog.watchdog_service_enabled(runner) is None
 
 
 def test_enabled_runtime_counts_as_enabled():
@@ -628,7 +629,7 @@ def test_service_query_recognizes_disabled_state(rc, output, ok):
     def query(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, rc, output, "")
 
-    assert (watchdog.watchdog_service_enabled(query) is False) is ok
+    assert watchdog.watchdog_service_enabled(query) is (False if ok else None)
 
 
 def test_setup_rejects_wrong_runtime_even_when_hardware_is_clamped(pi, monkeypatch):
