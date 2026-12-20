@@ -262,20 +262,27 @@ def _revocation_id():
         return "malformed"
 
 
-def _revoked(boot_id):
-    return _revocation_id() in ("unreadable", "malformed", boot_id)
+def _revoked(boot_id, *, fallback_identity=None):
+    status = _revocation_id()
+    if status in ("unreadable", "malformed"):
+        # Only fallback can tolerate damage already present at boot check.
+        # A replacement may be a racing poison writer, even after a reboot.
+        return not fallback_identity or _revocation_identity() != fallback_identity
+    return status == boot_id
 
 
 def _resolved(state):
-    if not state or state.get("unresolved") or _revoked(state["boot_id"]):
+    if not state or state.get("unresolved"):
         return False
     if _legacy(state):
-        return bool(state.get("stable"))
+        return bool(state.get("stable")) and not _revoked(state["boot_id"])
     marker = _read_commit()
     if not marker or marker.get("boot_id") != state.get("boot_id"):
         return False
     if marker.get("kind") == "fallback":
-        return True
+        return not _revoked(state["boot_id"], fallback_identity=state.get("revocation_identity"))
+    if _revoked(state["boot_id"]):
+        return False
     observed = marker.get("observed_boot_s")
     return (
         marker.get("kind") == "primary"
@@ -589,15 +596,20 @@ def commit_primary(generation):
         })
 
 
+def _fallback_blocked(state):
+    identity = None if _legacy(state) else state.get("revocation_identity")
+    return _runtime_poison() is not False or _revoked(state["boot_id"], fallback_identity=identity)
+
+
 def mark_fallback():
     if _boot_seconds() < WINDOW_SECONDS:
         return False
     with _locked():
-        if _poisoned():
-            print("Fallback refused: this boot is poisoned.", file=sys.stderr)
-            return False
         state = _same_boot_state()
         if not state:
+            return False
+        if _fallback_blocked(state):
+            print("Fallback refused: this boot is poisoned.", file=sys.stderr)
             return False
         if _resolved(state):
             _sync_published_state()
@@ -611,10 +623,10 @@ def mark_fallback():
 
 def _publish_commit(state, token):
     def eligible():
+        if token["kind"] == "fallback":
+            return not _fallback_blocked(state)
         if _poisoned():
             return False
-        if token["kind"] == "fallback":
-            return True
         return (_check_continuity_locked(state, token["activation"], publishing=True)
                 and _boot_seconds() < PRIMARY_DEADLINE)
 
