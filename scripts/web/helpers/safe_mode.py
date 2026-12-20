@@ -736,19 +736,15 @@ def primary_timer_active(deadline=None):
     return None
 
 
-def _pending_window(deadline):
-    if _poisoned():
-        return False
+def _pending_generation():
+    if not ARM_CUTOFF_S - REBIND_BUDGET_S <= _boot_seconds() < PRIMARY_DEADLINE:
+        return None
     state = _same_boot_state()
-    return bool(
-        state
-        and not _legacy(state)
-        and state.get("bound")
-        and type(state.get("activation")) is int
-        and state["activation"] >= 1
-        and not _resolved(state)
-        and primary_timer_active(deadline) is not False
-    )
+    if (state and not _legacy(state) and state.get("bound")
+            and type(state.get("activation")) is int and state["activation"] >= 1
+            and not _poisoned() and not _resolved(state)):
+        return state["activation"]
+    return None
 
 
 def activate(keep_live=False):
@@ -820,10 +816,17 @@ def deactivate(poison_on_failure=False, unless_pending=False):
                            _clock.monotonic() + BOOT_CANCEL_BUDGET_S)
         else:
             deadline = start + DISCONNECT_BUDGET_S
+        # A slow systemctl query must not hold up stable or commit. An
+        # inactive result applies only to the generation we observed.
+        inactive = None
+        if unless_pending:
+            generation = _pending_generation()
+            if generation and primary_timer_active(deadline) is False:
+                inactive = generation
         with _locked(min(LOCK_WAIT_S, deadline - _clock.monotonic())):
-            if unless_pending and _pending_window(deadline):
-                now = _boot_seconds()
-                if now < PRIMARY_DEADLINE and now + REBIND_BUDGET_S >= ARM_CUTOFF_S:
+            if unless_pending:
+                pending = _pending_generation()
+                if pending and pending != inactive:
                     return 3
             if _drop():
                 # An ordinary disconnect is safe once the generation is invalid.

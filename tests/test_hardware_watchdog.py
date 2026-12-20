@@ -134,8 +134,8 @@ def test_load_monitor_starting_during_setup(pi, monkeypatch, settles):
     assert watchdog.check(pi, setup=True) is settles
 
 
-@pytest.mark.parametrize("change", ["none", "config", "timeout", "no-owner", "daemon", "missing", "disabled"])
-def test_first_daemon_start_after_upgrade(pi, monkeypatch, change):
+@pytest.mark.parametrize("change", ["none", "config", "timeout", "no-owner", "daemon", "missing", "disabled", "stale"])
+def test_first_daemon_start_after_upgrade(pi, monkeypatch, change, capsys):
     import shlex
     process(pi, 10, "watchdog", "/dev/watchdog")
     conf = pi / "etc/watchdog.conf"
@@ -168,14 +168,21 @@ def test_first_daemon_start_after_upgrade(pi, monkeypatch, change):
         assert not watchdog.handoff(pi, command[5])
         return
     before = conf.read_text()
-    assert watchdog.handoff(pi, command[5]) is (change == "none")
-    if change != "none":
+    migrated = change in ("none", "stale")
+    assert watchdog.handoff(pi, command[5]) is migrated
+    if not migrated:
         assert conf.read_text() == before
         return
     assert conf.read_text() == MIGRATED
     monkeypatch.setattr(watchdog, "load_service_state", lambda: "active")
-    assert watchdog.check(pi, setup=True)
-    assert not hook.exists() and not program.exists()
+    if change == "stale":
+        program.write_text("# different release")
+        assert not watchdog.check(pi, setup=True)
+        assert "teslausb-handoff" in capsys.readouterr().out
+        assert hook.exists() and program.read_text() == "# different release"
+    else:
+        assert watchdog.check(pi, setup=True)
+        assert not hook.exists() and not program.exists()
 
 
 @pytest.mark.parametrize("fail_at", ["teslausb-handoff.conf", "teslausb-watchdog.conf"])

@@ -242,9 +242,7 @@ def check(root, *, setup=False):
         print("systemd owns the device. Keeping OS settings.")
         if not check_claim(root, setup, observed):
             return False
-        if setup:
-            remove_handoff(root)
-        return True
+        return not setup or remove_handoff(root)
     if name == "watchdog":
         print("Existing watchdog daemon owns the device.")
         if setup and prepare_handoff(root, observed):
@@ -349,14 +347,17 @@ def handoff(root, digest):
 def remove_handoff(root):
     hook = root / HANDOFF
     program = hook.with_suffix(".py")
-    if not hook.exists():
-        return
+    if not os.path.lexists(hook):
+        return True
     check_hook_directory(hook)
     if (stat.S_ISREG(hook.lstat().st_mode)
             and re.fullmatch(re.escape(PRE_START) + r"[0-9a-f]{64}\n", hook.read_text())
             and program.exists() and matches(program, Path(__file__).read_bytes())):
         hook.unlink()
         program.unlink()
+        return True
+    print(f"WARNING: Cannot safely remove {hook}. Inspect the pre-start hook and helper before reboot.")
+    return False
 
 
 def check_claim(root, setup, observed, *, digest=None):

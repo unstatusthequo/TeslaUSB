@@ -18,7 +18,7 @@ def browser():
 
 
 @pytest.mark.parametrize("name,key", [("wraps", "wrap"), ("license_plates", "plate")])
-@pytest.mark.parametrize("result", ["saved", "warning", "deferred", "400", "offline"])
+@pytest.mark.parametrize("result", ["saved", "warning", "deferred", "400", "413", "offline"])
 def test_mobile_upload(browser, name, key, result):
     template = Environment(loader=DictLoader({
         "base.html": "{% block content %}{% endblock %}",
@@ -42,8 +42,8 @@ def test_mobile_upload(browser, name, key, result):
         sent.append((req.url, req.post_data_buffer))
         if result == "offline":
             return route.abort()
-        if result == "400":
-            return route.fulfill(status=400, json={"success": False})
+        if result in ("400", "413"):
+            return route.fulfill(status=int(result), json={"success": False, "error": "Image rejected"})
         return route.fulfill(json=dict(success=True, summary=result,
                                        usb_warning=result == "warning",
                                        usb_notice=result == "deferred"))
@@ -63,8 +63,8 @@ def test_mobile_upload(browser, name, key, result):
     button = page.locator(f"#{key}UploadBtn")
     button.click()
     status = page.locator(f"#{key}UploadStatus")
-    if result in ("400", "offline"):
-        expect(status).to_contain_text("Could not confirm")
+    if result in ("400", "413", "offline"):
+        expect(status).to_contain_text("Could not confirm" if result == "offline" else "Image rejected")
         expect(button).to_be_enabled()
     else:
         expect(status).to_have_text(result)

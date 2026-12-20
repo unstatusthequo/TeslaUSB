@@ -78,9 +78,11 @@ function showUploadStatus(xhr, progressBar, statusText, uploadBtn, clearBtn, sho
     } else {
         progressBar.style.background = 'var(--accent-danger, #dc3545)';
         statusText.style.color = 'var(--accent-danger, #dc3545)';
-        statusText.textContent = response
-            ? response.error || 'Upload failed. Check the file requirements.'
-            : 'Could not confirm the upload. Check the file list and Dashcam.';
+        const rejected = xhr.status >= 400 && xhr.status < 500;
+        const reason = rejected && xhr.response && xhr.response.error;
+        statusText.textContent = reason || (response || rejected
+            ? 'Upload failed. Check the file requirements.'
+            : 'Could not confirm the upload. Check the file list and Dashcam.');
         if (uploadBtn) uploadBtn.disabled = false;
         if (clearBtn) clearBtn.disabled = false;
     }

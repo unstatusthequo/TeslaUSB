@@ -108,16 +108,23 @@ def test_process_start_includes_interpreter_startup():
     assert before - 2 * tick <= started <= imported
 
 
-def _stub_helper(directory, log, fail):
-    helper = directory / "web/helpers/safe_mode.py"
+def _run_usb_script(tmp_path, functions, commands, statuses):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
     helper.parent.mkdir(parents=True)
+    log = tmp_path / "calls"
     helper.write_text(
         "import sys\n"
         "from pathlib import Path\n"
         f"Path({str(log)!r}).open('a').write(sys.argv[1] + '\\n')\n"
-        f"sys.exit(1 if sys.argv[1] in {fail!r} else 0)\n"
+        f"sys.exit({statuses!r}.get(' '.join(sys.argv[1:]), 1))\n"
     )
-    return helper
+    sudo = tmp_path / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    script = f'set -uo pipefail\nPATH="{tmp_path}:$PATH"\nSCRIPT_DIR="{script_dir}"\n{functions}\n{commands}'
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=8)
+    return result, log.read_text().splitlines() if log.exists() else []
 
 
 def _present_functions():
@@ -127,105 +134,20 @@ def _present_functions():
     return text[start:end]
 
 
-def _boot_retry_harness(tmp_path, poison_fails):
-    script_dir = tmp_path / "scripts"
-    helper = script_dir / "web/helpers/safe_mode.py"
-    helper.parent.mkdir(parents=True)
-    helper.write_text(
-        "import sys\n"
-        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
-        "    sys.exit(2)\n"
-        "if sys.argv[1] == 'poison':\n"
-        f"    sys.exit({1 if poison_fails else 0})\n"
-        "sys.exit(1)\n"
-    )
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    sudo = bindir / "sudo"
-    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
-    sudo.chmod(0o755)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -uo pipefail\n"
-        f'PATH="{bindir}:$PATH"\n'
-        f'SCRIPT_DIR="{script_dir}"\n'
-        "BOOT_MODE=1\n"
-        "HAD_GADGET=1\n"
-        f"{_present_functions()}\n"
-        "deactivate_usb_stability\n"
-    )
-    return subprocess.run(["bash", str(harness)], capture_output=True, text=True)
-
-
-def test_boot_retry_presents_when_poison_write_succeeds(tmp_path):
-    result = _boot_retry_harness(tmp_path, poison_fails=False)
-    assert result.returncode == 0, result.stderr
-    assert "Poisoned" in result.stderr or "poison" in result.stderr.lower()
-
-
-def test_failed_poison_write_still_refuses_boot_retry(tmp_path):
-    result = _boot_retry_harness(tmp_path, poison_fails=True)
-    assert result.returncode != 0
-    assert "unchanged" in result.stderr.lower()
-
-
-def test_boot_retry_poisons_when_deactivate_exits_outside_0_or_2(tmp_path):
-    script_dir = tmp_path / "scripts"
-    helper = script_dir / "web/helpers/safe_mode.py"
-    helper.parent.mkdir(parents=True)
-    helper.write_text(
-        "import sys\n"
-        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
-        "    sys.exit(124)\n"
-        "if sys.argv[1] == 'poison':\n"
-        "    sys.exit(0)\n"
-        "sys.exit(1)\n"
-    )
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    sudo = bindir / "sudo"
-    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
-    sudo.chmod(0o755)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -uo pipefail\n"
-        f'PATH="{bindir}:$PATH"\n'
-        f'SCRIPT_DIR="{script_dir}"\n'
-        "BOOT_MODE=1\n"
-        "HAD_GADGET=1\n"
-        f"{_present_functions()}\n"
-        "deactivate_usb_stability\n"
-    )
-    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert "poison" in result.stderr.lower()
+@pytest.mark.parametrize("status,poison", [(2, 0), (2, 1), (124, 0)])
+def test_boot_retry_requires_confirmed_poison(tmp_path, status, poison):
+    result, calls = _run_usb_script(
+        tmp_path, _present_functions(), "BOOT_MODE=1 HAD_GADGET=1\ndeactivate_usb_stability",
+        {"deactivate --poison": status, "poison boot retry deactivate rc=" + str(status): poison})
+    assert "poison" in calls
+    assert (result.returncode == 0) is (poison == 0)
+    assert ("unchanged" if poison else "poison") in result.stderr.lower()
 
 
 def test_non_boot_deactivate_failure_still_refuses(tmp_path):
-    script_dir = tmp_path / "scripts"
-    helper = script_dir / "web/helpers/safe_mode.py"
-    helper.parent.mkdir(parents=True)
-    helper.write_text("import sys\nsys.exit(1)\n")
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    sudo = bindir / "sudo"
-    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
-    sudo.chmod(0o755)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -uo pipefail\n"
-        f'PATH="{bindir}:$PATH"\n'
-        f'SCRIPT_DIR="{script_dir}"\n'
-        "BOOT_MODE=0\n"
-        "HAD_GADGET=1\n"
-        f"{_present_functions()}\n"
-        "deactivate_usb_stability\n"
-    )
-    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
-    assert result.returncode != 0
+    result, calls = _run_usb_script(
+        tmp_path, _present_functions(), "BOOT_MODE=0 HAD_GADGET=1\ndeactivate_usb_stability", {})
+    assert result.returncode != 0 and calls == ["deactivate"]
 
 
 def _edit_functions():
@@ -236,34 +158,9 @@ def _edit_functions():
 
 
 def _edit_harness(tmp_path, fail):
-    script_dir = tmp_path / "scripts"
-    helper = script_dir / "web/helpers/safe_mode.py"
-    helper.parent.mkdir(parents=True)
-    log = tmp_path / "calls"
-    helper.write_text(
-        "import sys\n"
-        "from pathlib import Path\n"
-        f"Path({str(log)!r}).open('a').write('deactivate\\n')\n"
-        f"sys.exit({1 if fail else 0})\n"
-    )
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    sudo = bindir / "sudo"
-    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
-    sudo.chmod(0o755)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -uo pipefail\n"
-        f'PATH="{bindir}:$PATH"\n'
-        f'SCRIPT_DIR="{script_dir}"\n'
-        f"{_edit_functions()}\n"
-        "deactivate_usb_stability || exit 1\n"
-        "deactivate_usb_stability\n"
-    )
-    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
-    calls = log.read_text().splitlines() if log.exists() else []
-    return result, calls
+    return _run_usb_script(tmp_path, _edit_functions(),
+                           "deactivate_usb_stability || exit 1\ndeactivate_usb_stability",
+                           {"deactivate": int(fail)})
 
 
 def test_edit_usb_refuses_when_deactivate_fails(tmp_path):
@@ -280,29 +177,11 @@ def test_edit_usb_deactivates_once_after_success(tmp_path):
 
 
 def test_present_usb_warns_when_activate_fails(tmp_path):
-    log = tmp_path / "calls"
-    script_dir = tmp_path / "scripts"
-    _stub_helper(script_dir, log, ("activate", "deactivate"))
-    functions = _present_functions()
-    already_bound = PRESENT.read_text().split('echo "USB already bound. Skipping image checks and presentation."', 1)[1]
-    already_bound = already_bound.split("exit 0", 1)[0]
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    sudo = bindir / "sudo"
-    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
-    sudo.chmod(0o755)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -uo pipefail\n"
-        f'PATH="{bindir}:$PATH"\n'
-        f'SCRIPT_DIR="{script_dir}"\n'
-        f"{functions}\n"
-        f"{already_bound}\n"
-    )
-    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    marker = 'echo "USB already bound. Skipping image checks and presentation."'
+    already_bound = PRESENT.read_text().split(marker, 1)[1].split("exit 0", 1)[0]
+    result, calls = _run_usb_script(tmp_path, _present_functions(), already_bound, {})
     assert result.returncode == 0, result.stderr
-    assert "activate" in (log.read_text().splitlines() if log.exists() else [])
+    assert "activate" in calls
     assert "WARNING" in result.stderr
 
 
@@ -705,13 +584,18 @@ def test_exhausted_reset_cannot_leave_a_cancelled_generation_live(run, monkeypat
     assert not safe._read_state()["bound"]
 
 
-def test_failed_drop_leaves_the_pending_timer_alone(run, monkeypatch):
-    calls = []
-    monkeypatch.setattr(safe, "_drop", lambda: False)
-    monkeypatch.setattr(safe, "cancel_primary_timer", lambda deadline=None, **kw: calls.append("stop"))
+def test_full_storage_blocks_disconnect_before_timer_cancel(run, monkeypatch):
+    import errno
+
+    def full(state):
+        raise OSError(errno.ENOSPC, "no space")
+
     assert run(1, 0) == (0, False)
+    run.arm(1, 5)
+    monkeypatch.setattr(safe, "_write_state", full)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda *a, **kw: pytest.fail("timer cancelled"))
     assert run(1, 10, "deactivate")[0] == 1
-    assert not calls
+    assert run.usb["bound"]
 
 
 def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
@@ -1048,13 +932,45 @@ def test_timer_protects_running_callback(run, monkeypatch, timer, service, expec
         assert run(1, 112, f"commit {generation}")[0] == 0
 
 
+@pytest.mark.parametrize("rearm", [True, False])
+def test_refresh_does_not_block_or_drop_a_concurrent_callback(run, monkeypatch, rearm):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    now = 30 if rearm else 140
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: now)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda *a, **kw: True)
+    monkeypatch.setattr(safe, "primary_timer_active", _actual_timer_query)
+
+    def query(cmd, deadline):
+        nonlocal now
+        with safe._locked(0):
+            pass
+        if rearm:
+            if cmd[-1].endswith(".timer"):
+                run.arm(1, now)
+                return subprocess.CompletedProcess(cmd, 0, "dead")
+            return subprocess.CompletedProcess(cmd, 0, "inactive")
+        assert safe.mark_primary(generation)
+        now += 5
+        assert safe.commit_primary(generation)
+        return subprocess.CompletedProcess(cmd, 0, "running")
+
+    monkeypatch.setattr(safe, "_run_timer_command", query)
+    assert safe.deactivate(unless_pending=True) == (3 if rearm else 0)
+    state = safe._read_state()
+    if rearm:
+        assert state["bound"] and state["activation"] != generation
+    else:
+        assert safe._resolved(state)
+
+
 @pytest.mark.parametrize("query_delay", [0.01, 4])
 def test_rebind_with_slow_systemctl(run, monkeypatch, query_delay):
     from types import SimpleNamespace
 
     assert run(1, 0) == (0, False)
     old = run.arm(1, 10)
-    now = 24.9
+    now = 25 if query_delay == 4 else 24.9
     calls = []
 
     def command(cmd, *, timeout, **kwargs):
@@ -1079,6 +995,7 @@ def test_rebind_with_slow_systemctl(run, monkeypatch, query_delay):
     now += 2
     assert safe.activate()
     assert now < 45
+    assert "show" not in calls
     assert calls.count("reset-failed") == 1
     assert safe._read_state()["activation"] != old
 
