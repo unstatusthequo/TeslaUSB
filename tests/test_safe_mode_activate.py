@@ -1213,3 +1213,69 @@ def test_running_timer_defers_disconnect_until_callback_commits(run, monkeypatch
     assert safe._read_state()["bound"]
     assert run(1, 111, f"stable {generation}")[0] == 0
     assert run(1, 112, f"commit {generation}")[0] == 0
+
+
+def test_timer_request_waits_for_start(monkeypatch):
+    commands = []
+
+    def systemd(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(safe.subprocess, "run", systemd)
+    assert safe.schedule_primary_timer(1)
+    command, = commands
+    assert "--no-block" not in command
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_interrupted_schedule_cannot_credit_a_late_timer(run, monkeypatch, retry):
+    from test_safe_mode import finish_primary
+
+    calls = []
+
+    def schedule(generation, deadline):
+        calls.append(generation)
+        if len(calls) == 1:
+            # Simulate termination after systemd accepted the request but
+            # before the caller could check when it finished.
+            raise SystemExit(1)
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda *a, **kw: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", schedule)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda deadline: True)
+    assert run(1, 0) == (0, False)
+    with pytest.raises(SystemExit):
+        run(1, 10, "activate")
+    if retry:
+        assert run(1, 20, "activate --keep-live") == (0, False)
+        assert len(calls) == 2 and calls[0] != calls[1]
+    assert run(1, 141, f"stable {calls[0]}") == (1, False)
+    if retry:
+        assert finish_primary(run, 1, 141, calls[1]) == (0, False)
+    assert run(2, 145) == (0, False)
+    assert safe._read_state()["count"] == (1 if retry else 2)
+
+
+def test_failed_timer_confirmation_revokes_before_cleanup(run, monkeypatch):
+    write = safe._write_state
+    timers = []
+    stops = []
+
+    def fail_sync(state):
+        write(state)
+        if state["bound"]:
+            raise OSError("directory sync failed after replace")
+
+    def cancel(deadline, **kw):
+        stops.append(safe._read_state()["bound"])
+        return True
+
+    monkeypatch.setattr(safe, "_write_state", fail_sync)
+    monkeypatch.setattr(safe, "cancel_primary_timer", cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda gen, deadline: timers.append(gen) or True)
+    assert run(1, 0) == (0, False)
+    assert run(1, 10, "activate") == (1, False)
+    assert stops == [False, False]
+    assert run(1, 110, f"stable {timers[0]}") == (1, False)
