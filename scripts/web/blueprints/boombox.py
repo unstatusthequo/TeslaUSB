@@ -21,6 +21,7 @@ from flask import (
 
 from config import IMG_MUSIC_PATH, MUSIC_ENABLED
 from utils import format_file_size, get_base_context
+from services.wrap_service import REBIND_WARNING, RECONNECT_NOTE
 from services.boombox_service import (
     BOOMBOX_FOLDER,
     BoomboxServiceError,
@@ -135,8 +136,10 @@ def upload():
 
     if successes:
         message = f"Uploaded {successes} file(s)"
-        if any(r.get("message", "").endswith("(applies on next reconnect)") for r in results):
-            message += " (applies on next reconnect)"
+        for note in (REBIND_WARNING, RECONNECT_NOTE):
+            if any(r["message"].endswith(f"({note})") for r in results if r["success"]):
+                message += f" ({note})"
+                break
         flash(message, "success")
     failures = [r for r in results if not r['success']]
     for r in failures:

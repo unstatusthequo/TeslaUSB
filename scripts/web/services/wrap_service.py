@@ -185,39 +185,25 @@ def validate_wrap_file(file_bytes, filename):
     return True, None, (width, height)
 
 
+RECONNECT_NOTE = "applies on next reconnect"
+REBIND_WARNING = "USB refresh failed. Check that Dashcam is recording."
+
+
 def safe_rebind_usb_gadget():
-    """Call ``rebind_usb_gadget()`` and swallow any failure.
-
-    A rebind is a courtesy to Tesla's USB cache — the file is already
-    on disk by the time we get here. If unbind/rebind fails (gadget
-    in an odd state, /sys/kernel/config inaccessible, etc.) the user
-    still gets the new wrap on the next reboot or other rebind.
-    Logging the warning is enough; failing the upload would leave
-    the file written but the API saying "failed", which is worse.
-
-    Returns ``"applies on next reconnect"`` when the rebind failed or was deferred,
-    otherwise ``None``. The disk write is the source of truth. A failed
-    rebind is logged for operators.
-    """
+    """Report USB status separately from the file change already on disk."""
     from services.partition_mount_service import REBIND_DEFERRED, rebind_usb_gadget
     try:
         success, msg = rebind_usb_gadget()
-        if success and msg != REBIND_DEFERRED:
-            return None
-        if success:
-            logger.warning("USB rebind deferred; applies on next reconnect.")
-        else:
-            logger.warning(
-                f"USB gadget rebind after wrap change failed: {msg}. "
-                "Tesla will pick up the change on next re-enumeration."
-            )
-    except Exception as e:
-        logger.warning(
-            f"USB gadget rebind raised: {e}. "
-            "Tesla will pick up the change on next re-enumeration.",
-            exc_info=True,
-        )
-    return "applies on next reconnect"
+    except Exception:
+        logger.exception("USB rebind failed after file change")
+        return REBIND_WARNING
+    if not success:
+        logger.warning("USB rebind failed after file change: %s", msg)
+        return REBIND_WARNING
+    if msg == REBIND_DEFERRED:
+        logger.warning("USB rebind deferred until next reconnect")
+        return RECONNECT_NOTE
+    return None
 
 
 def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,

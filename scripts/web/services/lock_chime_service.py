@@ -1132,7 +1132,7 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
                 return True, message + " (USB re-enumerated)"
             else:
                 logger.warning(f"Chime replaced but USB rebind failed: {rebind_msg}")
-                return True, message + " (Note: Manual USB reconnect may be needed)"
+                return True, message + " (USB refresh failed. Check that Dashcam is recording.)"
 
         return success, message
     else:

@@ -167,7 +167,7 @@ def test_negative_primary_time_does_not_clear_recovery(run):
     assert next_boot(run) == (2, True, 3)
 
 
-def rebind_with(monkeypatch, tmp_path, helper, sleep=None):
+def rebind_with(monkeypatch, tmp_path, helper, sleep=None, *, fail_rebind=False):
     import subprocess
     from services import partition_mount_service as mounts
 
@@ -187,6 +187,8 @@ def rebind_with(monkeypatch, tmp_path, helper, sleep=None):
             return helper(cmd)
         if isinstance(cmd, list) and cmd and cmd[0] in ("sh", "sudo"):
             text = " ".join(str(part) for part in cmd)
+            if fail_rebind and 'echo "controller"' in text:
+                return subprocess.CompletedProcess(cmd, 1, "", "device unavailable")
             if "class/udc" in text:
                 return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
             if "usb_gadget" in text and "UDC" in text and "echo" not in text:

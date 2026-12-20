@@ -834,9 +834,41 @@ def test_elapsed_timer_is_not_waiting(monkeypatch):
         assert _actual_timer_query() is expected
 
 
-def test_failed_refresh_reports_reconnect(monkeypatch):
-    from services import partition_mount_service, wrap_service
-    monkeypatch.setattr(partition_mount_service, "rebind_usb_gadget", lambda: (False, "busy"))
+def test_scheduling_at_cutoff_invalidates_before_timer_cleanup(run, monkeypatch):
+    calls = []
+
+    def schedule(generation):
+        monkeypatch.setattr(safe, "_boot_seconds", lambda: safe.ARM_CUTOFF_S)
+        return True
+
+    def cancel():
+        calls.append(safe._read_state().get("bound"))
+        return len(calls) == 1
+
+    monkeypatch.setattr(safe, "schedule_primary_timer", schedule)
+    monkeypatch.setattr(safe, "cancel_primary_timer", cancel)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True)
+    assert run(1, 0) == (0, False)
+    assert run(1, 44, "activate") == (1, False)
+    assert len(calls) == 2 and calls[-1] is False
+    assert safe._read_state()["armed_boot_s"] is None
+    assert run(1, 46, "deactivate --unless-pending") == (0, False)
+    assert run(1, 141, "stable 1") == (1, False)
+
+
+def test_failed_usb_reconnect_is_not_a_deferral(monkeypatch, tmp_path):
+    from services import partition_mount_service as mounts, wrap_service
+    from test_safe_mode_c1 import rebind_with
+
+    result, calls = rebind_with(
+        monkeypatch, tmp_path, lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+        fail_rebind=True,
+    )
+    assert result[0] is False and "Failed to rebind UDC" in result[1]
+    assert any('echo ""' in str(cmd) for cmd in calls)
+    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: result)
+    assert "recording" in wrap_service.safe_rebind_usb_gadget()
+    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (True, mounts.REBIND_DEFERRED))
     assert wrap_service.safe_rebind_usb_gadget() == "applies on next reconnect"
 
 

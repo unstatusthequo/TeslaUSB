@@ -681,13 +681,20 @@ def activate(keep_live=False):
         if generation is None:
             print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
             return False
-        if not schedule_primary_timer(generation):
-            state = _same_boot_state()
-            if state and not _legacy(state):
-                _invalidate_locked(state)
+        scheduled = schedule_primary_timer(generation)
+        if scheduled and _boot_seconds() < ARM_CUTOFF_S:
+            return True
+        # A late or timed-out request can leave a live unit behind. Revoke
+        # credit before trying to stop it, since the stop can also time out.
+        state = _same_boot_state()
+        if state and not _invalidate_locked(state):
+            poison_primary("could not invalidate the USB timer")
+        if scheduled:
+            print("USB timer scheduling reached the arm cutoff.", file=sys.stderr)
+            cancel_primary_timer()
+        else:
             print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
-            return False
-        return True
+        return False
 
 
 def deactivate(poison_on_failure=False, unless_pending=False):
