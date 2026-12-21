@@ -187,7 +187,11 @@ or dependent PRs. Send Management one completion notice by its live route.
 Include issue and PR links, merge commit or blocker, results, remaining
 gaps, and branch and worktree cleanup. Skip intermediate sign-offs.
 
-For the first two routine issues and next eligible disposable-kit session
-after adoption, record human interruptions, forced transfers, reservation
-count and time spent waiting on gates in the existing PR or QA record.
-Use zero for observed zeroes and mark unknowns explicitly.
+For the first two routine issues and the first eligible disposable-kit
+session after PR #122 merged, use the existing PR or QA record. Record
+human interruptions, forced transfers, reservation count and time spent
+waiting on gates. Use zero for observed zeroes and mark unknowns explicitly.
+
+For each of those two issues, note whether the chat compacted. Report
+any work repeated because the owner lost context and any approvals or
+holds the owner overlooked. Exclude required retests from repeated work.
