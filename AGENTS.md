@@ -1,261 +1,193 @@
 # TeslaUSB development workflow
 
-Keep `main` deployable. Before editing, check the current branch, worktrees,
-and working tree status. Preserve unrelated work and other sessions' branches.
+Keep `main` deployable. At the start of work and before merging, fetch
+`origin/main` and read `git show origin/main:AGENTS.md`. Use that policy
+across worktrees and continuations. Respect the user's scope, explicit
+holds, and narrower issue instructions. Preserve existing assignments,
+open operations and reservations. Old session freezes and generic
+approval prompts in earlier briefs do not apply.
 
-## Use pstack
+## Own the assignment through completion
 
-Open every new GitHub issue body with `Use $pstack:poteto-mode.` Start work on
-every issue or task with `pstack:poteto-mode`, including existing issues that
-omit that line. Read the installed skill instructions and use the other pstack
-skills that fit the work. For example, use
-`pstack:blast-radius` to assess affected paths, `pstack:architect` for design,
-`pstack:tdd` for behavior changes, `pstack:deslop` before committing, and
-`pstack:technical-writing` for docs and PR descriptions.
+Management assigns one owner per issue. A direct user assignment also
+counts. Check the branch, worktrees and working tree before editing.
+On the project Mac mini, check the owner and generation in
+`~/.local/share/teslausb-context/registry.json` before resuming registered
+work. Resolve competing ownership with Management. Leave other work intact.
 
-Before merging any code PR, have an authorized reviewer apply
-`pstack:thermo-nuclear-code-quality-review` to the full diff against the
-target branch. Ask the reviewer to suggest simpler designs and flag tangled
-control flow or duplicated logic. Check correctness and data safety separately.
-Re-run affected tests after fixes. If a skill is unavailable, report the
-gap and have the same reviewer perform the equivalent checks.
-
-## Code reviews
-
-Use only the official Claude Code CLI and Grok Build CLI for all code
-reviews, including full-diff reviews, independent reviews, and second
-opinions. The local CLIProxyAPI endpoint is disabled. Never start or use
-it or another proxy. Use each CLI's own sign-in.
-
-Codex may prepare the diff, coordinate reviews, run tests, and fix findings.
-Never use Codex, its subagents, Antigravity, Gemini, or any other reviewer
-for code reviews. Follow the current review rules on `origin/main` if a skill,
-older worktree, or helper message names a different reviewer.
-
-Request a second opinion when reviewers disagree or a high-risk change
-warrants one, especially if it could lose footage or prevent boot.
-Skip extra reviews for routine changes.
-
-### Run a review on the project Mac mini
-
-Prepare one sanitized UTF-8 request (up to 128 KiB) in `sanitized-review.txt`.
-Include the review question, relevant context, diff, and test results.
-For a pre-merge review, include the full diff and the review criteria above.
-If the full request exceeds the limit, report the gap and hold the merge.
-
-Run exactly one command for each authorized request.
-
-| Purpose | Command |
-| --- | --- |
-| Routine code review | `~/.local/bin/teslausb-review routine < sanitized-review.txt` |
-| High-risk change, including a disputed one | `~/.local/bin/teslausb-review high-risk < sanitized-review.txt` |
-| Disagreement alone | `~/.local/bin/teslausb-review disagreement < sanitized-review.txt` |
-
-For a sign-in and quota check without a review, run
-`~/.local/bin/teslausb-review status`. A status check supplies no verdict.
-
-The helper reads standard input. Do not pass `-p` or a prompt argument to
-the helper. It invokes Claude Code with `--print` (short form `-p`),
-`--model claude-opus-5-5 --effort medium`, and Grok Build on fallback with
-`--model grok-4.7 --verbatim -p` (`-p` means `--single`). The helper supplies
-the safety flags and passes the request on standard input to each CLI.
-Never run the provider commands directly for TeslaUSB reviews.
-
-The helper runs one review at a time and checks Claude quota before and
-after a Claude request. Above 40% remaining in every applicable window,
-Claude may handle all three review categories.
-At 25% through 40%, report the warning and reserve Claude for high-risk work.
-Below 25%, or if quota is stale or unknown, skip Claude. Never bypass the
-helper, retry a failed call, or split a request to evade its limits.
-
-The helper uses Claude Opus 5.5 Medium first. It falls back to Grok Build
-4.7 only if Claude is unavailable at preflight or reports a quota limit.
-Read the verdict on stdout and the reviewer and warnings on stderr.
-Report the actual reviewer, warnings, and gaps. If the helper is missing,
-busy, or fails to return a complete verdict, stop the review. Keep all
-required checks and hold the merge if a required review is unavailable.
-Never repeat a review because a post-check failed.
-
-These review paths send prompts to hosted models. Share only the relevant,
-authorized diff and context. Exclude credentials, personal configuration,
-vehicle data, and footage.
-
-Ask for specific failure cases and tests. Resolve disagreements against the
-code and test results. Record any remaining risks in the PR.
-
-## Choose the workflow
-
-- Documentation, roadmap updates, and minor cosmetic changes may go directly
-  to `main` if they leave behavior unchanged and branch rules allow it.
-- For bug fixes and features, use one GitHub issue per meaningful change.
-  Reuse an existing issue when possible. Start one `codex/<issue>-<slug>`
-  branch from current `origin/main` and open one PR targeting `main` per issue.
-  Use a separate worktree when sessions overlap.
-- For filesystem, storage, recovery, or boot changes, always use an isolated
-  worktree. Test failure and recovery paths and obtain an independent review
-  before merging. Follow the code review rules above.
-
-## Continue work across context windows
-
-Keep one active owner per issue. On the project Mac mini, new session
-starts are frozen until the user reopens them. The exceptions are the
-**TeslaUSB Context Manager**, verified continuations of sessions running
-at the freeze, and the single **TeslaUSB Post-merge Hardware QA** chat.
-A handoff continues the same task, permissions, branch,
-worktree and PR. Never start another issue or agent to fill a free slot.
-Keep all required reviews. If a reviewer is unavailable, hold the merge.
-
-Use `~/.local/share/teslausb-context/registry.json` to check the current
-owner and generation before resuming work or making changes. The manager
-follows `RUNBOOK.md` in that directory. Never publish local thread IDs,
-checkpoints or credentials.
-
-1. At about 70% context use, the manager requests a dated, redacted
-   checkpoint. Save the scope, user limits, exact checkout and changes,
-   tests, evidence links, risks, suggested skills and next step. Keep working.
-2. At about 80%, wait for a safe boundary and an explicit pause request.
-   Finish or release live operations first. Never interrupt Pi work, merges,
-   reviews, writes, background jobs or scheduled reports. Refresh the
-   checkpoint, confirm the pause and end the turn. Stay paused until the
-   manager explicitly resumes you.
-3. The successor verifies live state and checkout access read-only.
-   The manager checks both acknowledgments, transfers ownership and routing,
-   then archives the predecessor only after confirming the worktree will
-   survive. The new owner starts work only after an explicit resume.
-4. If anything is uncertain, keep the existing chat and checkout intact.
-   Never infer permission from a percentage, timeout or missing lock.
-   Allow normal compaction when a safe transfer is unavailable.
-
-## Hand off completed code directly to QA
-
-When coding is done, send the test plan directly to the existing
-**TeslaUSB Post-merge Hardware QA** chat, including for draft PRs.
-Read its current ID from
-`~/.local/share/teslausb-test-pi/hardware-qa.thread` on the Mac mini.
-Include the PR link, exact head, expected behavior, tests to run, existing
-results and remaining gaps. Send changed revisions back to QA. Reuse
-results for the same tree and environment. Keep software verification
-moving while hardware checks remain open.
-
-QA sends failures directly to the issue owner for correction and retest.
-After the relevant checks pass, QA rechecks the PR head and posts one
-**Verified** comment for that revision. Include the tested SHA, checks,
-results and limits. Use **Verified — software only** when physical
-validation remains open. Record outstanding tests in `deferred-qa.md`.
-Update the same comment when further checks pass. Never certify a failed
-or untested scope. Verification does not authorize merging.
-
-Hardware QA may run isolated synthetic Pi tests only after a Management
-grant and matching reservation. Respect any narrower limits on a test.
-Get separate user approval before deployment, reboot, service or USB
-changes, destructive tests or vehicle use. Never transfer credentials or
-use real footage. Leave unavailable checks pending.
-
-## Reserve the shared test Pi
-
-**TeslaUSB Roadmap Management** is the project's **TeslaUSB Management**
-chat. On the project Mac mini, read its thread ID from
-`~/.local/share/teslausb-test-pi/management.thread` for Pi requests,
-releases and other authorized project updates.
-
-TeslaUSB Roadmap Management assigns one session at a time to the shared
-Raspberry Pi Zero 2 W and its USB volumes. This includes read-only probes,
-SSH, background jobs and access from other hosts. A turn covers only work
-the user has authorized. Device restrictions still apply.
-
-1. Message **TeslaUSB Roadmap Management** in this project before connecting.
-   Give your issue, chat, intended actions, authorization, readiness and
-   estimated duration. Report cancellations or delays. Continue offline
-   work while waiting. Never claim a free lock or take over an overdue turn.
-2. Management queues ready, authorized requests in arrival order unless
-   the user sets a priority. It records each turn on the project Mac mini,
-   claims `~/.local/share/teslausb-test-pi.lock` with an atomic `mkdir` and
-   writes the chat, scope and unique grant ID to `owner` inside it.
-   Only Management may create, change or release this lock.
-3. Wait for a direct grant from Management. Check that the owner and grant
-   ID match before connecting or reconnecting. From another host, have
-   Management verify the match. If anything differs, stop and report it.
-4. When finished, stop your jobs, clean up temporary resources and close
-   connections. Send Management the grant ID, cleanup result, device state
-   and any remaining changes. Report trouble immediately. Never pass a turn
-   directly to another chat.
-5. Management verifies the matching release and safe state, clears only
-   that reservation, then reserves the Pi for the next ready chat and
-   tells it to proceed. If a session disappears, cleanup is uncertain or
-   the lock disagrees with the queue, pause handoffs until reconciled.
-   Elapsed time alone never releases the Pi.
+- For each meaningful feature or fix, reuse or open one GitHub issue.
+  Begin new issue bodies with `Use $pstack:poteto-mode.` Use pstack skills
+  that fit the task. Work on `codex/<issue>-<slug>` from current
+  `origin/main`. Use an isolated worktree for overlapping or high-risk work.
+- The assignment authorizes investigation, edits, local and synthetic
+  tests, commits, publishing the issue branch to this repository, and
+  opening and updating its PR, including a draft. Every change to
+  `main` goes through a PR, including documentation.
+- For documentation, behavior-neutral cosmetics and routine code, the
+  owner may mark the PR ready and squash-merge once the checks below pass.
+  Proceed without another approval. For high-risk work, Management records
+  the user's issue-specific merge authority and conditions once. Proceed
+  when those conditions and the required checks pass.
+- Carry the same authority through fixes and compaction. A narrower grant,
+  a spent attempt or an explicit hold still controls the affected action.
+  Continue independent work while a dependency is pending. Ask only for a
+  missing decision that falls outside the assignment.
 
 ## Choose checks by risk
 
-Use one dedicated chat per issue. At the start of work and again before
-merging, read the current `AGENTS.md` on `origin/main`. Apply these rules
-even when the issue worktree predates them. Classify the change by what
-could go wrong, including indirect effects.
+Classify by possible effects, including indirect effects. Use high risk
+when uncertain. Respect branch rules, required CI and named issue gates
+in every category. Run `git diff --check` against the target branch.
 
-- For documentation and behavior-neutral cosmetics, check the affected
-  content and run `git diff --check`.
-- For routine code changes, run relevant regression and behavior tests,
-  syntax checks for changed code, and `git diff --check`. Exercise the
-  affected user flow where applicable. Leave the full suite to the nightly
-  run unless the change has broad or uncertain effects.
-- For filesystem, storage, recovery, boot, USB recording, or backup integrity
-  changes, also run the full Linux suite on the final candidate before
-  merging. Require independent review and targeted failure and recovery
-  tests. Use disposable fixtures for interrupted writes, low space, repeated
-  starts, and any other relevant failures. Protect real footage and devices.
-  Use this level if the risk is unclear.
+- **Documentation or behavior-neutral cosmetics.** Check the affected
+  content or appearance.
+- **Routine code with bounded effects.** Run relevant syntax, regression
+  and behavior tests. Exercise the affected user flow where applicable.
+  Leave the full suite to the nightly run. Hosted review and dedicated
+  QA are optional for this and the preceding category unless an explicit
+  issue requirement applies. A busy reviewer or optional check can be
+  skipped. Resolve any known failures or actionable findings.
+- **High risk.** Filesystem, storage, recovery, boot, footage, USB recording
+  and backup integrity changes also require targeted failure and recovery
+  tests, the full Linux suite on the final candidate, a full-diff helper
+  verdict and independent review of the same revision. Use disposable
+  fixtures for interruption, low space, repeated starts and other relevant
+  failures. Hardware QA verifies hardware-sensitive behavior on the
+  matching revision. Keep issue-specific hardware gates, including the
+  combined #60 and #61 pilot before merging #61.
 
-Run tests and reviews in parallel when possible. Reuse results for the
-same tested tree and environment. After a fix, repeat affected checks and
-refresh the full suite for high-risk changes. If the base changes, check the
-combined diff and retest affected behavior. Never skip a required check.
+Add regression coverage for fixes and behavior tests for features. Run
+tests and reviews in parallel when possible. Reuse results for an identical
+tree and environment. Repeat affected checks after fixes and refresh the
+full suite for high-risk changes. If the base changes, check the combined
+diff and retest affected behavior. Keep required verdicts current.
+
+## Code reviews
+
+Use `~/.local/bin/teslausb-review` on the project Mac mini for every
+required helper verdict. The assignment covers the required, sanitized
+helper request within the approved scope. Follow the Mac's reviewer,
+quota, size and sign-in controls. Only the helper may invoke Claude Code
+or Grok Build for this project. Keep CLIProxyAPI disabled. Never proxy a
+review. Additional independent opinions require separate authorization
+for that reviewer and material. They cannot replace the helper or retry
+a failed review.
+
+For required reviews, include the full diff against the target, relevant
+requirements, test evidence and the review question. Ask the reviewer to
+apply `pstack:thermo-nuclear-code-quality-review`, suggest simpler designs,
+flag duplication and tangled control flow, and check correctness, data
+safety, failure cases and tests. If the skill is unavailable, report the
+gap and have the same reviewer perform the equivalent checks.
+
+Prepare one sanitized UTF-8 `sanitized-review.txt` of at most 128 KiB
+including all context. Follow the Mac's exact target and size rules for
+the authorized high-risk PR #90 exception only. Exclude credentials,
+personal configuration, vehicle data and footage. Never split a request
+to evade limits. Select one command for each authorized request.
+
+| Purpose | Command |
+| --- | --- |
+| Routine review | `~/.local/bin/teslausb-review routine < sanitized-review.txt` |
+| High risk, including disputes | `~/.local/bin/teslausb-review high-risk < sanitized-review.txt` |
+| Disagreement alone | `~/.local/bin/teslausb-review disagreement < sanitized-review.txt` |
+
+Use `~/.local/bin/teslausb-review status` for readiness only. If busy,
+leave the required review pending and continue other work. Never bypass
+the helper, retry a failed submission or repeat a review after a failed
+post-check. Report the actual reviewer, warnings and gaps. Resolve
+disagreements against code and test evidence. Hold the affected merge
+if any required verdict is missing or incomplete.
+
+## Keep the same chat
+
+On the Mac mini, follow `~/.local/share/teslausb-context/RUNBOOK.md`.
+At the first context warning, save one dated, private checkpoint at a
+safe boundary. Include the issue, worktree, branch, head, changes, tests,
+permissions, holds, live operations and next step. Continue in the same
+chat through automatic compaction. Verify ownership, checkout, head,
+active work and holds before resuming. Never interrupt a live operation
+or start a transfer because of a percentage or forecast.
+
+Only use a verified transfer if the owner cannot continue. The Context
+Manager verifies a safe pause, checkout retention, successor readiness,
+routing and read-only startup before archival and explicit resume.
+Retain the existing chat and checkout on uncertainty. Keep thread IDs,
+private checkpoints and credentials local.
+
+## Work with Hardware QA
+
+For hardware-sensitive work, named QA requirements or requested optional
+checks, send the test plan directly to the existing Hardware QA chat when
+coding is done, including for drafts. Use the live `hardware-qa.thread`
+in `~/.local/share/teslausb-test-pi/`. Include the PR link, exact head,
+expected behavior, tests, results and gaps. Send changed revisions back
+to QA. Keep software checks moving while physical work is pending.
+
+QA sends failures to the owner. QA alone rechecks the head and posts one
+**Verified** comment per passing revision with the SHA, checks, results
+and limits. Use **Verified — software only** when physical checks remain.
+Update the same comment for later evidence and track gaps in
+`deferred-qa.md`. Verification covers only tested behavior.
+
+## Reserve the disposable Pi and card
+
+Hardware QA is the sole operator. TeslaUSB Roadmap Management is the sole
+arbiter. Follow the live `hardware-qa.md` and `queue.md` in the Pi directory.
+Offline preparation needs no reservation.
+
+1. QA sends one readiness message via `management.thread` with the issue,
+   kit, allowed operations, duration, retry bounds and cleanup. Management
+   grants one exclusive reservation for the full bounded session. Include
+   identity and reachability checks, unprivileged diagnostics, synthetic
+   fixtures, bounded read-only retries and cleanup as applicable. Include a
+   controlled reboot only where existing issue authority covers it.
+2. Management queues ready requests in order unless the user sets priority.
+   Only Management claims `~/.local/share/teslausb-test-pi.lock` by atomic
+   `mkdir` and writes the owner, scope and unique grant ID to `owner`.
+   QA waits for a direct grant and verifies the live owner, ID, device,
+   scope, limits and expiry before access and reconnection. This covers
+   probes, SSH, USB volumes and jobs from any host.
+3. Complete covered steps under that grant. Stop the affected operation on
+   identity mismatch, unknown write state, credential requirement, failed
+   cleanup or an out-of-scope failure. Report safety stops immediately.
+   Management records one explicit user decision for privilege changes,
+   active deployment, service or USB changes, destructive tests, non-test
+   media or vehicle use. Preserve narrower restrictions and one-shot limits.
+   Never transfer credentials or use real footage.
+4. QA stops jobs, removes temporary resources, closes connections and
+   reports the grant ID, cleanup, device state and remaining changes once.
+   Management verifies the release and clears only the matching reservation
+   before granting the next session. Hold on uncertainty. Time alone never
+   releases a reservation.
 
 ## Nightly regression tests
 
-At 3 AM Eastern the project Mac mini checks the latest remote `main` in an
-isolated Linux ARM64 container. It skips an unchanged passing commit. It
-runs the full suite, extra interruption and recovery tests, and large
-synthetic archive copies. Keep successful runs quiet. Report failures with
-the tested commit, changes since the last pass, and the log location.
+At 3 AM Eastern the Mac mini checks remote `main` in an isolated Linux
+ARM64 container. It skips an unchanged passing commit. Keep passes quiet.
+Report failures with the SHA, changes since the last pass and log location.
+Report runner outages separately. A skipped run supplies no test evidence.
 
-Before merging on the Mac mini, check `~/.local/share/teslausb-nightly/HOLD`.
-If present, pause unrelated merges and investigate the failure. Allow a
-verified fix for the regression. Run `~/.local/share/teslausb-nightly/run`
-again after the fix. Only a successful run clears the hold. Report runner
-outages separately. A missing runner or a skipped run supplies no test
-evidence. Other hosts must check with the roadmap session for active holds.
+Before merging, check `~/.local/share/teslausb-nightly/HOLD` on the Mac
+mini or ask Management from another host. Investigate a failure before
+declaring a change unaffected. Hold affected or uncertain merges. Allow
+a verified fix and rerun `~/.local/share/teslausb-nightly/run` after it
+lands. Only a passing run clears the hold.
 
-## Verify and merge
+## Merge and close out
 
-1. Add regression coverage for fixes and behavior tests for features.
-   Complete the checks above and the full-diff pstack review for code PRs.
-2. Update the README and changelog when behavior or operator steps change.
-   Link the issue in the PR, explain the change and risks, and record tests
-   run, results, and any gaps in hardware or vehicle validation.
-3. Respect branch rules and required CI. Resolve real failures and actionable
-   review findings before merging. Skip waiting for optional automatic
-   reviews or empty integration suites with no check runs. If no CI runs,
-   report local results and gaps. Human approval is optional unless branch
-   rules require it.
-4. Squash merge by default. Verify the change landed on `main`, then delete
-   the merged remote branch automatically when authorized and safe. Preserve
-   branches needed by other PRs or active worktrees.
+Link the issue and record risks, tests, verdicts, CI results and hardware
+gaps in the PR. Update the README and changelog for behavior or operator
+changes. Check the current head before merging. Skip empty check suites
+and optional automated reviews. Report local evidence when no CI runs.
 
-Handle routine Git and GitHub steps within the user's authorized scope.
-These conventions do not grant permission to publish, merge, or delete.
+Verify the squash commit on `main`, close the resolved issue and remove
+the merged branch when safe. Preserve branches needed by active worktrees
+or dependent PRs. Send Management one completion notice by its live route.
+Include issue and PR links, merge commit or blocker, results, remaining
+gaps, and branch and worktree cleanup. Skip intermediate sign-offs.
 
-## Close out each issue
-
-Send **TeslaUSB Management** a concise completion notice using the live
-`management.thread` route. Skip progress reports and intermediate sign-offs.
-Keep required resource reservations, releases and safety stops separate.
-
-- Link the issue and PR. State what changed and whether the issue is closed.
-- Link the merge commit and confirm it landed on `main`, or state what
-  still blocks the merge.
-- Report test counts, review findings and CI results. Flag any checks
-  that failed, were skipped or were unavailable.
-- Say whether the remote branch, local branch and worktree were removed
-  or kept. Explain any pending cleanup.
-- List remaining validation gaps, including Raspberry Pi or in-vehicle
-  testing, and any follow-up work.
+For the first two routine issues and next eligible disposable-kit session
+after adoption, record human interruptions, forced transfers, reservation
+count and time spent waiting on gates in the existing PR or QA record.
+Use zero for observed zeroes and mark unknowns explicitly.
