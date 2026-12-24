@@ -1,24 +1,40 @@
 #!/usr/bin/env python3
 """Enter recovery on the third unresolved boot in ten minutes.
 
-The post-USB and fallback timers mark a boot stable for the next startup.
-Only a reboot clears the live recovery flag in /run.
+`stable` must finish before 150 seconds. `commit` then writes the marker.
+The next boot resolves only a matching marker. A missing marker leaves
+recovery in place. After 600 seconds a fallback marker may resolve the
+streak. It never counts as primary success.
 """
 
 import fcntl
 import json
+import math
 import os
+import shlex
+import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from uuid import UUID
+
+_clock = time
 
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 STATE_DIR = "/var/lib/teslausb"
 STATE_FILE = os.path.join(STATE_DIR, "boot_count")
 SAFE_MODE_FLAG = "/run/teslausb-safe-mode"
+UDC_FILE = "/sys/kernel/config/usb_gadget/teslausb/UDC"
+POISON_FILE = "/run/teslausb/primary-poisoned"
 
 MAX_BOOTS = 3
 WINDOW_SECONDS = 600  # 10 minutes
+STABILITY_SECONDS = 95
+PRIMARY_DEADLINE = 150
+ARM_MARGIN_S = 10
+ARM_CUTOFF_S = PRIMARY_DEADLINE - STABILITY_SECONDS - ARM_MARGIN_S
+REBIND_BUDGET_S = 20
+LOCK_WAIT_S = 10
 
 
 def _boot_id():
@@ -26,11 +42,148 @@ def _boot_id():
         return f.read().strip()
 
 
+def _boot_seconds():
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock is not None:
+        try:
+            return time.clock_gettime(clock)
+        except OSError:
+            pass
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def _udc_path():
+    return UDC_FILE
+
+
+def _usb_bound():
+    try:
+        with open(_udc_path()) as f:
+            return bool(f.read().strip())
+    except OSError:
+        return False
+
+
+def _camera_path(name):
+    gadget = os.path.dirname(_udc_path())
+    return os.path.join(gadget, "functions/mass_storage.usb0/lun.0", name)
+
+
+def _camera_writable():
+    try:
+        with open(_camera_path("ro")) as f:
+            return f.read().strip() == "0"
+    except OSError:
+        return False
+
+
+def _camera_backed():
+    try:
+        with open(_camera_path("file")) as f:
+            return bool(f.read().strip())
+    except OSError:
+        return False
+
+
+def _legacy(state):
+    return "activation" not in state
+
+
+def _commit_path():
+    return os.path.join(STATE_DIR, "boot_commit")
+
+
+def _lock_path():
+    return os.path.join(STATE_DIR, "boot_count.lock")
+
+
+@contextmanager
+def _locked(timeout=None):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = _clock.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if _clock.monotonic() >= deadline:
+                        raise TimeoutError("state lock timed out")
+                    _clock.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_commit():
+    try:
+        with open(_commit_path()) as f:
+            token = json.load(f)
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    return token if isinstance(token, dict) else None
+
+
+def _write_commit(token):
+    path = _commit_path()
+    tmp = path + ".tmp"
+    directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(token, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _clear_commit():
+    try:
+        os.unlink(_commit_path())
+    except FileNotFoundError:
+        return
+    directory = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _resolved(state):
+    if not state or state.get("unresolved"):
+        return False
+    if _legacy(state):
+        return bool(state.get("stable"))
+    marker = _read_commit()
+    if not marker or marker.get("boot_id") != state.get("boot_id"):
+        return False
+    if marker.get("kind") == "fallback":
+        return True
+    observed = marker.get("observed_boot_s")
+    return (
+        marker.get("kind") == "primary"
+        and type(marker.get("activation")) is int
+        and marker["activation"] >= 1
+        and type(state.get("primary_activation")) is int
+        and marker.get("activation") == state.get("primary_activation")
+        and type(observed) in (int, float)
+        and math.isfinite(observed)
+        and 0 <= observed < PRIMARY_DEADLINE
+    )
+
+
 def _read_state():
     try:
         with open(STATE_FILE) as f:
             data = json.load(f)
-        if (
+        if not (
             isinstance(data, dict)
             and isinstance(data.get("boot_id"), str)
             and str(UUID(data["boot_id"])) == data["boot_id"]
@@ -40,7 +193,22 @@ def _read_state():
             and 0 <= data["first_ts"] < float("inf")
             and isinstance(data.get("stable"), bool)
         ):
-            return data
+            return None
+        if "activation" in data and not (
+            type(data.get("activation")) is int
+            and data["activation"] >= 0
+            and isinstance(data.get("bound"), bool)
+            and (
+                data.get("armed_boot_s") is None
+                or (
+                    type(data.get("armed_boot_s")) in (int, float)
+                    and math.isfinite(data["armed_boot_s"])
+                    and data["armed_boot_s"] >= 0
+                )
+            )
+        ):
+            data["unresolved"] = True
+        return data
     except (FileNotFoundError, ValueError):
         pass
     return None
@@ -72,34 +240,388 @@ def _sync_published_state():
         os.close(directory)
 
 
+def _fresh_boot_state(boot_id, count, first_ts):
+    return dict(
+        boot_id=boot_id,
+        count=count,
+        first_ts=first_ts,
+        stable=False,
+        activation=0,
+        armed_boot_s=None,
+        bound=False,
+        primary_activation=None,
+    )
+
+
 def check_and_increment():
     """Return the same recovery decision for every check of one Linux boot."""
-    boot_id = _boot_id()
+    with _locked():
+        boot_id = _boot_id()
+        state = _read_state()
+        if state and state["boot_id"] == boot_id:
+            _sync_published_state()
+            return state["count"] >= MAX_BOOTS
+
+        now = time.time()
+        count, first_ts = 1, now
+        if state and not _resolved(state) and now <= state["first_ts"] + WINDOW_SECONDS:
+            count = min(state["count"] + 1, MAX_BOOTS)
+            # A Pi without an RTC may lose wall time on each power cut.
+            first_ts = min(state["first_ts"], now)
+
+        _write_state(_fresh_boot_state(boot_id, count, first_ts))
+        try:
+            _clear_commit()
+        except OSError:
+            pass
+        return count >= MAX_BOOTS
+
+
+def _same_boot_state():
     state = _read_state()
-    if state and state["boot_id"] == boot_id:
+    if not state or state["boot_id"] != _boot_id() or state.get("unresolved"):
+        return None
+    return state
+
+
+def _invalidate_locked(state):
+    state["activation"] = int(state.get("activation") or 0) + 1
+    state["armed_boot_s"] = None
+    state["bound"] = False
+    try:
+        _write_state(state)
+        return True
+    except OSError:
+        return False
+
+
+def _arm():
+    state = _same_boot_state()
+    if (
+        not state
+        or _legacy(state)
+        or not _usb_bound()
+        or not _camera_writable()
+        or not _camera_backed()
+    ):
+        return None
+    previous = dict(state)
+    # Every accepted bind starts a new activation. Reusing a generation
+    # after a failed drop would credit the previous presentation.
+    state["activation"] = int(state.get("activation") or 0) + 1
+    state["armed_boot_s"] = _boot_seconds()
+    state["bound"] = True
+    try:
+        _write_state(state)
+    except OSError:
+        _invalidate_locked(previous)
+        return None
+    return state["activation"]
+
+
+def arm():
+    with _locked():
+        return _arm()
+
+
+def _drop():
+    state = _same_boot_state()
+    if not state or _legacy(state):
+        return True
+    if not state.get("bound"):
+        try:
+            _sync_published_state()
+        except OSError:
+            pass
+        return True
+    previous = dict(state)
+    state["bound"] = False
+    try:
+        _write_state(state)
+    except OSError:
+        _invalidate_locked(previous)
+        return False
+    return True
+
+
+def drop():
+    with _locked():
+        return _drop()
+
+
+def _continuous(state, generation):
+    return (
+        state.get("bound")
+        and state.get("activation") == generation
+        and _usb_bound()
+        and _camera_writable()
+        and _camera_backed()
+        and type(state.get("armed_boot_s")) in (int, float)
+    )
+
+
+def _poisoned():
+    try:
+        with open(POISON_FILE) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return False
+    except (ValueError, OSError):
+        return True
+    if not isinstance(data, dict) or not isinstance(data.get("boot_id"), str):
+        return True
+    return data["boot_id"] == _boot_id()
+
+
+def poison_primary(reason):
+    """Record that this boot must not earn primary credit."""
+    directory = os.path.dirname(POISON_FILE)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        tmp = POISON_FILE + ".tmp"
+        with open(tmp, "w") as handle:
+            json.dump({"boot_id": _boot_id(), "reason": reason}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, POISON_FILE)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as error:
+        print(f"Could not write the primary poison flag: {error}", file=sys.stderr)
+        return False
+    print(f"Primary credit poisoned for this boot: {reason}", file=sys.stderr)
+    return True
+
+
+def mark_primary(generation):
+    """Write the primary record. Exit 0 only if the write finishes before 150 s."""
+    with _locked():
+        if _poisoned():
+            print("Primary credit refused: this boot is poisoned.", file=sys.stderr)
+            return False
+        state = _same_boot_state()
+        if not state or _legacy(state) or generation is None:
+            return False
+        if not _continuous(state, generation):
+            return False
+        armed = state.get("armed_boot_s")
+        now = _boot_seconds()
+        if (
+            type(armed) not in (int, float)
+            or not math.isfinite(armed)
+            or now - armed < STABILITY_SECONDS
+            or now >= PRIMARY_DEADLINE
+        ):
+            return False
+        if state.get("primary_activation") == generation:
+            _sync_published_state()
+            return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
+        state["primary_activation"] = generation
+        _write_state(state)
+        return _continuous(state, generation) and _boot_seconds() < PRIMARY_DEADLINE
+
+
+def commit_primary(generation):
+    """Write the marker only after stable exited 0 and boot time is still before 150 s."""
+    with _locked():
+        if _poisoned():
+            print("Primary commit refused: this boot is poisoned.", file=sys.stderr)
+            return False
+        state = _same_boot_state()
+        if (
+            not state
+            or _legacy(state)
+            or generation is None
+            or state.get("primary_activation") != generation
+            or not _continuous(state, generation)
+        ):
+            return False
         _sync_published_state()
-        return state["count"] >= MAX_BOOTS
+        now = _boot_seconds()
+        if now >= PRIMARY_DEADLINE:
+            return False
+        _write_commit({
+            "boot_id": state["boot_id"],
+            "kind": "primary",
+            "activation": generation,
+            "observed_boot_s": now,
+        })
+        return True
 
-    now = time.time()
-    count, first_ts = 1, now
-    if state and not state["stable"] and now <= state["first_ts"] + WINDOW_SECONDS:
-        count = min(state["count"] + 1, MAX_BOOTS)
-        # A Pi without an RTC may lose wall time on each power cut.
-        first_ts = min(state["first_ts"], now)
 
-    _write_state(dict(boot_id=boot_id, count=count, first_ts=first_ts, stable=False))
-    return count >= MAX_BOOTS
+def mark_fallback():
+    if _boot_seconds() < WINDOW_SECONDS:
+        return False
+    with _locked():
+        if _poisoned():
+            print("Fallback refused: this boot is poisoned.", file=sys.stderr)
+            return False
+        state = _same_boot_state()
+        if not state:
+            return False
+        if _resolved(state):
+            _sync_published_state()
+            return True
+        if _legacy(state):
+            state["stable"] = True
+            _write_state(state)
+            return True
+        _write_commit({"boot_id": state["boot_id"], "kind": "fallback"})
+        return True
 
 
-def mark_stable():
-    state = _read_state()
-    if not state or state["boot_id"] != _boot_id():
-        return
-    if state["stable"]:
-        _sync_published_state()
-        return
-    state["stable"] = True
-    _write_state(state)
+PRIMARY_TIMER = "teslausb-primary-stable"
+
+
+def _systemctl_done(result):
+    return result.returncode in (0, 5)
+
+
+def _run_timer_command(command):
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"{command[0]} timed out.", file=sys.stderr)
+        return None
+
+
+def cancel_primary_timer():
+    """Stop a pending primary timer. reset-failed is best effort."""
+    # systemctl returns one status for the whole stop. A collected timer can
+    # make that status 5 even when the service stop failed. The drop runs first,
+    # and a leftover unit name makes the next systemd-run fail closed.
+    stopped = _run_timer_command(
+        ["systemctl", "stop", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+    )
+    reset = _run_timer_command(
+        ["systemctl", "reset-failed", f"{PRIMARY_TIMER}.timer", f"{PRIMARY_TIMER}.service"],
+    )
+    if reset is None or reset.returncode != 0:
+        detail = "timed out" if reset is None else (reset.stderr or reset.returncode)
+        print(f"reset-failed did not clear the primary timer: {detail}", file=sys.stderr)
+    return stopped is not None and _systemctl_done(stopped)
+
+
+def schedule_primary_timer(generation):
+    """Schedule the primary timer for one accepted activation."""
+    if generation is None:
+        return False
+    helper = shlex.quote(os.path.abspath(__file__))
+    command = (
+        f"/usr/bin/python3 {helper} stable {int(generation)} && "
+        f"exec /usr/bin/python3 {helper} commit {int(generation)}"
+    )
+    result = _run_timer_command(
+        [
+            "systemd-run", f"--unit={PRIMARY_TIMER}", "--collect", "--no-block",
+            "--on-active=95s", "--timer-property=AccuracySec=1s",
+            "/bin/sh", "-c", command,
+        ],
+    )
+    return result is not None and result.returncode == 0
+
+
+def primary_timer_active():
+    result = _run_timer_command(["systemctl", "is-active", f"{PRIMARY_TIMER}.timer"])
+    return result is not None and result.returncode == 0
+
+
+def _pending_window():
+    if _poisoned():
+        return False
+    state = _same_boot_state()
+    return bool(
+        state
+        and not _legacy(state)
+        and state.get("bound")
+        and type(state.get("activation")) is int
+        and state["activation"] >= 1
+        and not _resolved(state)
+        and primary_timer_active()
+    )
+
+
+def activate():
+    """Keep a live generation, or cancel, arm, and schedule a new one."""
+    with _locked():
+        state = _same_boot_state()
+        if (
+            state
+            and not _legacy(state)
+            and state.get("bound")
+            and _continuous(state, state.get("activation"))
+            and primary_timer_active()
+        ):
+            return True
+        now = _boot_seconds()
+        if now >= ARM_CUTOFF_S:
+            print(
+                f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
+                f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
+                file=sys.stderr,
+            )
+            return False
+        if not cancel_primary_timer():
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
+            print("USB activation was not scheduled: pending timer cancel failed.", file=sys.stderr)
+            return False
+        now = _boot_seconds()
+        if now >= ARM_CUTOFF_S:
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
+            print(
+                f"USB activation was not scheduled: boot time {now:.3f}s is at or after "
+                f"the {ARM_CUTOFF_S}s arm cutoff before {PRIMARY_DEADLINE}s.",
+                file=sys.stderr,
+            )
+            return False
+        generation = _arm()
+        if generation is None:
+            print("USB activation was not scheduled: arm refused this bind.", file=sys.stderr)
+            return False
+        if not schedule_primary_timer(generation):
+            state = _same_boot_state()
+            if state and not _legacy(state):
+                _invalidate_locked(state)
+            print("USB activation was not scheduled: systemd-run failed.", file=sys.stderr)
+            return False
+        return True
+
+
+def deactivate(poison_on_failure=False, unless_pending=False):
+    """Clear the activation and cancel the timer while holding the state lock.
+
+    Return 0 on success, 2 when a failed boot retry recorded the poison flag,
+    3 when a pending window must stay in place, and 1 when the caller must
+    leave the gadget unchanged.
+    """
+    timeout = LOCK_WAIT_S if poison_on_failure else None
+    try:
+        with _locked(timeout):
+            if unless_pending and _pending_window():
+                now = _boot_seconds()
+                if now < PRIMARY_DEADLINE and now + REBIND_BUDGET_S >= ARM_CUTOFF_S:
+                    return 3
+            dropped = _drop()
+            cancelled = cancel_primary_timer()
+            if dropped and cancelled:
+                return 0
+            if poison_on_failure and poison_primary("boot retry deactivate failed"):
+                return 2
+            return 1
+    except Exception as error:
+        print(f"USB deactivate failed: {error}", file=sys.stderr)
+        if poison_on_failure and poison_primary(f"boot retry deactivate failed: {error}"):
+            return 2
+        return 1
 
 
 def enter_safe_mode():
@@ -113,8 +635,15 @@ def enter_safe_mode():
 
 
 def main():
+    if os.geteuid() != 0:
+        print("safe_mode.py must run as root.", file=sys.stderr)
+        return 1
     if len(sys.argv) < 2:
-        print("Usage: safe_mode.py [check|stable|clear]", file=sys.stderr)
+        print(
+            "Usage: safe_mode.py [check|activate|deactivate|stable|commit|fallback|clear|poison]\n"
+            "Test-only: arm, drop, cancel",
+            file=sys.stderr,
+        )
         return 1
 
     action = sys.argv[1]
@@ -128,11 +657,66 @@ def main():
             return 2  # Exit code 2 = safe mode activated
         return 0  # Normal boot
 
-    if action in ("stable", "clear"):
+    if action == "arm":
+        generation = arm()
+        if generation is None:
+            return 1
+        print(generation)
+        return 0
+
+    if action == "drop":
+        return 0 if drop() else 1
+
+    if action == "cancel":
+        return 0 if cancel_primary_timer() else 1
+
+    if action == "activate":
+        return 0 if activate() else 1
+
+    if action == "deactivate":
+        extra = sys.argv[2:]
+        if extra not in ([], ["--poison"], ["--unless-pending"]):
+            return 1
+        return deactivate(
+            poison_on_failure=extra == ["--poison"],
+            unless_pending=extra == ["--unless-pending"],
+        )
+
+    if action == "poison":
+        reason = sys.argv[2] if len(sys.argv) > 2 else "boot retry deactivate failed"
+        return 0 if poison_primary(reason) else 1
+
+    if action == "stable":
+        if len(sys.argv) < 3:
+            # The old 600 s unit calls bare stable. The old 95 s unit does too,
+            # so bare stable is a fallback only after the 600 s window.
+            if _boot_seconds() >= WINDOW_SECONDS:
+                return 0 if mark_fallback() else 1
+            print(
+                "stable requires the activation generation. "
+                "Upgrade present_usb_on_boot.service and teslausb-safe-mode.service together.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            generation = int(sys.argv[2])
+        except ValueError:
+            return 1
+        return 0 if mark_primary(generation) else 1
+
+    if action == "commit":
+        if len(sys.argv) < 3:
+            return 1
+        try:
+            generation = int(sys.argv[2])
+        except ValueError:
+            return 1
+        return 0 if commit_primary(generation) else 1
+
+    if action in ("fallback", "clear"):
         if action == "clear":
             time.sleep(WINDOW_SECONDS)
-        mark_stable()
-        return 0
+        return 0 if mark_fallback() else 1
 
     print(f"Unknown action: {action}", file=sys.stderr)
     return 1

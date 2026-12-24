@@ -93,6 +93,30 @@ def test_restart_or_incomplete_stop(boot, monkeypatch, system, writer):
     assert boot(2) == 'interrupted'
 
 
+def test_shutdown_unbinds_when_deactivate_fails(boot, monkeypatch):
+    boot(1)
+    session.UDC.write_text('controller')
+    flushed = []
+    monkeypatch.setattr(session.os, 'sync', lambda: flushed.append(session.UDC.read_text()))
+
+    def run(cmd, **kwargs):
+        if 'deactivate' in cmd:
+            return subprocess.CompletedProcess(cmd, 1, '', 'bookkeeping failed')
+        if 'is-system-running' in cmd:
+            return subprocess.CompletedProcess(cmd, 1, 'stopping')
+        states = []
+        for name in cmd:
+            if name.endswith('.service'):
+                states.append(f'Id={name}\nActiveState=inactive\nResult=success\nExecMainStatus=0')
+        return subprocess.CompletedProcess(cmd, 0, '\n\n'.join(states))
+
+    monkeypatch.setattr(session.subprocess, 'run', run)
+    session.finish()
+    assert session.UDC.read_text() == '\n'
+    assert flushed == ['\n']
+    assert boot(2) == 'orderly'
+
+
 def test_orderly_shutdown_follows_writer_stop_and_flush(boot, monkeypatch):
     boot(1)
     session.UDC.write_text('controller')

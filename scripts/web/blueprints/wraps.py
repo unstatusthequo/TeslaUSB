@@ -200,22 +200,29 @@ def upload_multiple_wraps():
     # One USB gadget rebind for the whole batch (present mode only).
     # Tesla caches USB file contents; without this the new wraps
     # don't appear in the in-car Background selector until a reboot.
+    note = None
     if mode == "present" and total_uploaded > 0:
-        safe_rebind_usb_gadget()
+        note = safe_rebind_usb_gadget()
 
     if is_ajax:
         success_count = sum(1 for r in results if r['success'])
+        summary = f"Successfully uploaded {total_uploaded} wrap(s) from {success_count}/{len(results)} file(s)"
+        if note:
+            summary += f" ({note})"
         return jsonify({
             'success': success_count > 0,
             'results': results,
             'total_uploaded': total_uploaded,
-            'summary': f"Successfully uploaded {total_uploaded} wrap(s) from {success_count}/{len(results)} file(s)"
+            'summary': summary,
         }), 200
 
     # Non-AJAX fallback
     success_count = sum(1 for r in results if r['success'])
     if success_count > 0:
-        flash(f"Successfully uploaded {total_uploaded} wrap(s)", "success")
+        message = f"Successfully uploaded {total_uploaded} wrap(s)"
+        if note:
+            message += f" ({note})"
+        flash(message, "success")
     else:
         flash("Failed to upload wraps", "error")
 

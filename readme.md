@@ -501,14 +501,14 @@ Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings 
 | `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
 | `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
 
-**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules, and the watchdog, and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
+**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules and [legacy watchdog settings](#check-the-hardware-watchdog), and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
 
 ```bash
 cd ~/TeslaUSB
 sudo bash ./setup_usb.sh
 ```
 
-Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
+On a fresh install, if PID 1 does not already own the watchdog, the first setup run writes `RuntimeWatchdogSec=60s` and exits 1. Reboot, then run setup again. Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
 
 ## Manage recordings and media
 
@@ -563,16 +563,44 @@ The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explic
 
 If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
 
-After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
+After a successful USB start, TeslaUSB schedules `stable N && commit N` 95 seconds later. `stable` must finish the primary write strictly before 150 seconds of boot clock. `commit` then writes `boot_commit` only if `stable` exited 0 and boot time is still before 150 seconds. The marker records `observed_boot_s`. The marker write may finish at or after 150 seconds.
+
+The next boot resolves only when the marker matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. Continuity is sampled at arm, `stable`, and `commit`. A rebind deactivates first, so it fails the window. A read-only camera LUN or an empty `lun.0/file` fails the window when those samples see it. A host-side disconnect is not observed. The signal does not check that the vehicle recorded a clip.
+
+The arm cutoff is 45 seconds of boot clock. That leaves 10 seconds of margin before the 95-second wait would miss 150 seconds. A later `activate` leaves a pending timer in place. While a generation is bound and uncommitted, a rebind that starts at or after 25 seconds (45 minus the 20-second rebind budget) is deferred. The web page then says the change applies on the next reconnect. `REBIND_BUDGET_S` is 20 seconds. That value is an assumption, not a bound. A rebind that starts just before 25 seconds and runs long can miss the 45 second cutoff and lose that boot's credit. That result is fail-safe, and `test_slow_rebind_at_24_9_can_miss_the_cutoff` pins it. A rebind after commit, or on a boot with no pending window, still runs. Boot-time random chime selection usually starts after USB is presented and after `multi-user.target`, so a present-mode rebind in that window is deferred until the next reconnect.
+
+The ten-minute timer is a fallback. After 600 seconds it may resolve the boot streak. It never counts as primary success. Exposure means the UDC is bound. The helper does not wait for the host to finish enumeration.
+
+On a `present_usb.sh --boot` retry, if `deactivate` fails, TeslaUSB writes `/run/teslausb/primary-poisoned` with the boot ID and presents USB anyway. `stable`, `commit`, and the fallback refuse while that flag matches the current boot, so the boot stays unresolved. If the flag cannot be written, presentation is refused. The flag lives in `/run` and clears on reboot. Edit, rebind, and a non-boot present still refuse when `deactivate` fails.
+
+Upgrade the helper, `present_usb.sh`, both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units, and re-run setup so the new sudoers rule for `safe_mode.py` is installed. `present_usb.sh` calls `activate`. An old boot unit still calls bare `stable`, which fails closed before 600 seconds.
 
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
 ```bash
 ls /sys/class/udc
 df -h
-sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
-sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
+sudo systemctl status gadget_web.service present_usb_on_boot.service
+sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service
 ```
+
+### Check the hardware watchdog
+
+Run these read-only checks from the checkout before setup, after setup and after the next normal reboot. Never open a watchdog device to test it. Opening it can arm the reset timer.
+
+```bash
+sudo python3 -I scripts/hardware_watchdog.py
+sudo systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+sudo journalctl -b --grep='watchdog|wd_keepalive'
+```
+
+Avoid editing `/etc/watchdog.conf` or changing the watchdog owner during setup. Setup locks the configuration directory against other TeslaUSB migrations.
+
+Setup requires PID 1 to own `/dev/watchdog0` with an observed sysfs timeout of 60 seconds or less. It requests `RuntimeWatchdogSec=60s`. A kernel clamp near 15 seconds is acceptable. A daemon owner, no owner, or a timeout above 60 seconds fails setup. If no holder is verified, or the legacy daemon holds the device, setup writes the systemd drop-in. When the daemon holds the device, setup disables `watchdog.service` without stopping it. When PID 1 already owns the device, setup also disables `watchdog.service` if that service is still enabled and does not hold the device. Reboot and rerun the checks. The 95-second USB delay cannot detect a stalled application while systemd keeps feeding the watchdog.
+
+- **Systemd owns the device.** Setup leaves PID 1 in control. For a recognized legacy TeslaUSB configuration only, setup comments out the daemon device and 90-second timeout. Setup disables `watchdog.service` when it is enabled and does not hold the device. A daemon process that is still running can still request a reboot on excessive load until it exits. After the next reboot, a disabled service does not start, and those load checks are not in force. If verification or a write failed, rerun the read-only checks before rebooting.
+- **The daemon owns the device.** Setup writes the drop-in, disables `watchdog.service` without stopping it, and fails until PID 1 owns the device. If `wd_keepalive` holds the device, investigate the daemon failure first.
+- **Ownership is unclear or the device is unavailable.** Do not assume automatic recovery. If setup wrote the drop-in, reboot and confirm PID 1 holds the device. Never stop a working owner to free the device.
 
 ## Upstream comparison
 

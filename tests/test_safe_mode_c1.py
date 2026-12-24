@@ -1,0 +1,674 @@
+"""C1 follow-up: completion is the commit marker, not a visible flag."""
+import os
+import stat
+import threading
+from pathlib import Path
+
+import pytest
+
+from helpers import safe_mode as safe
+from test_safe_mode import finish_primary, run
+
+
+def next_boot(run, seconds=240):
+    return (*run(3, seconds), safe._read_state()["count"])
+
+
+def test_failed_revert_after_late_check_keeps_recovery(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    original = os.fsync
+    seen = []
+
+    def late_then_full(fd):
+        original(fd)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
+        state = safe._read_state()
+        seen.append(state.get("primary_activation"))
+        if state.get("primary_activation") == activation and not seen[1:]:
+            safe._boot_seconds = lambda: 150.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", late_then_full)
+        assert run(2, 200, f"stable {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_retry_at_exactly_150_after_failed_final_sync(run, monkeypatch):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    sync = os.fsync
+
+    def interrupt_record(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync interrupted")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", interrupt_record)
+        with pytest.raises(OSError, match="directory sync interrupted"):
+            run(2, 200, f"stable {activation}")
+    # Boot 2 started at wall 60, so wall 210 is boot second 150.
+    assert run(2, 210, f"stable {activation}") == (1, False)
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_exit_immediately_after_complete_replace_keeps_recovery(run, monkeypatch):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    real_replace = os.replace
+
+    def exit_after_complete(src, dst):
+        real_replace(src, dst)
+        state = safe._read_state()
+        if state and state.get("primary_activation") == activation:
+            raise SystemExit("exited after replace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", exit_after_complete)
+        with pytest.raises(SystemExit, match="exited after replace"):
+            run(2, 200, f"stable {activation}")
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_timely_callback_and_legacy_record_still_resolve(run):
+    from pathlib import Path
+
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 40)
+    assert finish_primary(run, 1, 135, activation) == (0, False)
+    assert run(2, 240) == (0, False)
+    Path(safe.STATE_FILE).write_text(
+        '{"boot_id": "00000000-0000-0000-0000-000000000002",'
+        ' "count": 2, "first_ts": 1700000000, "stable": true}'
+    )
+    assert run(3, 300) == (0, False)
+    assert safe._read_state()["count"] == 1
+
+
+def test_drop_during_primary_write_cannot_restore_the_old_generation(run, monkeypatch):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    started = threading.Event()
+    finished = threading.Event()
+    real_write = safe._write_state
+    worker = None
+
+    def racing_write(state):
+        nonlocal worker
+        if state.get("primary_activation") == activation and worker is None:
+            started.set()
+            worker = threading.Thread(target=rebind)
+            worker.start()
+            finished.wait(0.2)
+        real_write(state)
+
+    def rebind():
+        run.usb["bound"] = False
+        safe.drop()
+        run.usb["bound"] = True
+        finished.set()
+
+    monkeypatch.setattr(safe, "_write_state", racing_write)
+    run(2, 200, f"stable {activation}")
+    assert worker is not None
+    worker.join(2)
+    assert finished.is_set()
+    assert safe._read_state()["bound"] is False
+    assert run(2, 201, f"stable {activation}") == (1, False)
+
+
+def test_failed_drop_then_rebind_starts_a_new_generation(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    old = run.arm(2, 100)
+    # The unbind bookkeeping failed, so the record still says bound.
+    assert safe._read_state()["bound"] is True
+    new = run.arm(2, 110)
+    assert new != old
+    assert run(2, 205, f"stable {old}") == (1, False)
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_arm_write_delay_is_absorbed_into_the_wait(run, monkeypatch, tmp_path):
+    assert run(1, 0) == (0, False)
+    original = os.fsync
+    delayed = []
+
+    def slow_directory(fd):
+        original(fd)
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and not delayed:
+            delayed.append(True)
+            safe._boot_seconds = lambda: 43.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", slow_directory)
+        activation = run.arm(1, 40)
+    assert safe._read_state()["armed_boot_s"] == 40.0
+    assert run(1, 134, f"stable {activation}") == (1, False)
+    assert finish_primary(run, 1, 135, activation) == (0, False)
+
+
+def test_negative_primary_time_does_not_clear_recovery(run):
+    from pathlib import Path
+    import json
+
+    assert run(1, 0) == run(2, 60) == (0, False)
+    state = safe._read_state()
+    state.update(
+        primary_activation=1, activation=1, bound=True, armed_boot_s=40.0,
+    )
+    Path(safe.STATE_FILE).write_text(json.dumps(state))
+    Path(safe.STATE_DIR, "boot_commit").write_text(json.dumps({
+        "boot_id": state["boot_id"], "kind": "primary",
+        "activation": 1, "observed_boot_s": -1,
+    }))
+    assert next_boot(run) == (2, True, 3)
+
+
+def rebind_with(monkeypatch, tmp_path, helper, sleep=None):
+    import subprocess
+    from services import partition_mount_service as mounts
+
+    gadget = tmp_path / "gadget"
+    gadget.mkdir(exist_ok=True)
+    monkeypatch.setattr(mounts, "GADGET_DIR", str(gadget))
+    monkeypatch.setattr(mounts.time, "sleep", sleep or (lambda *_: None))
+    monkeypatch.setattr(mounts, "_restore_lun_backing", lambda *args, **kwargs: True)
+    udc = gadget / "UDC"
+    udc.write_text("controller")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd) if isinstance(cmd, list) else [cmd])
+        if isinstance(cmd, list) and any(str(part).endswith("safe_mode.py") for part in cmd):
+            return helper(cmd)
+        if isinstance(cmd, list) and cmd and cmd[0] in ("sh", "sudo"):
+            text = " ".join(str(part) for part in cmd)
+            if "class/udc" in text:
+                return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
+            if "usb_gadget" in text and "UDC" in text and "echo" not in text:
+                return subprocess.CompletedProcess(cmd, 0, f"{udc}\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if isinstance(cmd, list) and cmd[:1] == ["cat"]:
+            return subprocess.CompletedProcess(cmd, 0, "controller\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mounts.subprocess, "run", fake_run)
+    return mounts.rebind_usb_gadget(delay_seconds=0), calls
+
+
+def _dispatch_helper(monkeypatch, clock):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: clock.get("timer", True), raising=False)
+    monkeypatch.setattr(safe.os, "geteuid", lambda: 0)
+
+    def helper(cmd):
+        args = cmd[cmd.index(next(part for part in cmd if str(part).endswith("safe_mode.py"))) + 1:]
+        monkeypatch.setattr(sys, "argv", ["safe_mode.py", *[str(part) for part in args]])
+        return subprocess.CompletedProcess(cmd, safe.main(), "", "")
+
+    return helper
+
+
+def test_rebind_at_54s_keeps_the_pending_generation(run, monkeypatch, tmp_path):
+    from services import partition_mount_service as mounts
+
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 54.0
+    (ok, message), calls = rebind_with(
+        monkeypatch, tmp_path, helper,
+        sleep=lambda *_: clock.__setitem__("now", clock["now"] + 3),
+    )
+    assert ok, message
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    clock["now"] = 105.0
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_post_commit_rebind_at_120s_unbinds(run, monkeypatch, tmp_path):
+    clock = {"now": 10.0, "timer": False}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 120.0
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+
+
+def test_late_rebind_skips_unbind_during_the_primary_window(monkeypatch, tmp_path):
+    from services import partition_mount_service as mounts
+
+    import subprocess
+
+    def helper(cmd):
+        return subprocess.CompletedProcess(cmd, 3, "", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert message == mounts.REBIND_DEFERRED
+    assert any("--unless-pending" in cmd for cmd in calls)
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+
+
+@pytest.mark.parametrize("start, deferred", [(24.9, False), (25.0, True)])
+def test_rebind_deferral_starts_at_25s(run, monkeypatch, tmp_path, start, deferred):
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = start
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    unbound = any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    if deferred:
+        from services import partition_mount_service as mounts
+        assert message == mounts.REBIND_DEFERRED
+        assert not unbound
+        assert safe._read_state()["activation"] == generation
+        assert safe._read_state()["bound"] is True
+    else:
+        assert unbound
+        assert safe._read_state()["activation"] != generation
+
+
+def test_slow_rebind_at_24_9_can_miss_the_cutoff(run, monkeypatch, tmp_path):
+    clock = {"now": 10.0, "timer": True}
+    helper = _dispatch_helper(monkeypatch, clock)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    monkeypatch.setattr(safe, "_boot_seconds", lambda: clock["now"])
+    clock["now"] = 24.9
+
+    def slow(_seconds):
+        clock["now"] = 46.0
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper, sleep=slow)
+    assert ok, message
+    assert any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+    assert safe._read_state()["activation"] != generation or safe._read_state()["bound"] is False
+    assert finish_primary(run, 1, 141, safe._read_state().get("activation") or generation)[0] == 1
+
+
+def test_early_rebind_still_deactivates(monkeypatch, tmp_path):
+    import subprocess
+
+    def helper(cmd):
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    assert any("deactivate" in cmd for cmd in calls)
+
+
+def test_arm_timeout_after_bind_still_reports_rebind_success(monkeypatch, tmp_path):
+    import subprocess
+
+    def helper(cmd):
+        if "activate" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), _ = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+
+
+def test_commit_refuses_when_sync_crosses_150(run, monkeypatch):
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 40)
+    assert run(1, 140, f"stable {activation}") == (0, False)
+
+    def sync_then_late():
+        safe._boot_seconds = lambda: 150.0
+
+    monkeypatch.setattr(safe, "_sync_published_state", sync_then_late)
+    assert run(1, 140, f"commit {activation}") == (1, False)
+
+
+def test_commit_sync_may_finish_after_150(run, monkeypatch, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert run(2, 200, f"stable {activation}") == (0, False)
+    original = os.fsync
+    crossed = []
+
+    def late_commit_sync(fd):
+        original(fd)
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and (tmp_path / "boot_commit").exists()
+            and not crossed
+        ):
+            crossed.append(True)
+            safe._boot_seconds = lambda: 150.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", late_commit_sync)
+        assert run(2, 200, f"commit {activation}") == (0, False)
+    import json
+    marker = json.loads((tmp_path / "boot_commit").read_text())
+    assert crossed
+    assert 0 <= marker["observed_boot_s"] < 150
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_rebind_with_failed_drop_and_arm_cancels_pending_timer(monkeypatch, tmp_path):
+    import subprocess
+
+    def helper(cmd):
+        if "deactivate" in cmd or "activate" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "bookkeeping failed")
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert not ok
+    assert any("deactivate" in cmd for cmd in calls)
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+
+
+def test_old_callback_after_drop_returns_failure(run):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 40)
+    run.drop(1, 50)
+    run.usb["bound"] = True
+    assert run(1, 140, f"stable {generation}") == (1, False)
+
+
+def test_computed_lun_paths_stay_off_the_camera_lun():
+    root = Path(__file__).resolve().parents[1]
+    hits = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".py", ".sh"} or "tests" in path.parts:
+            continue
+        text = path.read_text(errors="ignore")
+        if (
+            "lun.{" in text or "lun.%" in text or '"lun." +' in text or "'lun.' +" in text
+            or "lun.$" in text or "lun.${" in text or "lun.*" in text
+        ):
+            hits.append(str(path.relative_to(root)))
+    assert hits == [
+        "scripts/edit_usb.sh",
+        "scripts/present_usb.sh",
+        "scripts/web/services/partition_mount_service.py",
+    ]
+    source = (root / "scripts/web/services/partition_mount_service.py").read_text()
+    assert "lun.{lun_number}/file" in source
+    assert "lun_number=0" not in source
+    assert "_restore_lun_backing(" in source
+    for script in ("scripts/edit_usb.sh", "scripts/present_usb.sh"):
+        text = (root / script).read_text()
+        assert "lun.*" in text
+        assert "lun.$" not in text
+        assert "lun.${" not in text
+
+
+def test_gadget_udc_path_matches_present_usb(tmp_path, monkeypatch):
+    import re
+    from pathlib import Path
+
+    present = Path(__file__).resolve().parents[1] / "scripts/present_usb.sh"
+    gadget = re.search(r'^CONFIGFS_GADGET="([^"]+)"', present.read_text(), re.M).group(1)
+    assert safe.UDC_FILE == f"{gadget}/UDC"
+    assert Path(safe.UDC_FILE).parent == Path(gadget)
+    root = tmp_path / "usb_gadget"
+    other = root / "other"
+    other.mkdir(parents=True)
+    (other / "UDC").write_text("controller\n")
+    monkeypatch.setattr(safe, "UDC_FILE", str(tmp_path / "teslausb" / "UDC"))
+    assert safe._udc_path() == safe.UDC_FILE
+    assert safe._usb_bound() is False
+
+
+def test_poison_blocks_mark_and_commit(run, tmp_path, monkeypatch):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 10)
+    poison.write_text('{"boot_id": "%s", "reason": "boot retry"}\n' % safe._boot_id())
+    assert run(1, 120, f"stable {activation}") == (1, False)
+    assert run(1, 120, f"commit {activation}") == (1, False)
+    assert run(1, 660, "fallback") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+
+
+def test_poison_for_another_boot_is_ignored(run, tmp_path, monkeypatch):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    assert run(1, 0) == (0, False)
+    activation = run.arm(1, 10)
+    poison.write_text('{"boot_id": "00000000-0000-0000-0000-000000000000", "reason": "old"}\n')
+    assert finish_primary(run, 1, 120, activation) == (0, False)
+
+
+def test_bare_stable_does_not_release_recovery(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert run(2, 200, "stable") == (1, False)
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_bare_stable_after_600s_is_fallback(run, tmp_path):
+    import json
+
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert run(2, 660, "stable") == (0, False)
+    marker = json.loads((tmp_path / "boot_commit").read_text())
+    assert marker["kind"] == "fallback"
+    assert safe._read_state().get("primary_activation") is None
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_lost_marker_leads_to_recovery(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert finish_primary(run, 2, 200, activation) == (0, False)
+    (tmp_path / "boot_commit").unlink()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_commit_refused_when_now_ge_150(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert run(2, 200, f"stable {activation}") == (0, False)
+    assert run(2, 210, f"commit {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_helper_failure_means_no_commit(run, tmp_path):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert run(2, 150, f"commit {activation}") == (1, False)
+    assert not (tmp_path / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_nonfinite_armed_boot_s_is_rejected(run):
+    from pathlib import Path
+    import json
+
+    assert run(1, 0) == (0, False)
+    state = safe._read_state()
+    state["armed_boot_s"] = float("inf")
+    Path(safe.STATE_FILE).write_text(json.dumps(state))
+    kept = safe._read_state()
+    assert kept is not None
+    assert kept["count"] == 1
+    assert kept.get("unresolved") is True
+
+
+def test_corrupt_armed_boot_s_keeps_the_unresolved_streak(run):
+    from pathlib import Path
+    import json
+
+    assert run(1, 0) == run(2, 60) == (0, False)
+    state = safe._read_state()
+    assert state["count"] == 2
+    state["armed_boot_s"] = "nope"
+    Path(safe.STATE_FILE).write_text(json.dumps(state))
+    assert next_boot(run) == (2, True, 3)
+
+
+def test_fallback_before_600s_does_not_release_recovery(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    assert run(2, 200, "fallback")[0] == 1
+    assert not (Path(safe.STATE_DIR) / "boot_commit").exists()
+    assert next_boot(run) == (2, True, 3)
+
+
+@pytest.mark.parametrize("finish_ms", [140000, 149999, 150000, 150001])
+def test_completion_sync(run, monkeypatch, tmp_path, finish_ms):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    original = os.fsync
+    delayed = []
+
+    def finish(fd):
+        original(fd)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
+        assert os.path.samestat(os.fstat(fd), tmp_path.stat())
+        state = safe._read_state()
+        if state.get("primary_activation") == activation and not delayed:
+            safe._boot_seconds = lambda: finish_ms / 1000
+            delayed.append(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", finish)
+        result = run(2, 195, f"stable {activation}")
+        if result[0] == 0:
+            result = run(2, 195, f"commit {activation}")
+    outcome = (*run(3, 240), safe._read_state()["count"])
+    assert delayed, "no directory sync of completed record observed"
+    if finish_ms < 150000:
+        assert result == (0, False) and outcome == (0, False, 1)
+    else:
+        assert outcome == (2, True, 3), "late final sync suppressed recovery"
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_directory_sync_interruption(run, monkeypatch, tmp_path, which):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    sync = os.fsync
+    if which == 1:
+        def interrupt(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("directory sync interrupted")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt)
+            with pytest.raises(OSError, match="directory sync interrupted"):
+                run(2, 200, f"stable {activation}")
+    else:
+        assert run(2, 200, f"stable {activation}") == (0, False)
+
+        def interrupt_commit(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and (tmp_path / "boot_commit").exists():
+                raise OSError("directory sync interrupted")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt_commit)
+            with pytest.raises(OSError, match="directory sync interrupted"):
+                run(2, 200, f"commit {activation}")
+        (tmp_path / "boot_commit").unlink(missing_ok=True)
+    outcome = (*run(3, 240), safe._read_state()["count"])
+    assert outcome == (2, True, 3), "interrupted publication suppressed recovery"
+
+
+def _resolve_second_boot(run):
+    assert run(1, 0) == run(2, 60) == (0, False)
+    activation = run.arm(2, 100)
+    assert finish_primary(run, 2, 200, activation) == (0, False)
+    assert safe._read_state()["count"] == 2
+
+
+def test_clear_sync_failure_retry_keeps_count(run, monkeypatch, tmp_path):
+    import json
+
+    _resolve_second_boot(run)
+    previous = json.loads((tmp_path / "boot_count").read_text())["boot_id"]
+    sync = os.fsync
+
+    def fail_clear(fd):
+        state = json.loads((tmp_path / "boot_count").read_text())
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and not (tmp_path / "boot_commit").exists()
+            and state["boot_id"] != previous
+        ):
+            raise OSError("clear directory sync interrupted")
+        sync(fd)
+
+    failed = []
+    original_fail = fail_clear
+
+    def record_fail(fd):
+        try:
+            original_fail(fd)
+        except OSError:
+            failed.append(True)
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", record_fail)
+        assert run(3, 240) == (0, False)
+    assert failed
+    assert safe._read_state()["count"] == 1
+    assert run(3, 241) == (0, False)
+    assert safe._read_state()["count"] == 1
+
+
+def test_exit_between_state_write_and_marker_unlink_does_not_overcount(run, monkeypatch):
+    _resolve_second_boot(run)
+    real_write = safe._write_state
+
+    def exit_after_write(state):
+        real_write(state)
+        if state.get("count") == 1 and state.get("activation") == 0:
+            raise SystemExit("exited after state write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(safe, "_write_state", exit_after_write)
+        with pytest.raises(SystemExit, match="exited after state write"):
+            run(3, 240)
+    assert safe._read_state()["count"] == 1
+    assert run(4, 300) == (0, False)
+    assert safe._read_state()["count"] == 2

@@ -10,7 +10,8 @@ StartLimitIntervalSec=600
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py check
-ExecStartPost=-/usr/bin/systemd-run --no-block --on-active=600s --timer-property=AccuracySec=1s /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py stable
+# Fallback recovery release. This is not primary USB stability.
+ExecStartPost=-/usr/bin/systemd-run --collect --no-block --on-active=600s --timer-property=AccuracySec=1s /usr/bin/python3 __GADGET_DIR__/scripts/web/helpers/safe_mode.py fallback
 
 # If safe_mode.py check returns exit code 2, safe mode is active.
 # SuccessExitStatus makes systemd treat exit code 2 as success (service starts)

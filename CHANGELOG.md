@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Hardware watchdog
+
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires PID 1 to own `/dev/watchdog0` with an observed timeout of 60 seconds or less. When no holder is verified, or the legacy daemon owns the device, setup writes `RuntimeWatchdogSec=60s`. A kernel clamp near 15 seconds is accepted. A daemon owner, no owner, or a timeout above 60 seconds fails setup. Setup disables `watchdog.service` without stopping a working owner. Cleanup preserves watchdog settings. [Verify ownership after reboot](readme.md#check-the-hardware-watchdog).
+- Primary USB stability records an activation generation and requires 95 continuous seconds with a writable camera LUN and a non-empty backing file. `stable` must finish strictly before 150 seconds of boot clock. `commit` writes `boot_commit` only after that success. The next boot resolves only a matching marker with `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. After 600 seconds a fallback marker may resolve the streak. It never counts as primary success. A boot retry that cannot deactivate writes `/run/teslausb/primary-poisoned` and still presents USB. Primary mark and commit refuse that boot until reboot. A late `activate` leaves a pending primary timer in place. The arm cutoff is 45 seconds. While a generation is pending, a rebind that starts at or after 25 seconds (45 minus the 20-second rebind budget) is deferred, and the page says the change applies on the next reconnect. Boot-time random chime selection usually runs after that window, so a present-mode rebind is deferred until the next reconnect. Hardware confirmation on a fresh Trixie or Bookworm image is still required.
+
 ### Private alerts
 
 - [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [private alerts](docs/operator/ALERTS.md) for Sentry, incident requests, camera gaps and archive failures. The drive and archive share initial Sentry history. A late mount still allows new archive detections. Alerts survive restarts and respect quiet hours and metered limits.

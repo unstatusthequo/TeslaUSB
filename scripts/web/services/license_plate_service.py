@@ -180,7 +180,7 @@ def _safe_rebind_usb_gadget():
     the file is already on disk by the time we get here).
     """
     from services.wrap_service import safe_rebind_usb_gadget
-    safe_rebind_usb_gadget()
+    return safe_rebind_usb_gadget()
 
 
 # Re-exported for callers that want to call the helper directly
@@ -258,12 +258,14 @@ def upload_plate_file(uploaded_file, filename, part2_mount_path=None,
             shutil.rmtree(temp_dir, ignore_errors=True)
 
             if success:
-                if not defer_rebind:
-                    _safe_rebind_usb_gadget()
-                return True, (
+                note = None if defer_rebind else _safe_rebind_usb_gadget()
+                message = (
                     f"Successfully uploaded {filename} "
                     f"({dimensions[0]}x{dimensions[1]})"
-                ), dimensions
+                )
+                if note:
+                    message += f" ({note})"
+                return True, message, dimensions
             return False, copy_msg, None
 
         except Exception as e:
@@ -337,7 +339,9 @@ def delete_plate_file(filename, part2_mount_path=None, defer_rebind=False):
         logger.info("Using quick edit part2 for license-plate deletion")
         success, msg = quick_edit_part2(_do_delete)
         if success and not defer_rebind:
-            _safe_rebind_usb_gadget()
+            note = _safe_rebind_usb_gadget()
+            if note:
+                msg = f"{msg} ({note})"
         return success, msg
 
     return _do_delete()

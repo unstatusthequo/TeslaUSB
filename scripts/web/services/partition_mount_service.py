@@ -9,6 +9,7 @@ import fcntl
 from functools import wraps
 import os
 import subprocess
+import sys
 import time
 import logging
 import threading
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
+REBIND_DEFERRED = "deferred"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
 
@@ -1095,10 +1097,43 @@ def rebind_usb_gadget(delay_seconds=1):
         udc_file = result.stdout.strip()
         logger.info(f"Found gadget UDC file: {udc_file}")
 
+        helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
+
+        def note_stability(args):
+            command = [sys.executable, helper, *args]
+            if os.geteuid() != 0:
+                command = ["sudo", "-n", "/usr/bin/python3", helper, *args]
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+            except (subprocess.TimeoutExpired, OSError) as error:
+                logger.error("USB stability bookkeeping failed: %s", error)
+                return None
+            if result.returncode not in (0, 3):
+                logger.error(
+                    "USB stability bookkeeping failed: %s",
+                    (result.stderr or result.stdout or result.returncode),
+                )
+            return result
+
+        deactivated = note_stability(["deactivate", "--unless-pending"])
+        if deactivated is not None and deactivated.returncode == 3:
+            logger.warning(
+                "USB rebind deferred; the change applies on next reconnect."
+            )
+            return True, REBIND_DEFERRED
+        if deactivated is None or deactivated.returncode != 0:
+            return False, "USB stability bookkeeping failed before unbind"
+
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
+        unbind = ['sh', '-c', f'echo "" > {udc_file}']
+        if os.geteuid() != 0:
+            unbind = ['sudo', '-n', 'sh', '-c', f'echo "" > {udc_file}']
         result = subprocess.run(
-            ['sudo', 'sh', '-c', f'echo "" > {udc_file}'],
+            unbind,
             capture_output=True,
             text=True,
             check=False,
@@ -1128,14 +1163,19 @@ def rebind_usb_gadget(delay_seconds=1):
 
         # Step 4: Rebind UDC (reconnect to Tesla)
         logger.info(f"Rebinding UDC: {udc_device}")
+        rebind = ['sh', '-c', f'echo "{udc_device}" > {udc_file}']
+        if os.geteuid() != 0:
+            rebind = ['sudo', '-n', 'sh', '-c', f'echo "{udc_device}" > {udc_file}']
         result = subprocess.run(
-            ['sudo', 'sh', '-c', f'echo "{udc_device}" > {udc_file}'],
+            rebind,
             capture_output=True,
             text=True,
             check=False,
             timeout=5
         )
 
+        if result.returncode == 0:
+            note_stability(["activate"])
         if result.returncode != 0:
             stderr = result.stderr if result.stderr else "No error output"
             logger.error(f"Failed to rebind UDC: {stderr}")

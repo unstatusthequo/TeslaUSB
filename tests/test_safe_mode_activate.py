@@ -1,0 +1,701 @@
+"""Composite activate/deactivate: schedule only the generation arm accepted."""
+import os
+import subprocess
+from pathlib import Path
+
+from helpers import safe_mode as safe
+from test_safe_mode import run
+
+REPO = Path(__file__).resolve().parents[1]
+HELPER = REPO / "scripts/web/helpers/safe_mode.py"
+PRESENT = REPO / "scripts/present_usb.sh"
+
+
+def test_helper_refuses_non_root(run, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert run(1, 0, "check")[0] == 1
+
+
+def test_cancel_blocks_and_returns_systemctl_status(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["systemctl", "stop"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "stop failed")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", fake_run)
+    assert safe.cancel_primary_timer() is False
+    assert calls[0][:2] == ["systemctl", "stop"]
+    assert "--no-block" not in calls[0]
+
+    def missing_unit(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "stop"]:
+            return subprocess.CompletedProcess(cmd, 5, "", "Unit not loaded.")
+        return subprocess.CompletedProcess(cmd, 1, "", "Unit not loaded.")
+
+    monkeypatch.setattr(safe.subprocess, "run", missing_unit)
+    assert safe.cancel_primary_timer() is True
+
+    def reset_failed(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "reset-failed"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "reset failed")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", reset_failed)
+    assert safe.cancel_primary_timer() is True
+
+
+def test_failed_drop_and_arm_do_not_credit_the_old_generation(run, monkeypatch):
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    real_write = safe._write_state
+
+    def fail_write(state):
+        if state.get("armed_boot_s") is not None:
+            raise OSError("ENOSPC")
+        real_write(state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(safe, "_write_state", fail_write)
+        assert run(1, 20, "drop")[0] == 1
+        assert run(1, 30, "arm")[0] == 1
+    assert safe._write_state is real_write
+    assert run(1, 125, f"stable {generation}") == (1, False)
+
+
+def test_failed_stable_shell_does_not_run_commit(tmp_path):
+    stub = tmp_path / "helper"
+    marker = tmp_path / "commit-ran"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = stable ]; then exit 1; fi\n"
+        f"echo ran > {marker}\n"
+    )
+    stub.chmod(0o755)
+    command = f"{stub} stable 1 && exec {stub} commit 1"
+    result = subprocess.run(["/bin/sh", "-c", command], check=False)
+    assert result.returncode == 1
+    assert not marker.exists()
+
+
+def _stub_helper(directory, log, fail):
+    helper = directory / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(log)!r}).open('a').write(sys.argv[1] + '\\n')\n"
+        f"sys.exit(1 if sys.argv[1] in {fail!r} else 0)\n"
+    )
+    return helper
+
+
+def _present_functions():
+    text = PRESENT.read_text()
+    start = text.index("run_safe_mode()")
+    end = text.index("# Smart wait with verification")
+    return text[start:end]
+
+
+def _boot_retry_harness(tmp_path, poison_fails):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import sys\n"
+        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
+        f"    sys.exit({1 if poison_fails else 2})\n"
+        "sys.exit(1)\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=1\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    return subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+
+
+def test_boot_retry_presents_when_poison_write_succeeds(tmp_path):
+    result = _boot_retry_harness(tmp_path, poison_fails=False)
+    assert result.returncode == 0, result.stderr
+    assert "Poisoned" in result.stderr or "poison" in result.stderr.lower()
+
+
+def test_failed_poison_write_still_refuses_boot_retry(tmp_path):
+    result = _boot_retry_harness(tmp_path, poison_fails=True)
+    assert result.returncode != 0
+    assert "unchanged" in result.stderr.lower()
+
+
+def test_boot_retry_poisons_when_deactivate_exits_outside_0_or_2(tmp_path):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "import sys\n"
+        "if sys.argv[1:] == ['deactivate', '--poison']:\n"
+        "    sys.exit(124)\n"
+        "if sys.argv[1] == 'poison':\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=1\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "poison" in result.stderr.lower()
+
+
+def test_non_boot_deactivate_failure_still_refuses(tmp_path):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("import sys\nsys.exit(1)\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        "BOOT_MODE=0\n"
+        "HAD_GADGET=1\n"
+        f"{_present_functions()}\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    assert result.returncode != 0
+
+
+def _edit_functions():
+    text = (REPO / "scripts/edit_usb.sh").read_text()
+    start = text.index("run_safe_mode()")
+    end = text.index("# Smart wait:")
+    return text[start:end]
+
+
+def _edit_harness(tmp_path, fail):
+    script_dir = tmp_path / "scripts"
+    helper = script_dir / "web/helpers/safe_mode.py"
+    helper.parent.mkdir(parents=True)
+    log = tmp_path / "calls"
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(log)!r}).open('a').write('deactivate\\n')\n"
+        f"sys.exit({1 if fail else 0})\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        f"{_edit_functions()}\n"
+        "deactivate_usb_stability || exit 1\n"
+        "deactivate_usb_stability\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return result, calls
+
+
+def test_edit_usb_refuses_when_deactivate_fails(tmp_path):
+    result, calls = _edit_harness(tmp_path, fail=True)
+    assert result.returncode != 0
+    assert calls == ["deactivate"]
+    assert "unchanged" in result.stderr
+
+
+def test_edit_usb_deactivates_once_after_success(tmp_path):
+    result, calls = _edit_harness(tmp_path, fail=False)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["deactivate"]
+
+
+def test_present_usb_warns_when_activate_fails(tmp_path):
+    log = tmp_path / "calls"
+    script_dir = tmp_path / "scripts"
+    _stub_helper(script_dir, log, ("activate", "deactivate"))
+    functions = _present_functions()
+    already_bound = PRESENT.read_text().split('echo "USB already bound. Skipping image checks and presentation."', 1)[1]
+    already_bound = already_bound.split("exit 0", 1)[0]
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sudo = bindir / "sudo"
+    sudo.write_text("#!/bin/sh\n[ \"$1\" = \"-n\" ] && shift\nexec \"$@\"\n")
+    sudo.chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\n"
+        "set -uo pipefail\n"
+        f'PATH="{bindir}:$PATH"\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
+        f"{functions}\n"
+        f"{already_bound}\n"
+    )
+    result = subprocess.run(["bash", str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "activate" in (log.read_text().splitlines() if log.exists() else [])
+    assert "WARNING" in result.stderr
+
+
+def test_rebind_uses_sudo_when_not_root(monkeypatch, tmp_path):
+    import subprocess
+    from test_safe_mode_c1 import rebind_with
+    from services import partition_mount_service as mounts
+
+    monkeypatch.setattr(mounts.os, "geteuid", lambda: 1000)
+
+    def helper(cmd):
+        return subprocess.CompletedProcess(cmd, 0, "1\n", "")
+
+    (ok, message), calls = rebind_with(monkeypatch, tmp_path, helper)
+    assert ok, message
+    helper_calls = [cmd for cmd in calls if any(str(part).endswith("safe_mode.py") for part in cmd)]
+    assert helper_calls
+    assert all(cmd[:3] == ["sudo", "-n", "/usr/bin/python3"] for cmd in helper_calls)
+
+
+def test_non_root_helper_is_refused_and_rebind_logs_it(monkeypatch, tmp_path, caplog):
+    import logging
+    import sys
+    from test_safe_mode_c1 import rebind_with
+
+    cmd = [sys.executable, str(HELPER), "deactivate"]
+    if os.geteuid() == 0:
+        cmd = [sys.executable, "-c", "import os,sys; os.setuid(65534); os.execv(sys.argv[1], sys.argv[1:])", *cmd]
+    refused = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert refused.returncode == 1 and "root" in refused.stderr
+    with caplog.at_level(logging.ERROR):
+        (ok, message), calls = rebind_with(monkeypatch, tmp_path, lambda cmd: refused)
+    assert not ok
+    assert "bookkeeping" in caplog.text.lower()
+    assert not any(
+        any(isinstance(part, str) and 'echo ""' in part for part in cmd)
+        for cmd in calls
+    )
+
+
+def test_activate_schedules_only_the_generation_arm_returned(run, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    assert run(1, 0) == (0, False)
+    assert run(1, 10, "activate") == (0, False)
+    assert scheduled == [safe._read_state()["activation"]]
+
+
+def test_late_activate_keeps_the_armed_generation(run, monkeypatch):
+    from test_safe_mode import finish_primary
+    from test_safe_mode_c1 import next_boot
+
+    cancelled = []
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: cancelled.append("cancel") or True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 80, "activate") == (1, False)
+    assert cancelled == []
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True
+    assert finish_primary(run, 1, 105, generation) == (0, False)
+    assert next_boot(run) == (0, False, 1)
+
+
+def test_activate_skips_impossible_deadline(run, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    code, _ = run(1, 55, "activate")
+    assert code == 1
+    assert safe._read_state().get("armed_boot_s") is None
+    assert scheduled == []
+
+
+def test_activate_does_not_schedule_when_arm_fails(run, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: scheduled.append(generation) or True)
+    monkeypatch.setattr(safe, "_arm", lambda: None)
+    assert run(1, 0) == (0, False)
+    code, _ = run(1, 10, "activate")
+    assert code == 1
+    assert scheduled == []
+
+
+def test_failed_deactivate_then_bind_refuses_the_old_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    old = run.arm(1, 10)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 15, "deactivate")[0] == 1
+    run.usb["bound"] = False
+    assert run(1, 130, f"stable {old}") == (1, False)
+    run.usb["bound"] = True
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 20, "activate") == (0, False)
+    assert run(1, 130, f"stable {old}") == (1, False)
+    assert safe._read_state()["activation"] != old
+
+
+def test_activate_cancel_failure_invalidates_the_live_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    old = run.arm(1, 10)
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 20, "activate") == (1, False)
+    assert safe._read_state()["bound"] is False
+    assert run(1, 130, f"stable {old}") == (1, False)
+
+
+def test_deactivate_holds_the_lock_across_cancel(run, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    calls = {"n": 0}
+
+    def slow_cancel():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(2)
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+
+    def do_deactivate():
+        safe.deactivate()
+        finished.set()
+
+    worker = threading.Thread(target=do_deactivate)
+    worker.start()
+    assert entered.wait(2)
+    activated = []
+
+    def do_activate():
+        activated.append(safe.activate())
+
+    contender = threading.Thread(target=do_activate)
+    contender.start()
+    contender.join(0.2)
+    assert contender.is_alive()
+    assert activated == []
+    release.set()
+    worker.join(2)
+    contender.join(2)
+    assert finished.is_set()
+    assert activated == [True]
+
+
+def test_poison_deactivate_writes_the_flag_before_returning(run, monkeypatch, tmp_path):
+    import json
+
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 20, "deactivate --poison") == (2, False)
+    recorded = json.loads(poison.read_text())
+    assert recorded["boot_id"] == safe._boot_id()
+    assert recorded["reason"]
+    assert run(1, 120, f"stable {generation}") == (1, False)
+    assert run(1, 120, f"commit {generation}") == (1, False)
+
+
+def test_failed_poison_write_keeps_deactivate_failed(run, monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(safe, "POISON_FILE", str(blocker / "primary-poisoned"))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 20, "deactivate --poison") == (1, False)
+    assert run(1, 20, "deactivate") == (1, False)
+
+
+def _armed_poison(run, monkeypatch, tmp_path):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    return poison
+
+
+def test_poison_deactivate_on_erofs_lock_open(run, monkeypatch, tmp_path):
+    import errno
+    import json
+
+    poison = _armed_poison(run, monkeypatch, tmp_path)
+    real_open = os.open
+
+    def erofs(path, flags, mode=0o777):
+        if str(path).endswith("boot_count.lock"):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(safe.os, "open", erofs)
+    code, _ = run(1, 20, "deactivate --poison")
+    assert code == 2
+    assert json.loads(poison.read_text())["boot_id"] == safe._boot_id()
+
+
+def test_poison_deactivate_on_state_read_error(run, monkeypatch, tmp_path):
+    import json
+
+    poison = _armed_poison(run, monkeypatch, tmp_path)
+    real_open = open
+
+    def denied(path, *args, **kwargs):
+        if str(path) == safe.STATE_FILE:
+            raise PermissionError("EIO")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", denied)
+    code, _ = run(1, 20, "deactivate --poison")
+    assert code == 2
+    assert json.loads(poison.read_text())["boot_id"] == safe._boot_id()
+
+
+def test_poison_deactivate_on_held_lock(run, monkeypatch, tmp_path):
+    import fcntl
+    import threading
+
+    monkeypatch.setattr(safe, "LOCK_WAIT_S", 0.2)
+    code_box = []
+
+    def attempt():
+        code_box.append(run(1, 20, "deactivate --poison")[0])
+
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    fd = os.open(safe._lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        worker = threading.Thread(target=attempt)
+        worker.start()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert code_box == [2]
+        import json
+        recorded = json.loads(poison.read_text())
+        assert recorded["boot_id"] == safe._boot_id()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_failed_cancel_still_clears_bound(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 20, "deactivate")[0] == 1
+    assert safe._read_state()["bound"] is False
+    run.usb["bound"] = True
+    assert run(1, 130, f"stable {generation}") == (1, False)
+
+
+def test_schedule_primary_timer_passes_both_generations(monkeypatch):
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(safe.subprocess, "run", fake_run)
+    assert safe.schedule_primary_timer(7) is True
+    command = seen[0][-1]
+    assert "stable 7 &&" in command
+    assert "commit 7" in command
+
+
+def test_activate_logs_why_it_did_not_schedule(run, monkeypatch, capsys):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    code, _ = run(1, 55, "activate")
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "55.000s" in err
+    assert "150" in err
+
+
+def test_already_bound_activate_at_54_9_keeps_the_pending_timer(run, monkeypatch):
+    cancelled = []
+
+    def slow_cancel():
+        cancelled.append("cancel")
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    cancelled.clear()
+    assert run(1, 54.9, "activate") == (0, False)
+    assert cancelled == []
+    assert safe._read_state()["activation"] == generation
+    assert safe._read_state()["bound"] is True
+
+
+def test_activate_refuses_when_cancel_crosses_the_cutoff(run, monkeypatch):
+    clock = {"now": 44.0}
+
+    def slow_cancel():
+        clock["now"] = 46.0
+        safe._boot_seconds = lambda: clock["now"]
+        return True
+
+    monkeypatch.setattr(safe, "cancel_primary_timer", slow_cancel)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 44, "activate") == (1, False)
+    state = safe._read_state()
+    assert state.get("bound") is not True
+    assert state.get("armed_boot_s") is None
+
+
+def test_schedule_failure_invalidates_the_bound_generation(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: False)
+    assert run(1, 0) == (0, False)
+    run.usb["bound"] = True
+    assert run(1, 10, "activate") == (1, False)
+    state = safe._read_state()
+    assert state.get("bound") is False
+    assert state.get("armed_boot_s") is None
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+
+
+def test_interleaved_activate_earns_no_credit_after_unbind(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 20, "deactivate")[0] == 0
+    run.usb["bound"] = True
+    assert run(1, 20, "activate") == (0, False)
+    interleaved = safe._read_state()["activation"]
+    run.usb["bound"] = False
+    assert run(1, 115, f"stable {interleaved}") == (1, False)
+    assert run(1, 115, f"commit {interleaved}") == (1, False)
+    assert run(2, 240) == (0, False)
+    assert safe._read_state()["count"] == 2
+
+
+def test_pending_window_ignores_poison_and_a_missing_timer(run, monkeypatch, tmp_path):
+    poison = tmp_path / "primary-poisoned"
+    monkeypatch.setattr(safe, "POISON_FILE", str(poison))
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    monkeypatch.setattr(safe, "schedule_primary_timer", lambda generation: True)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: True, raising=False)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 3
+    poison.write_text('{"boot_id": "%s", "reason": "boot retry"}\n' % safe._boot_id())
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+    poison.unlink()
+    run.arm(1, 10)
+    monkeypatch.setattr(safe, "primary_timer_active", lambda: False, raising=False)
+    assert run(1, 30, "deactivate --unless-pending")[0] == 0
+
+
+def test_unbound_drop_survives_a_directory_sync_error(run, monkeypatch):
+    monkeypatch.setattr(safe, "cancel_primary_timer", lambda: True)
+    assert run(1, 0) == (0, False)
+    run.arm(1, 10)
+    assert run(1, 15, "deactivate")[0] == 0
+
+    def fail_sync():
+        raise OSError("EROFS")
+
+    monkeypatch.setattr(safe, "_sync_published_state", fail_sync)
+    assert run(1, 16, "deactivate")[0] == 0
+
+
+def test_resolved_requires_an_integer_primary_activation(run, tmp_path):
+    import json
+
+    assert run(1, 0) == (0, False)
+    generation = run.arm(1, 10)
+    assert run(1, 105, f"stable {generation}") == (0, False)
+    assert run(1, 105, f"commit {generation}") == (0, False)
+    state = safe._read_state()
+    state["primary_activation"] = True
+    tmp_path.joinpath("boot_count").write_text(json.dumps(state))
+    marker = json.loads(tmp_path.joinpath("boot_commit").read_text())
+    marker["activation"] = 1
+    tmp_path.joinpath("boot_commit").write_text(json.dumps(marker))
+    assert safe._resolved(safe._read_state()) is False
+
+
+def test_sudoers_lists_exact_deactivate_forms():
+    setup = (REPO / "setup_usb.sh").read_text()
+    assert "safe_mode.py deactivate *\n" not in setup
+    assert "safe_mode.py deactivate --unless-pending\n" in setup
+    assert "safe_mode.py deactivate\n" in setup
+    assert "safe_mode.py activate\n" in setup
+
+
+def test_non_boot_present_deactivates_before_configfs_writes():
+    text = PRESENT.read_text()
+    boot_guard = text.index('if [ "$BOOT_MODE" -eq 0 ]; then\n  deactivate_usb_stability')
+    mkdir_at = text.index('sudo mkdir -p "$CONFIGFS_GADGET"')
+    assert boot_guard < mkdir_at
