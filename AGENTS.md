@@ -49,8 +49,8 @@ in every category. Run `git diff --check` against the target branch.
   skipped. Resolve any known failures or actionable findings.
 - **High risk.** Filesystem, storage, recovery, boot, footage, USB recording
   and backup integrity changes also require targeted failure and recovery
-  tests, the full Linux suite on the final candidate, a full-diff helper
-  verdict and independent review of the same revision. Use disposable
+  tests, the full Linux suite on the final candidate and a full-diff
+  cross-model verdict on the same revision. Use disposable
   fixtures for interruption, low space, repeated starts and other relevant
   failures. Hardware QA verifies hardware-sensitive behavior on the
   matching revision. Keep issue-specific hardware gates, including the
@@ -64,14 +64,20 @@ diff and retest affected behavior. Keep required verdicts current.
 
 ## Code reviews
 
-Use `~/.local/bin/teslausb-review` on the project Mac mini for every
-required helper verdict. The assignment covers the required, sanitized
-helper request within the approved scope. Follow the Mac's reviewer,
-quota, size and sign-in controls. Only the helper may invoke Claude Code
-or Grok Build for this project. Keep CLIProxyAPI disabled. Never proxy a
-review. Additional independent opinions require separate authorization
-for that reviewer and material. They cannot replace the helper or retry
-a failed review.
+Get every required verdict from one direct cross-model adversarial review.
+The reviewer must come from a different model family than the author of
+the change and has no implementation role. Invoke it with a sanitized
+prompt. For changes written by Claude, use Gemini Neon xhigh from an empty
+folder:
+
+```sh
+cd "$(mktemp -d)" && ~/.local/bin/agy -p "$(cat sanitized-review.txt)" \
+  --mode plan --sandbox --disable-slash-commands \
+  --print-timeout 15m --model gemini-4-neon-xhigh
+```
+
+For changes written by another family, use Claude Code or Neon so the
+families differ. Keep CLIProxyAPI disabled and never proxy a review.
 
 For required reviews, include the full diff against the target, relevant
 requirements, test evidence and the review question. Ask the reviewer to
@@ -81,23 +87,18 @@ safety, failure cases and tests. If the skill is unavailable, report the
 gap and have the same reviewer perform the equivalent checks.
 
 Prepare one sanitized UTF-8 `sanitized-review.txt` of at most 128 KiB
-including all context. Follow the Mac's exact target and size rules for
-the authorized high-risk PR #90 exception only. Exclude credentials,
-personal configuration, vehicle data and footage. Never split a request
-to evade limits. Select one command for each authorized request.
+including all context. Exclude credentials, personal configuration,
+vehicle data and footage. Tell the reviewer to answer from the text alone
+and run no tools. A change larger than the limit goes in self-contained
+requests, one per component, each with its own diff, requirements and
+question.
 
-| Purpose | Command |
-| --- | --- |
-| Routine review | `~/.local/bin/teslausb-review routine < sanitized-review.txt` |
-| High risk, including disputes | `~/.local/bin/teslausb-review high-risk < sanitized-review.txt` |
-| Disagreement alone | `~/.local/bin/teslausb-review disagreement < sanitized-review.txt` |
-
-Use `~/.local/bin/teslausb-review status` for readiness only. If busy,
-leave the required review pending and continue other work. Never bypass
-the helper, retry a failed submission or repeat a review after a failed
-post-check. Report the actual reviewer, warnings and gaps. Resolve
-disagreements against code and test evidence. Hold the affected merge
-if any required verdict is missing or incomplete.
+Submit each request once. If a run returns no review, fix the cause and
+send it once more as a new request. Review each batch once. Fix
+correctness and data-safety findings, and carry the rest to the PR.
+Report the actual reviewer and any gaps. Resolve disagreements against
+code and test evidence. Hold the affected merge if any required verdict
+is missing or incomplete.
 
 ## Keep the same chat
 
