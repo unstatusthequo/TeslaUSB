@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [#117](https://github.com/unstatusthequo/TeslaUSB/issues/117) rewrites the [README](readme.md) around installation and the first verified recording, under the TeslaUSB Redux name. Maintenance, recovery and incident steps moved to the [operator docs](docs/operator/README.md).
+
 - [#113](https://github.com/unstatusthequo/TeslaUSB/issues/113) adds [First recording check](readme.md#check-your-first-recording) in Settings. Check USB, the latest complete set of camera clips, playback, local copies and optional cloud verification without changing USB mode.
 
 - [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) keeps owner settings, file permissions and ownership on Git and direct-download upgrades. If the settings merge fails, the script restores the original `config.yaml` and stops.
