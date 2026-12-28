@@ -17,6 +17,7 @@ import time
 import pytest
 import yaml
 from flask import Flask
+from jinja2 import Template
 
 from blueprints import mode_control
 from services import mode_service, mode_switch
@@ -39,6 +40,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(mode_service, 'CONFIGFS_GADGET',
                         str(tmp_path / 'sys/kernel/config/usb_gadget/teslausb'))
     monkeypatch.setattr(mode_service, 'MOUNTS_FILE', str(tmp_path / 'mounts'))
+    monkeypatch.setattr(mode_service, 'LEGACY_MODULE', str(tmp_path / 'sys/module/g_mass_storage'))
     monkeypatch.setattr(mode_service, 'MNT_DIR', str(tmp_path / 'mnt'))
     monkeypatch.setattr(mode_service, 'USB_PARTITIONS', ('part1', 'part2'))
     monkeypatch.setattr(mode_service, '_DRIVES', (
@@ -95,7 +97,7 @@ case "$1" in
     mkdir) shift; exec mkdir "$@" ;;
     tee) shift; exec tee "$@" ;;
     losetup|blkid|fuser) exec "$@" ;;
-    nsenter) shift 2; exec "$@" ;;
+    nsenter) shift; while [[ "$1" == -* || "$1" == 1 ]]; do shift; done; exec "$@" ;;
     *) exit 0 ;;
 esac''')
     command(tmp_path / 'mountpoint', 'grep -qF " ${!#} " "$MOUNTS"')
@@ -162,7 +164,7 @@ def fake_fuser(switch):
 
 def record_history(switch):
     switch.fake('mv', f'''
-[[ "$2" == */mode-switch.json.tmp ]] && cat "$2" >> "{switch.path}/history"
+[[ "$2" == */mode-switch.json.tmp.* ]] && cat "$2" >> "{switch.path}/history"
 exec {shutil.which('mv')} "$@"''')
 
 
@@ -183,11 +185,14 @@ def test_record_walks_every_step(request, tmp_path, name, steps):
     assert not (tmp_path / 'mode-switch.last-failure.json').exists()
 
 
-def _busy_unmount(switch):
+def _busy_unmount(switch, drive='part1'):
+    """One drive never unmounts. A lazy unmount would still take its path away."""
     sudo = switch.path / 'sudo'
     sudo.write_text(sudo.read_text().replace(
         'nsenter) [[ "$*" != *mountpoint* ]] ;;',
-        'nsenter) if [[ "$*" == *mountpoint* ]]; then [[ "$*" == */mnt/part1 ]]; '
+        'nsenter) if [[ "$*" == *fuser* ]]; then shift 5; exec "$@"; '
+        'elif [[ "$*" == *"umount -l"* ]]; then touch "$TRACE.lazy"; '
+        f'elif [[ "$*" == *mountpoint* ]]; then [[ ! -e "$TRACE.lazy" && "$*" == */mnt/{drive} ]]; '
         'else [[ "$*" != *umount* ]]; fi ;;\n    umount) exit 1 ;;'))
 
 
@@ -293,32 +298,153 @@ def test_terminated_switch_is_a_failure(edit_switch, tmp_path):
 
 
 @linux
-def test_busy_drive_is_reported_not_killed(present_switch, tmp_path):
+@pytest.mark.parametrize('drive', ['part1', 'part1-ro'])
+def test_busy_drive_is_reported_not_killed(present_switch, tmp_path, drive):
     holder = holder_process(tmp_path)
     try:
         fake_fuser(present_switch)
-        _busy_unmount(present_switch)
-        # The lazy unmount lets go of the path, but the holder keeps the loop attached.
-        sudo = tmp_path / 'sudo'
-        sudo.write_text(sudo.read_text().replace(
-            'nsenter) if [[ "$*" == *mountpoint* ]]; then [[ "$*" == */mnt/part1 ]]; ',
-            'nsenter) if [[ "$*" == *"umount -lf"* ]]; then touch "$TRACE.lazy"; '
-            'elif [[ "$*" == *mountpoint* ]]; then [[ ! -e "$TRACE.lazy" && "$*" == */mnt/part1 ]]; '))
-        present_switch.fake('losetup', 'if [[ "$1" != -j ]]; then echo /dev/null; '
-                                       'elif [[ "$(readlink -f "$2")" == *cam* ]]; then echo "/dev/loop7: busy"; fi')
-        output = present_switch.run(rc=75)
+        _busy_unmount(present_switch, drive)
+        for attempt in (1, 2):  # A retry must not lose who holds the drive.
+            output = present_switch.run(rc=1)
+            record = latest()
+            assert (record['attempt'], record['step'], record['holders']) == (attempt, 'unmount', ['sleep'])
         assert holder.poll() is None
     finally:
         holder.kill()
     for line in (tmp_path / 'fuser.args').read_text().splitlines():
-        assert not any(word.startswith('-') and 'k' in word for word in line.split())
+        words = line.split()
+        assert '-M' in words  # Never the whole root filesystem.
+        assert not any(word.startswith('-') and 'k' in word for word in words)
+    assert not (tmp_path / 'trace.lazy').exists()
     trace = tmp_path / 'trace'
     assert not trace.exists() or 'bind' not in trace.read_text().split()
-    assert (tmp_path / 'state.txt').read_text().strip() == 'blocked'
-    record = latest()
-    assert (record['step'], record['exit_code'], record['holders']) == ('image_check', 75, ['sleep'])
     assert record['error'].endswith('In use by: sleep.')
     assert 'is in use by: sleep' in output
+
+
+@linux
+def test_holders_belong_to_one_drive_and_only_a_mountpoint_is_scanned(edit_switch, tmp_path):
+    holder = holder_process(tmp_path)
+    fake_fuser(edit_switch)
+    (tmp_path / 'mounts').write_text(f'loop {tmp_path}/busy vfat ro 0 0\nloop {tmp_path}/other vfat ro 0 0\n')
+    script = f'''
+source "{tmp_path}/scripts/config.sh"
+lock_usb_mode
+mode_record_start edit
+mode_record_step unmount
+mode_record_holders "{tmp_path}/busy"
+cp "$MODE_RECORD" "{tmp_path}/first"
+: > "{tmp_path}/holder.pid"
+mode_record_holders "{tmp_path}/other"
+cp "$MODE_RECORD" "{tmp_path}/second"
+mode_record_holders "{tmp_path}/gone"
+echo $$ > "{tmp_path}/holder.pid"
+mode_record_holders "{tmp_path}/busy"
+mode_record_step detach
+'''
+    try:
+        subprocess.run(['bash', '-c', script], env=edit_switch.env, cwd=tmp_path, check=True, timeout=30)
+    finally:
+        holder.kill()
+    assert json.loads((tmp_path / 'first').read_text())['holders'] == ['sleep']
+    assert json.loads((tmp_path / 'second').read_text())['holders'] == []
+    assert f'{tmp_path}/gone' not in (tmp_path / 'fuser.args').read_text()
+    assert raw(tmp_path)['holders'] == []  # A later step does not inherit them.
+
+
+@linux
+def test_edit_mode_never_adds_a_second_mount_to_an_attached_image(edit_switch, tmp_path):
+    # A lazily unmounted writer leaves no mount, only its loop device.
+    edit_switch.fake('losetup', '''
+case "$1" in
+    -j) [[ "$2" != *cam* ]] || echo "/dev/loop7: $2" ;;
+    --show) echo /dev/null ;;
+esac''')
+    output = edit_switch.run(rc=1)
+    assert latest()['step'] == 'detach'
+    assert 'still in use' in output
+    assert ' rw ' not in (tmp_path / 'mounts').read_text()
+
+
+@linux
+def test_edit_retry_releases_its_own_write_mounts_first(edit_switch, tmp_path):
+    (tmp_path / 'mounts').write_text(f'loop {tmp_path}/mnt/part1 vfat rw 0 0\n')
+    edit_switch.fake('losetup', '''
+case "$1" in
+    -j) [[ "$2" != *cam* ]] || { grep -q "/mnt/part1 " "$MOUNTS" && echo "/dev/loop7: $2"; } || true ;;
+    --show) echo "/dev/null: ${!#}" >> "$MOUNTS.loops"; echo /dev/null ;;
+    -l) cat "$MOUNTS.loops" ;;
+esac''')
+    edit_switch.run()
+    assert latest()['outcome'] == 'succeeded'
+
+
+@linux
+def test_edit_mode_never_mounts_while_the_legacy_gadget_is_loaded(edit_switch, tmp_path):
+    shutil.rmtree(tmp_path / 'sys/kernel/config')
+    edit_switch.fake('lsmod', 'echo "g_mass_storage 16384 0"')
+    sudo = tmp_path / 'sudo'
+    sudo.write_text(sudo.read_text().replace('case "$1" in', 'case "$1" in\n    timeout|rmmod) exit 1 ;;'))
+    output = edit_switch.run(rc=1)
+    assert latest()['step'] == 'unbind'
+    assert 'still loaded' in output
+    assert ' rw ' not in (tmp_path / 'mounts').read_text()
+
+
+def test_legacy_gadget_is_never_healthy_edit_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(mode_service, '_smbd_active', lambda: True)
+    (tmp_path / 'mounts').write_text(
+        ''.join(f'loop {tmp_path}/mnt/{part} vfat rw 0 0\n' for part in ('part1', 'part2')))
+    assert mode_service.classify(mode_service.observe()) == ('edit', [])
+    (tmp_path / 'sys/module/g_mass_storage').mkdir(parents=True)
+    state = mode_service.observe()
+    verified, problems = mode_service.classify(state)
+    assert state['bound'] and verified == 'mixed'
+    assert 'The legacy USB gadget module is loaded.' in problems
+
+
+@linux
+def test_switch_is_seen_as_running_when_the_lock_belongs_to_another_user(edit_switch, tmp_path):
+    # What a run as the service user finds after the root unit made the file.
+    (tmp_path / '.mode-switch.lock').touch(mode=0o444)
+    (tmp_path / 'mounts').write_text(f'loop {tmp_path}/mnt/part1-ro vfat ro 0 0\n')
+    edit_switch.fake('umount', 'exec sleep 30')
+    process = edit_switch.popen()
+    try:
+        wait_for(lambda: (tmp_path / 'mode-switch.json').exists() and raw(tmp_path)['step'] == 'unmount')
+        assert mode_switch.read()[0]
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+@linux
+def test_record_survives_another_users_leftover_temp_file(edit_switch, tmp_path):
+    for name in ('mode-switch.json.tmp', 'mode-switch.last-failure.json.tmp'):
+        (tmp_path / name).touch(mode=0o444)
+    edit_switch.run()
+    assert latest()['outcome'] == 'succeeded'
+    assert not list(tmp_path.glob('mode-switch*.tmp*'))
+
+
+def test_first_switch_starting_during_a_read_is_not_called_interrupted(tmp_path, monkeypatch):
+    real, held = mode_switch._load, []
+
+    def load(name):
+        if name == 'mode-switch.json' and not held:
+            # The script creates its lock and record after the reader's probe.
+            held.append(os.open(tmp_path / '.mode-switch.lock', os.O_CREAT | os.O_RDWR))
+            fcntl.flock(held[0], fcntl.LOCK_EX)
+            (tmp_path / name).write_text(json.dumps(dict(
+                attempt=1, target='edit', step='unbind', outcome='running', exit_code=None, holders=[])))
+        return real(name)
+
+    monkeypatch.setattr(mode_switch, '_load', load)
+    try:
+        running, record, _ = mode_switch.read()
+    finally:
+        os.close(held[0])
+    assert running and record['outcome'] == 'running'
 
 
 @linux
@@ -356,7 +482,7 @@ def web_client():
 def workers(monkeypatch):
     events = []
     monkeypatch.setattr(mode_control, '_pause_worker_for_mode_switch',
-                        lambda: events.append('pause') or True)
+                        lambda **_: events.append('pause') or True)
     monkeypatch.setattr(mode_control, '_resume_worker_after_mode_switch',
                         lambda: events.append('resume'))
     monkeypatch.setattr(mode_control, '_restart_watcher_after_mode_switch',
@@ -438,7 +564,9 @@ def test_successful_switch_without_a_record_is_not_called_a_refusal(tmp_path, mo
     assert workers == ['pause', 'watch', 'resume'] and mode_control.mode_state()['refused'] is None
 
 
-def test_dashboard_restart_waits_for_the_running_switch(tmp_path, monkeypatch, workers):
+@pytest.fixture
+def dashboard(tmp_path, monkeypatch):
+    """The real app and Settings page, with the network and system readers stubbed."""
     from services import video_service
     from web_control import app
 
@@ -446,17 +574,30 @@ def test_dashboard_restart_waits_for_the_running_switch(tmp_path, monkeypatch, w
                         'get_wifi_status': None, '_get_system_info': {}}.items():
         monkeypatch.setattr(mode_control, name, lambda value=value: value)
     monkeypatch.setattr(video_service, 'get_teslacam_path', lambda: '/teslacam')
+    monkeypatch.setattr(mode_service, 'STATE_FILE', str(tmp_path / 'state.txt'))
+    return app.test_client()
+
+
+def running_switch(tmp_path):
+    """A switch script still alive: its record and the lock it holds."""
     (tmp_path / 'mode-switch.json').write_text(json.dumps(dict(
         attempt=4, target='present', step='unmount', outcome='running', exit_code=None, holders=[])))
     script = os.open(tmp_path / '.mode-switch.lock', os.O_CREAT | os.O_RDWR)
     fcntl.flock(script, fcntl.LOCK_EX)
-    client = app.test_client()
+    return script
+
+
+def test_dashboard_restart_waits_for_the_running_switch(tmp_path, workers, dashboard):
+    script = running_switch(tmp_path)
+    client = dashboard
     try:
         assert mode_control.startup_teslacam_path() is None
         mode_control.adopt_running_switch()
         assert client.post('/settings/present_usb').status_code == 409
         page = client.get('/settings/').get_data(as_text=True)
         assert 'Switching to Tesla USB' in page and 'unmounting the drives' in page
+        assert 'id="loadingOverlay"' not in page  # Nothing covers the status card.
+        assert 'data-switching="true"' in page  # The script leaves this card as it is.
         assert 'data-switch-target="' not in page
         time.sleep(0.2)
         assert workers == ['pause']
@@ -470,10 +611,157 @@ def test_dashboard_restart_waits_for_the_running_switch(tmp_path, monkeypatch, w
     assert 'data-switch-target="present"' in page and 'data-switch-target="edit"' in page
 
 
-def observation(bound=False, smbd=False, held=False, presented=False, writable=False):
-    return dict(bound=bound, smbd=smbd, drives=[
+def test_adopted_switch_that_succeeds_reattaches_the_watcher(tmp_path, workers):
+    script = running_switch(tmp_path)
+    try:
+        mode_control.adopt_running_switch()
+        assert workers == ['pause']  # Before adoption returns, not later.
+        (tmp_path / 'mode-switch.json').write_text(json.dumps(dict(
+            attempt=4, target='present', step='done', outcome='succeeded', exit_code=0, holders=[])))
+    finally:
+        os.close(script)
+    wait_for(idle)
+    assert workers == ['pause', 'watch', 'resume']
+
+
+def test_workers_started_during_an_adopted_switch_stay_paused(tmp_path, monkeypatch):
+    from services import archive_worker, indexing_worker
+    monkeypatch.setattr(mode_control, '_restart_watcher_after_mode_switch', lambda: None)
+    resumed = []
+    monkeypatch.setattr(mode_control, '_resume_worker_after_mode_switch', lambda: resumed.append(True))
+    script = running_switch(tmp_path)
+    try:
+        mode_control.adopt_running_switch()
+        assert archive_worker.start_worker(str(tmp_path / 'geo.db'), str(tmp_path / 'archive'))
+        assert indexing_worker.start_worker(str(tmp_path / 'geo.db'), str(tmp_path))
+        assert archive_worker.is_paused() and indexing_worker.is_paused()
+    finally:
+        os.close(script)
+        wait_for(idle)
+        assert archive_worker.stop_worker(timeout=10)
+        assert indexing_worker.stop_worker(timeout=10)
+    assert resumed
+
+
+@pytest.mark.parametrize('recorded,observed,file_operation', [
+    ('present', dict(bound=True, presented=True, writable=True), True),
+    ('blocked', dict(bound=True, presented=True, writable=True), False),
+    ('blocked', dict(), False),
+    ('edit', dict(), True),
+])
+def test_mixed_state_is_never_shown_as_healthy(
+        tmp_path, monkeypatch, dashboard, recorded, observed, file_operation):
+    (tmp_path / 'state.txt').write_text(recorded + '\n')
+    monkeypatch.setattr(mode_service, 'observe', lambda: observation(**observed))
+    monkeypatch.setattr(mode_control, 'observe', lambda: observation(**observed))
+    monkeypatch.setattr(mode_control, 'check_operation_in_progress',
+                        lambda: {'in_progress': file_operation})
+    monkeypatch.setattr(mode_control, 'ap_status', lambda: {})
+    page = dashboard.get('/settings/').get_data(as_text=True)
+    assert 'Connected to Tesla' not in page and 'Network Sharing Active' not in page
+    for problem in mode_service.classify(observation(**observed))[1]:
+        assert problem in page
+    assert ('USB connection blocked</strong>' in page) == (recorded == 'blocked')
+    assert ('A file operation is running' in page) == file_operation
+    status = dashboard.get('/settings/status').json
+    assert status['verified_mode'] == 'mixed'
+    assert status['mode'] == ('blocked' if recorded == 'blocked' else 'mixed')
+    assert status['mode'] not in ('present', 'edit')
+
+
+def test_shown_mode_follows_the_drives_not_the_state_file(tmp_path, monkeypatch, dashboard):
+    (tmp_path / 'state.txt').write_text('edit\n')
+    healthy = observation(bound=True, presented=True)
+    monkeypatch.setattr(mode_service, 'observe', lambda: healthy)
+    monkeypatch.setattr(mode_control, 'observe', lambda: healthy)
+    monkeypatch.setattr(mode_control, 'ap_status', lambda: {})
+    status = dashboard.get('/settings/status').json
+    assert (status['mode'], status['verified_mode'], status['share_paths']) == ('present', 'present', [])
+    assert 'title="USB Gadget Mode"' in dashboard.get('/settings/').get_data(as_text=True)
+
+
+def switch_client(**context):
+    """The mode-switch part of the Settings script, as the browser receives it."""
+    source = (ROOT / 'scripts/web/templates/index.html').read_text()
+    block = source[source.index('// Mode switching.'):source.index('// AP form elements')]
+    return Template(block).render(url_for=lambda name: '/' + name.split('.')[1], **context)
+
+
+BROWSER = """
+const assert = require('node:assert/strict');
+const timers = [], requests = [];
+const setTimeout = (fn, ms) => { const timer = {fn, ms}; timers.push(timer); return timer; };
+const clearTimeout = timer => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); };
+const fire = ms => { const at = timers.findIndex(t => t.ms === ms); assert.ok(at >= 0, 'no timer of ' + ms); timers.splice(at, 1)[0].fn(); };
+const settle = () => new Promise(resolve => setImmediate(resolve));
+let click, reloaded = false;
+const element = () => ({textContent: '', className: ''});
+const parts = {strong: element(), p: element()};
+const card = Object.assign(element(), {dataset: {}, innerHTML: 'Connected to Tesla', querySelector: key => parts[key]});
+const button = {dataset: {switchTarget: 'edit'}, disabled: false, addEventListener: (_, fn) => { click = fn; }};
+const nodes = {modeSwitchText: element(), modeSwitchError: element()};
+const document = {getElementById: id => nodes[id], querySelectorAll: () => [button], querySelector: () => card};
+const window = {location: {reload: () => { reloaded = true; }}};
+const console = {error: () => {}};
+// Each request waits until the test answers it, or the page gives up on it.
+const fetch = (url, options) => new Promise((resolve, reject) => {
+    requests.push({url, resolve});
+    if (options && options.signal) options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+});
+const answer = async (status, body) => {
+    requests.shift().resolve({status, ok: status < 300, json: async () => body});
+    await settle();
+};
+"""
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='page script test requires Node.js')
+@pytest.mark.parametrize('checks', [
+    # A refused request is explained on the page, not reloaded away.
+    """
+click(); await answer(500); assert.equal(requests[0].url, '/mode_status');
+await answer(200, {switching: null});
+assert.equal(reloaded, false);
+assert.match(nodes.modeSwitchError.textContent, /HTTP 500/);
+assert.equal(button.disabled, false);
+""",
+    # Unless a switch is running anyway.
+    """
+click(); await answer(502);
+await answer(200, {switching: 'edit', switch: null});
+assert.equal(nodes.modeSwitchError.textContent, '');
+assert.equal(parts.strong.textContent, 'Switching to Network Sharing');
+assert.equal(parts.p.textContent, 'Last recorded mode: USB Gadget Mode.');
+assert.ok(!card.innerHTML.includes('Connected to Tesla'));
+""",
+    # A POST that never answers is given up, and the Pi is asked instead.
+    """
+click(); requests.shift(); fire(10000); await settle();
+assert.equal(requests[0].url, '/mode_status');
+await answer(200, {switching: 'edit', switch: {outcome: 'running', step_label: 'unmounting the drives'}});
+assert.match(nodes.modeSwitchText.textContent, /unmounting the drives/);
+assert.equal(button.disabled, true);
+""",
+    # A poll that never answers is given up and retried.
+    """
+click(); await answer(202); requests.shift(); fire(10000); await settle();
+assert.match(nodes.modeSwitchText.textContent, /not responding/);
+fire(2000); await settle();
+assert.equal(requests[0].url, '/mode_status');
+await answer(200, {switching: null});
+assert.equal(reloaded, true);
+""",
+])
+def test_page_recovers_from_slow_and_refused_requests(checks):
+    source = BROWSER + switch_client(card_mode='present', last_mode='USB Gadget Mode') + checks
+    subprocess.run(['node', '-e', '(async () => {' + source + '})().catch(e => { process.stderr.write(e.stack); process.exit(1); });'],
+                   check=True, timeout=20)
+
+
+def observation(bound=False, smbd=False, held=False, presented=False, writable=False, drives=('TeslaCam', 'Lightshow')):
+    return dict(bound=bound, smbd=smbd, legacy=False, drives=[
         dict(label=label, held=held or presented, presented=presented, writable=writable)
-        for label in ('TeslaCam', 'Lightshow')])
+        for label in drives])
 
 
 @pytest.mark.parametrize('state,verified,problems', [
@@ -486,6 +774,11 @@ def observation(bound=False, smbd=False, held=False, presented=False, writable=F
     (observation(), 'mixed', 3),
     (observation(writable=True), 'mixed', 2),
     (observation(smbd=True, writable=True, held=True), 'mixed', 2),
+    # A client could write into the empty mount folders on the SD card.
+    (observation(bound=True, presented=True, smbd=True), 'mixed', 1),
+    # Nothing to verify is not healthy in either direction.
+    (observation(bound=True, drives=()), 'mixed', 1),
+    (observation(smbd=True, drives=()), 'mixed', 1),
 ])
 def test_verified_mode(state, verified, problems):
     result, disagreements = mode_service.classify(state)
@@ -502,9 +795,19 @@ def test_switch_client_has_no_timeout_to_orphan_the_script(monkeypatch):
 
     monkeypatch.setattr(mode_switch.subprocess, 'run', run)
     assert mode_switch.start('edit') is False
-    assert calls[-1] == ['start', 'teslausb-mode@edit.service']
+    # A failed start leaves earlier failures for the shutdown accounting.
+    assert calls == [['start', 'teslausb-mode@edit.service']]
     with pytest.raises(ValueError):
         mode_switch.start('boot')
+
+
+def test_started_switch_clears_only_the_other_units_failure(monkeypatch):
+    calls = []
+    monkeypatch.setattr(mode_switch.subprocess, 'run',
+                        lambda args, **kwargs: calls.append(args[3:]) or subprocess.CompletedProcess(args, 0))
+    assert mode_switch.start('present') is True
+    assert calls == [['start', 'teslausb-mode@present.service'],
+                     ['reset-failed', 'teslausb-mode@edit.service']]
 
 
 @linux

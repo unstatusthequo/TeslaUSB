@@ -1,4 +1,7 @@
 from configparser import ConfigParser
+import fcntl
+import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -17,7 +20,7 @@ def test_dashboard_waits_for_attempt_without_requiring_success():
 
 @pytest.mark.parametrize('arrival', [
     'boot', 'boot-refused', 'boot-partial', 'retry', 'automatic',
-    'unreadable', 'transient', 'watch-failed',
+    'unreadable', 'transient', 'watch-failed', 'switching',
 ])
 def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypatch, tmp_path):
     from types import SimpleNamespace
@@ -123,6 +126,16 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
         monkeypatch.setattr(module, func, observe(name))
 
     monkeypatch.setattr(mode_switch, 'GADGET_DIR', str(tmp_path))
+    script = None
+    if arrival == 'switching':
+        # A switch that outlived the previous dashboard still holds its lock.
+        record = dict(attempt=1, target='present', step='unmount', outcome='running',
+                      exit_code=None, holders=[])
+        (tmp_path / 'mode-switch.json').write_text(json.dumps(record))
+        script = os.open(tmp_path / '.mode-switch.lock', os.O_CREAT | os.O_RDWR)
+        fcntl.flock(script, fcntl.LOCK_EX)
+        monkeypatch.setattr(mode_control, '_pause_worker_for_mode_switch',
+                            lambda **_: events.append('hold') or True)
     attempts = iter([False, True])
     in_switch = []
 
@@ -159,6 +172,12 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
                 assert not watched and 'index' not in events
                 post(client)
                 assert in_switch == [(False, [])]
+            elif arrival == 'switching':
+                assert events.index('hold') < events.index('archive'), events
+                (tmp_path / 'mode-switch.json').write_text(
+                    json.dumps(dict(record, step='done', outcome='succeeded', exit_code=0)))
+                mounted.set()
+                os.close(script)
             else:
                 mounted.set()
         assert cloud.wait(6), events
