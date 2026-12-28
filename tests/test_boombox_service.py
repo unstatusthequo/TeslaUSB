@@ -473,6 +473,52 @@ class TestUploadDeleteCycleEditMode:
 
 class TestRebindAfterPresentModeWrites:
 
+    @pytest.mark.parametrize("ajax", [True, False])
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_upload_reports_refresh(self, fake_music_drive, monkeypatch, ajax, failed):
+        from flask import Flask
+        from blueprints import boombox
+        from services import boombox_service, partition_mount_service as mounts
+
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(boombox.boombox_bp)
+        monkeypatch.setattr(boombox, "MUSIC_ENABLED", True)
+        monkeypatch.setattr(boombox, "IMG_MUSIC_PATH", __file__)
+        _set_mode(monkeypatch, "present")
+        monkeypatch.setattr(boombox_service, "quick_edit_part3", lambda fn, timeout: fn())
+        monkeypatch.setattr("services.samba_service.close_samba_share", lambda part: None)
+        calls = []
+
+        def rebind():
+            calls.append("refresh")
+            if failed:
+                return False, "synthetic failure"
+            return True, mounts.RebindNotice.UNCONFIRMED
+
+        monkeypatch.setattr(mounts, "rebind_usb_gadget", rebind)
+
+        client = app.test_client()
+        response = client.post("/boombox/upload", data={
+            "boombox_files": [(io.BytesIO(_build_minimal_mp3_bytes()), name)
+                              for name in ("horn.mp3", "bell.mp3")],
+        }, headers={"X-Requested-With": "XMLHttpRequest"} if ajax else {})
+        assert calls == ["refresh"]
+        expected = ("USB refresh failed. Check that Dashcam is recording." if failed
+                    else mounts.RebindNotice.UNCONFIRMED.value)
+        if ajax:
+            assert response.json["usb_warning"] is True
+            assert expected in response.json["summary"]
+            assert response.status_code == 200 and response.json["uploaded"] == 2
+            assert all(expected in r["message"]
+                       for r in response.json["results"])
+            return
+        assert response.status_code == 302
+        with client.session_transaction() as session:
+            assert session["_flashes"] == [
+                ("warning", f"Uploaded 2 file(s) ({expected})")
+            ]
+
     def test_present_upload_calls_safe_rebind(self, fake_music_drive,
                                               monkeypatch):
         from services import boombox_service
@@ -538,3 +584,41 @@ class TestRebindAfterPresentModeWrites:
         ok, msg = boombox_service.delete_boombox_file('horn.mp3')
         assert ok, msg
         rebind.assert_called_once()
+
+
+@pytest.mark.parametrize("ajax", [False, True])
+@pytest.mark.parametrize("upload", [False, True])
+def test_file_change_warns_after_failed_refresh(fake_music_drive, monkeypatch, ajax, upload):
+    from flask import Flask
+    from blueprints import boombox
+    from services import boombox_service, partition_mount_service as mounts
+
+    app = Flask(__name__)
+    app.secret_key = "test"
+    app.register_blueprint(boombox.boombox_bp)
+    monkeypatch.setattr(boombox, "MUSIC_ENABLED", True)
+    monkeypatch.setattr(boombox, "IMG_MUSIC_PATH", __file__)
+    _set_mode(monkeypatch, "present")
+    monkeypatch.setattr(boombox_service, "quick_edit_part3", lambda fn, timeout: fn())
+    monkeypatch.setattr(boombox_service, "close_samba_share", lambda part: None)
+    monkeypatch.setattr(mounts, "rebind_usb_gadget", lambda: (False, "failed"))
+    target = fake_music_drive["rw_boombox"] / "bell.mp3"
+    client = app.test_client()
+    headers = {"X-Requested-With": "XMLHttpRequest"} if ajax else {}
+    audio = _build_minimal_mp3_bytes()
+    if upload:
+        response = client.post("/boombox/upload", headers=headers, data={
+            "boombox_files": (io.BytesIO(audio), "bell.mp3")})
+        assert target.read_bytes() == audio
+    else:
+        target.write_bytes(audio)
+        response = client.post("/boombox/delete/bell.mp3", headers=headers)
+        assert not target.exists()
+    if ajax:
+        assert response.status_code == 200
+        assert response.json["success"] and response.json["usb_warning"]
+        assert "Check that Dashcam is recording" in response.json["usb_notice" if upload else "message"]
+    else:
+        with client.session_transaction() as session:
+            ((category, message),) = session["_flashes"]
+        assert category == "warning" and "Check that Dashcam is recording" in message

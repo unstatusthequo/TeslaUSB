@@ -61,7 +61,7 @@ flowchart TB
         WEB[gadget_web.service]
         CHIMES[chime_scheduler.timer]
         WIFIMON[wifi-monitor.service]
-        WATCHDOG[watchdog.service]
+        WATCHDOG[OS watchdog owner]
         DEFERRED[teslausb-deferred-tasks.service]
     end
 
@@ -163,19 +163,32 @@ The Pi-side services that drive everything:
 | `gadget_web.service`                 | The Flask web app + ALL background workers                         |
 | `chime_scheduler.timer` + `.service` | Periodic chime schedule check (every 60 s)                         |
 | `wifi-monitor.service`               | STA-loss detection + AP fallback                                   |
-| `watchdog.service`                   | Userspace ping for the hardware watchdog (90 s timeout)            |
+| System watchdog owner                | PID 1, observed timeout 60 s or less                               |
 | `network-optimizations.service`      | Power-save off for WiFi (roaming responsiveness)                   |
 | `teslausb-deferred-tasks.service`    | Post-boot cleanup + random chime selection (runs after gadget bind) |
 | `teslausb-safe-mode.service`         | Gates USB and the web app on the third unresolved boot in ten minutes |
 
-The [boot helper](../scripts/web/helpers/safe_mode.py) records one attempt per Linux boot ID in `/var/lib/teslausb/boot_count`. It discards legacy counters that also counted successful sessions. A successful USB start schedules a stability mark 95 seconds later. This covers the configured 90-second watchdog interval without delaying USB. A second timer marks the boot stable after ten minutes even in recovery. Both marks apply to the next boot. The current recovery flag lives in `/run`.
+The archive worker, indexing worker, file watcher, cloud sync and chime scheduler all run as threads in the Flask process. They share the lifetime of `gadget_web.service`.
 
-Power loss before the first mark can resemble a failed startup. A reset after that mark can resemble a normal power cycle. Neither timer records shutdown cause or verifies camera activity.
+#### USB startup and recovery
 
-Notice that **`gadget_web.service` owns every background worker**.
-The archive worker, indexing worker, cloud-archive worker, file
-watcher, and chime scheduler ticker are all threads inside the
-Flask process. There is no separate worker daemon.
+The [boot helper](../scripts/web/helpers/safe_mode.py) counts unresolved attempts by Linux boot ID. A same-boot retry syncs the existing record without incrementing the count. New boots remove abandoned temporary markers from older boot IDs. While the previous attempt remains unresolved, the helper retains up to three starts within 600 seconds. It clamps future timestamps to the current wall time after clock rollback. Power loss on a Pi without a real-time clock can therefore bring widely spaced attempts into the same window.
+
+`present_usb.sh` locks the gadget directory for the whole operation. Only an already-bound boot retry uses `activate --keep-live`. Each new bind requires a new activation. The helper reserves a generation before requesting a timer. The reservation remains ineligible until systemd acknowledges the start before second 45 and the helper records the bound state. This leaves a ten-second margin for the 95-second timer and callback before second 150.
+
+While a generation is pending, `deactivate --unless-pending` returns 3 from second 25 until the primary deadline if the timer or callback may still be active. The web service defers the refresh until another reconnect. The 20-second rebind budget is an estimate. A slow refresh started just before second 25 can still miss the cutoff. After a commit or with no pending window, the refresh can proceed.
+
+The timer runs `stable N && commit N` for the reserved generation after 95 seconds. `stable` must finish the primary write strictly before 150 seconds of boot clock. `commit` then writes `boot_commit` only if `stable` exited 0 and boot time is still before 150 seconds. The marker records `observed_boot_s`. The helper checks the boot clock, poison flag and USB state after syncing the temporary marker and again after publishing it. If the sync fails, the clock reaches 150 seconds, or the device loses write access, the helper reports failure. It tries to invalidate the primary record and remove the marker independently. If both writes fail or power is lost before either change persists, a matching marker can survive. Verify the process exit time separately on the host.
+
+The 600-second fallback also tries to remove its marker if publication fails. If storage stops accepting writes during cleanup, a visible marker can survive. The next boot accepts a primary marker only when it matches `boot_id` and activation and `0 <= observed_boot_s < 150`. A missing marker leaves recovery in place. Continuity is sampled at arm, on an already-bound boot retry, at `stable` and at `commit`. A check that observes a disconnect, lost backing file or read-only camera invalidates the pending generation. Restoring the camera cannot revive that timer. A repeated commit preserves credit already earned for that generation. A successful rebind starts a new interval. A read-only camera LUN or an empty `lun.0/file` fails the window when those samples see it. A host-side disconnect is not observed.
+
+On a `present_usb.sh --boot` retry, the shell allows five seconds for the helper. The helper allows up to four seconds for the state lock, state write and timer stop. It also limits that work to 4.5 seconds from process start, including Python startup. The remaining half second gives it time to record a failure. A stalled disk can still delay writes.
+
+For mode changes and web refreshes, the helper allows ten seconds from process start for cancellation, including status queries. It waits at most three seconds for the state lock. This leaves half the assumed rebind budget for reconnecting. Session shutdown keeps its separate five-second timeout. TeslaUSB defers `reset-failed` until activation. Activation allows 25 seconds from process start for timer setup. If scheduling times out, it revokes credit before trying to stop the timer. Cleanup has until second 28 of the 30-second call. After a confirmed boot retry failure, TeslaUSB skips activation. During a manual mode change or web refresh, a failed state update leaves the timer alone and cancels the disconnect. Shutdown detaches USB and syncs the data first. It still records an orderly stop if cancellation fails.
+
+If `deactivate` fails on a boot retry, TeslaUSB checks `/run/teslausb/primary-poisoned` for the current boot ID. It reuses a matching flag. Otherwise it tries to write the flag and checks again if the write fails or times out. `stable`, `commit`, and the fallback refuse while that flag matches the current boot, so the boot stays unresolved. After a timeout, presentation can proceed only if the helper confirms a matching runtime flag. A missing or unreadable flag stops the retry before TeslaUSB stops competing gadget services, unloads the legacy module or changes the USB gadget. The helper tries to save the revoked boot ID separately so a concurrent timer cannot undo the decision on the next boot. It also tries to remove the old marker even when the card has no space for the revocation. If the card is read-only, USB presentation can continue with the runtime flag alone. In that case a previously saved marker may survive a power loss. The flag lives in `/run` and clears on reboot. Edit, rebind, and a non-boot present still refuse when `deactivate` fails.
+
+USB exposure means the device controller is bound. The helper does not wait for host enumeration. Power loss before a successful commit can resemble a failed startup. Neither timer identifies the shutdown cause or verifies camera activity.
 
 ### The Flask application (`gadget_web`)
 
@@ -406,9 +419,8 @@ These shaped the architecture and are worth knowing:
    Stale claims in queues are reset to `pending` on startup.
 2. **SDIO bus saturation.** Heavy archive copies + concurrent rclone
    uploads + Tesla writes can starve the kernel `mmc1` driver and
-   the userspace watchdog. Mitigations: `_atomic_copy` chunk-pause,
-   per-file time budget, load-pause guard, single-rclone constraint,
-   watchdog priority drop-in.
+   delay watchdog feeding. Mitigations: `_atomic_copy` chunk-pause,
+   per-file time budget, load-pause guard and single-rclone constraint.
 3. **Tesla onboard-clock drift.** Tesla can write a clip with a
    wildly wrong filename timestamp when GPS time-sync is lost. The
    indexer reads the MP4 `mvhd` atom (GPS-derived UTC) instead of
@@ -417,11 +429,15 @@ These shaped the architecture and are worth knowing:
    a chime change without a USB re-enumeration. After replacing
    `LockChime.wav`, the gadget is unbound and rebound to force a
    re-scan.
-5. **Watchdog reset during heavy load.** The hardware watchdog
-   resets the Pi if the userspace daemon stops pinging. The
-   `watchdog.service` systemd drop-in (`teslausb-priority.conf`)
-   gives the daemon `Nice=-5 IOSchedulingClass=realtime` so it
-   keeps its tick under load.
+5. **Watchdog reset during heavy load.** [Check the owner and timeout](../readme.md#check-the-hardware-watchdog).
+   The legacy priority drop-in only affects the daemon. A daemon that
+   cannot open the device can still request a reboot on excessive load
+   while that process is running. If the daemon owns the device,
+   setup stages the systemd drop-in and leaves the daemon running.
+   Once PID 1 owns the device, setup removes the device and timeout
+   from the recognized legacy configuration. It preserves the load
+   checks and the service's existing enablement. A missing default
+   configuration can mean the service uses a different file.
 6. **STA reconnect storms.** Repeated rapid STA reconnect attempts
    while the AP is up issue heavy `brcmf_cfg80211_stop_ap` SDIO
    writes that can lock the WiFi chip. Mitigated by exponential

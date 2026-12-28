@@ -599,7 +599,10 @@ async function uploadAllFiles() {
         return;
     }
 
-    const uploadBtn = document.getElementById('uploadSelectedBtn');
+    sendUpload(valid, document.getElementById('uploadSelectedBtn'));
+}
+
+function sendUpload(valid, uploadBtn) {
     const clearBtn = document.getElementById('clearSelectedBtn');
     const progressDiv = document.getElementById('plateUploadProgress');
     const progressBar = document.getElementById('plateProgressBar');
@@ -630,36 +633,12 @@ async function uploadAllFiles() {
             (e.loaded / 1024).toFixed(1) + ' KB / ' +
             (e.total / 1024).toFixed(1) + ' KB)';
     });
-    xhr.addEventListener('load', function() {
-        if (xhr.status === 200) {
-            try {
-                const resp = JSON.parse(xhr.responseText);
-                progressBar.style.width = '100%';
-                progressBar.textContent = '100%';
-                progressBar.style.background = 'var(--accent-success, var(--accent))';
-                statusText.textContent = resp.summary || 'Upload complete';
-                statusText.style.color = 'var(--accent-success, var(--text-primary))';
-                setTimeout(function() { window.location.reload(); }, 1500);
-            } catch (e) {
-                statusText.textContent = 'Upload complete. Reloading...';
-                setTimeout(function() { window.location.reload(); }, 1000);
-            }
-        } else {
-            progressBar.style.background = 'var(--accent-danger, var(--accent))';
-            statusText.textContent = 'Upload failed: ' + xhr.statusText;
-            statusText.style.color = 'var(--accent-danger, var(--text-primary))';
-            if (uploadBtn) uploadBtn.disabled = false;
-            if (clearBtn) clearBtn.disabled = false;
-        }
-    });
-    xhr.addEventListener('error', function() {
-        progressBar.style.background = 'var(--accent-danger, var(--accent))';
-        statusText.textContent = 'Upload failed: network error';
-        statusText.style.color = 'var(--accent-danger, var(--text-primary))';
-        if (uploadBtn) uploadBtn.disabled = false;
-        if (clearBtn) clearBtn.disabled = false;
-    });
+    const finish = () => showUploadStatus(xhr, progressBar, statusText, uploadBtn, clearBtn);
+    xhr.addEventListener('load', finish);
+    xhr.addEventListener('error', finish);
+
     xhr.open('POST', '{{ url_for("license_plates.upload_multiple_plates") }}');
+    xhr.responseType = 'json';
     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
     xhr.send(formData);
 }
@@ -667,7 +646,7 @@ async function uploadAllFiles() {
 function initializeSimpleUpload() {
     // Mobile / fallback path — intercept the form submit, run the
     // cropper (or pass-through if already exact dims), then submit
-    // the resulting blob via fetch.
+    // the resulting blob through the batch uploader.
     const form = document.getElementById('plateUploadForm');
     const fileInput = document.getElementById('plate_file');
     if (!form || !fileInput) return;
@@ -686,26 +665,7 @@ function initializeSimpleUpload() {
             alert('Cannot upload: ' + v.errors.join('; '));
             return;
         }
-        // Build a one-file FormData and submit to the single-file endpoint.
-        const fd = new FormData();
-        fd.append('plate_file', item.blob, item.name);
-
-        const btn = document.getElementById('plateUploadBtn');
-        if (btn) btn.disabled = true;
-
-        try {
-            const resp = await fetch('{{ url_for("license_plates.upload_plate") }}', {
-                method: 'POST',
-                body: fd,
-            });
-            // Server redirects on success — the response will be the
-            // re-rendered page. Easiest path: just reload to pick up
-            // the flash message.
-            window.location.reload();
-        } catch (err) {
-            alert('Upload failed: ' + err.message);
-            if (btn) btn.disabled = false;
-        }
+        sendUpload([item], document.getElementById('plateUploadBtn'));
     });
 }
 

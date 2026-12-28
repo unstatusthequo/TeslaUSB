@@ -1056,7 +1056,8 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
         (success: bool, message: str)
     """
     from services.mode_service import current_mode
-    from services.partition_mount_service import quick_edit_part2, rebind_usb_gadget
+    from services.partition_mount_service import quick_edit_part2
+    from services.wrap_service import FileChangeMessage, safe_rebind_usb_gadget
     from config import LOCK_CHIME_FILENAME, CHIMES_FOLDER
 
     mode = current_mode()
@@ -1120,17 +1121,10 @@ def set_active_chime(chime_filename, part2_mount_path, skip_quick_edit=False):
         success, message = quick_edit_part2(_do_chime_replacement, timeout=30)
 
         if success:
-            # Rebind USB gadget to force Tesla to re-enumerate and clear cache
-            logger.info("Rebinding USB gadget to force Tesla cache refresh...")
-            rebind_success, rebind_msg = rebind_usb_gadget(delay_seconds=2)
-
-            if rebind_success:
-                logger.info("✓ USB gadget rebound - Tesla should detect the new chime")
-                return True, message + " (USB re-enumerated)"
-            else:
-                logger.warning(f"Chime replaced but USB rebind failed: {rebind_msg}")
-                return True, message + " (Note: Manual USB reconnect may be needed)"
-
+            note = safe_rebind_usb_gadget(delay_seconds=2)
+            if note:
+                return True, FileChangeMessage(message, note)
+            return True, f"{message} (USB re-enumerated)"
         return success, message
     else:
         # Normal edit mode operation

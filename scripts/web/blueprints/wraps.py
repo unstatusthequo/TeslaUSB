@@ -20,7 +20,7 @@ from services.wrap_service import (
     delete_wrap_file,
     list_wrap_files,
     get_wrap_count_any_mode,
-    safe_rebind_usb_gadget,
+    FileChangeMessage, file_change_category, safe_rebind_usb_gadget,
     WRAPS_FOLDER,
     MAX_WRAP_COUNT,
     MAX_WRAP_SIZE,
@@ -200,22 +200,27 @@ def upload_multiple_wraps():
     # One USB gadget rebind for the whole batch (present mode only).
     # Tesla caches USB file contents; without this the new wraps
     # don't appear in the in-car Background selector until a reboot.
+    note = None
     if mode == "present" and total_uploaded > 0:
-        safe_rebind_usb_gadget()
+        note = safe_rebind_usb_gadget()
 
+    summary = f"Uploaded {total_uploaded} wrap(s)"
     if is_ajax:
-        success_count = sum(1 for r in results if r['success'])
+        summary += f" from {total_uploaded}/{len(results)} file(s)"
+    message = FileChangeMessage(summary, note)
+    category = file_change_category(message)
+    if is_ajax:
         return jsonify({
-            'success': success_count > 0,
+            'success': total_uploaded > 0,
             'results': results,
             'total_uploaded': total_uploaded,
-            'summary': f"Successfully uploaded {total_uploaded} wrap(s) from {success_count}/{len(results)} file(s)"
+            'summary': message,
+            'usb_warning': category == "warning",
+            'usb_notice': note,
         }), 200
 
-    # Non-AJAX fallback
-    success_count = sum(1 for r in results if r['success'])
-    if success_count > 0:
-        flash(f"Successfully uploaded {total_uploaded} wrap(s)", "success")
+    if total_uploaded:
+        flash(message, category)
     else:
         flash("Failed to upload wraps", "error")
 
@@ -253,7 +258,7 @@ def upload_wrap():
     success, message, dimensions = upload_wrap_file(file, file.filename, part2_mount_path)
 
     if success:
-        flash(message, "success")
+        flash(message, file_change_category(message))
 
         # Refresh Samba shares only if in edit mode
         if mode == "edit":
@@ -288,7 +293,7 @@ def delete_wrap(partition, filename):
     success, message = delete_wrap_file(filename, part2_mount_path)
 
     if success:
-        flash(message, "success")
+        flash(message, file_change_category(message))
 
         # Refresh Samba shares only if in edit mode
         if mode == "edit":

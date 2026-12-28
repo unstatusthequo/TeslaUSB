@@ -62,6 +62,33 @@ function toggleTheme() {
 // Initialize theme on page load
 initTheme();
 
+function showUploadStatus(xhr, progressBar, statusText, uploadBtn, clearBtn, showResults) {
+    const response = xhr.status === 200 ? xhr.response : null;
+    if (response && response.success) {
+        const color = response.usb_warning ? 'var(--ds-accent-warning)'
+            : response.usb_notice ? 'var(--ds-accent-info)' : 'var(--ds-accent-success)';
+        progressBar.style.width = '100%';
+        progressBar.textContent = '100%';
+        progressBar.style.background = color;
+        statusText.style.color = color;
+        statusText.textContent = response.summary;
+        // Let the driver acknowledge a failed refresh before the automatic reload.
+        if (response.usb_warning) alert(response.summary);
+        setTimeout(function() { window.location.reload(); }, 2000);
+    } else {
+        progressBar.style.background = 'var(--accent-danger, #dc3545)';
+        statusText.style.color = 'var(--accent-danger, #dc3545)';
+        const rejected = xhr.status >= 400 && xhr.status < 500;
+        const reason = rejected && xhr.response && xhr.response.error;
+        statusText.textContent = reason || (response || rejected
+            ? 'Upload failed. Check the file requirements.'
+            : 'Could not confirm the upload. Check the file list and Dashcam.');
+        if (uploadBtn) uploadBtn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
+    }
+    if (showResults && response) showResults(response.results);
+}
+
 // Toast Notification System
 function showToast(message, type) {
     type = type || 'info';

@@ -6,9 +6,11 @@ while in Present mode without disrupting Tesla recording on partition 1.
 """
 
 import fcntl
+from enum import Enum
 from functools import wraps
 import os
 import subprocess
+import sys
 import time
 import logging
 import threading
@@ -21,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 # Lock file to prevent concurrent quick edit operations
 QUICK_EDIT_LOCK = os.path.join(GADGET_DIR, '.quick_edit_part2.lock')
+SESSION_DIR = "/var/lib/teslausb"
 # Maximum age for a lock file before it's considered stale (in seconds)
 LOCK_MAX_AGE = 120  # 2 minutes
 
@@ -178,6 +181,10 @@ def _restore_lun_backing(img_path, max_retries=3, lun_number=1):
     Returns:
         bool: True if successful, False otherwise
     """
+    if lun_number not in (1, 2):
+        logger.error("Quick edit cannot restore LUN %s", lun_number)
+        return False
+
     for attempt in range(max_retries):
         try:
             if attempt > 0:
@@ -1036,8 +1043,38 @@ def quick_edit_part3(operation_callback, timeout=10):
         return False, f"Unexpected error: {str(e)}"
 
 
-@_with_gadget_lock
+class RebindNotice(str, Enum):
+    DEFERRED = "applies on next reconnect"
+    UNCONFIRMED = "USB reconnected. Boot stability tracking was not confirmed. Check that Dashcam is recording."
+
+    def __str__(self):
+        return self.value
+
+
 def rebind_usb_gadget(delay_seconds=1):
+    if os.geteuid() != 0:
+        return False, "USB refresh requires the installed web service running as root."
+    return _rebind_with_lock(delay_seconds)
+
+
+@_with_gadget_lock
+def _rebind_with_lock(delay_seconds):
+    """Exclude session.finish from the whole disconnect and reconnect."""
+    try:
+        fd = os.open(SESSION_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False, "Cannot verify the USB session."
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False, "USB session is closing."
+        return _rebind_in_session(delay_seconds)
+    finally:
+        os.close(fd)
+
+
+def _rebind_in_session(delay_seconds):
     """
     Unbind and rebind the USB gadget to force Tesla to re-enumerate the device.
 
@@ -1095,10 +1132,39 @@ def rebind_usb_gadget(delay_seconds=1):
         udc_file = result.stdout.strip()
         logger.info(f"Found gadget UDC file: {udc_file}")
 
+        helper = os.path.join(GADGET_DIR, "scripts/web/helpers/safe_mode.py")
+
+        def note_stability(args):
+            command = [sys.executable, "-I", helper, *args]
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+            except (subprocess.TimeoutExpired, OSError) as error:
+                logger.error("USB stability bookkeeping failed: %s", error)
+                return None
+            if result.returncode not in (0, 3):
+                logger.error(
+                    "USB stability bookkeeping failed: %s",
+                    (result.stderr or result.stdout or result.returncode),
+                )
+            return result
+
+        deactivated = note_stability(["deactivate", "--unless-pending"])
+        if deactivated is not None and deactivated.returncode == 3:
+            logger.warning(
+                "USB rebind deferred; the change applies on next reconnect."
+            )
+            return True, RebindNotice.DEFERRED
+        if deactivated is None or deactivated.returncode != 0:
+            return False, "USB stability bookkeeping failed before unbind"
+
         # Step 1: Unbind UDC (disconnect from Tesla)
         logger.info("Unbinding UDC...")
+        unbind = ['sh', '-c', f'echo "" > {udc_file}']
         result = subprocess.run(
-            ['sudo', 'sh', '-c', f'echo "" > {udc_file}'],
+            unbind,
             capture_output=True,
             text=True,
             check=False,
@@ -1128,8 +1194,9 @@ def rebind_usb_gadget(delay_seconds=1):
 
         # Step 4: Rebind UDC (reconnect to Tesla)
         logger.info(f"Rebinding UDC: {udc_device}")
+        rebind = ['sh', '-c', f'echo "{udc_device}" > {udc_file}']
         result = subprocess.run(
-            ['sudo', 'sh', '-c', f'echo "{udc_device}" > {udc_file}'],
+            rebind,
             capture_output=True,
             text=True,
             check=False,
@@ -1144,6 +1211,8 @@ def rebind_usb_gadget(delay_seconds=1):
             if music_img_path and os.path.isfile(music_img_path):
                 _restore_lun_backing(music_img_path, max_retries=3, lun_number=2)
             return False, f"Failed to rebind UDC: {stderr}"
+
+        activation = note_stability(["activate"])
 
         # Step 5: Verify rebind was successful
         result = subprocess.run(
@@ -1170,6 +1239,8 @@ def rebind_usb_gadget(delay_seconds=1):
                     if not _restore_lun_backing(music_img_path, max_retries=3, lun_number=2):
                         logger.warning("Music LUN backing verification failed after rebind")
 
+                if activation is None or activation.returncode != 0:
+                    return True, RebindNotice.UNCONFIRMED
                 return True, "USB gadget rebound successfully"
             else:
                 logger.error(f"UDC verification failed: expected '{udc_device}', got '{current_udc}'")

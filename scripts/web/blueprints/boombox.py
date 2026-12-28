@@ -21,6 +21,8 @@ from flask import (
 
 from config import IMG_MUSIC_PATH, MUSIC_ENABLED
 from utils import format_file_size, get_base_context
+from services import mode_service
+from services.wrap_service import FileChangeMessage, file_change_category, safe_rebind_usb_gadget
 from services.boombox_service import (
     BOOMBOX_FOLDER,
     BoomboxServiceError,
@@ -112,7 +114,7 @@ def upload():
             })
             continue
         try:
-            ok, msg = upload_boombox_file(f, f.filename)
+            ok, msg = upload_boombox_file(f, f.filename, defer_rebind=True)
         except BoomboxServiceError as exc:
             ok, msg = False, str(exc)
         except Exception as exc:  # pylint: disable=broad-except
@@ -125,16 +127,29 @@ def upload():
             successes += 1
             accepted += 1
 
+    note = None
+    if successes and mode_service.current_mode() == "present":
+        note = safe_rebind_usb_gadget()
+        if note:
+            for result in results:
+                if result["success"]:
+                    result["message"] += f" ({note})"
+
+    message = FileChangeMessage(f"Uploaded {successes} file(s)", note)
+    category = file_change_category(message)
     if is_ajax:
         status = 200 if successes else 400
         return jsonify({
             'success': successes > 0,
             'uploaded': successes,
+            'summary': str(message),
+            'usb_warning': category == "warning",
+            'usb_notice': note,
             'results': results,
         }), status
 
     if successes:
-        flash(f"Uploaded {successes} file(s)", "success")
+        flash(message, category)
     failures = [r for r in results if not r['success']]
     for r in failures:
         flash(f"{r['filename']}: {r['message']}", "error")
@@ -152,11 +167,12 @@ def delete(filename):
         logger.error("Boombox delete failed: %s", exc, exc_info=True)
         ok, msg = False, "Server error"
 
+    category = file_change_category(msg) if ok else "error"
     if is_ajax:
         status = 200 if ok else 400
-        return jsonify({"success": ok, "message": msg}), status
+        return jsonify({"success": ok, "message": msg, "usb_warning": category == "warning"}), status
 
-    flash(msg, "success" if ok else "error")
+    flash(msg, category)
     return redirect(url_for('boombox.boombox_home'))
 
 

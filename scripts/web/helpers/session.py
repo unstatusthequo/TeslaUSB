@@ -152,6 +152,16 @@ def finish():
         if bound:
             UDC.write_text('\n')
         os.sync()
+        helper = str(Path(__file__).with_name('safe_mode.py'))
+        command = [sys.executable, '-I', helper, 'deactivate']
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=5,
+            )
+            if result.returncode != 0:
+                print('USB stability bookkeeping failed:', result.stderr or result.returncode, file=sys.stderr)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            print('USB stability bookkeeping failed:', error, file=sys.stderr)
         data['phase'] = 'orderly'
         _write(data, directory)
 

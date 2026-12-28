@@ -60,7 +60,7 @@ esac''')
     command(tmp_path / 'mountpoint', '[[ "$*" == */sys/kernel/config ]]')
     command(tmp_path / 'losetup', 'if [[ "$1" != -j ]]; then echo /dev/null; fi')
     command(tmp_path / 'blkid', 'echo vfat')
-    for name in ('sync', 'systemctl', 'chown', 'lsmod'):
+    for name in ('sync', 'systemctl', 'systemd-run', 'chown', 'lsmod'):
         command(tmp_path / name, 'exit 0')
     command(tmp_path / 'fsck.vfat', 'printf "%s\\n" "$1" >> "$TRACE"; exit 1')
     trace = tmp_path / 'trace'
@@ -216,6 +216,7 @@ def test_mode_switch_excludes_quick_edits_and_presentation(present, tmp_path, mo
         fcntl.flock(fd, fcntl.LOCK_EX)
         trace, _ = present('--boot', rc=75)
         assert not trace
+        monkeypatch.setattr(mounts.os, "geteuid", lambda: 0)
         for operation in (mounts.quick_edit_part2, mounts.quick_edit_part3, mounts.rebind_usb_gadget):
             ok, reason = operation(lambda: pytest.fail("operation ran while switching modes"))
             assert not ok and 'busy' in reason
@@ -510,3 +511,61 @@ def test_only_enabled_boot_uses_session(present, tmp_path, args, enabled, reason
     assert result.get('lookup') is None
     assert all(c['reason'] == reason for c in result['checks'])
     assert trace == (['-n', '-n', 'bind'] if enabled else ['bind'])
+
+
+def test_failed_deactivate_precedes_samba_teardown(present, tmp_path):
+    command(tmp_path / "sudo", """
+case "$*" in
+    *safe_mode.py*deactivate*) exit 1 ;;
+    *smbcontrol*|*systemctl*stop*|*umount*) echo teardown >> "$TRACE" ;;
+esac""")
+    trace, message = present(rc=1)
+    assert "Leaving the gadget unchanged" in message
+    assert not trace
+
+
+def test_boot_retry_reuses_real_helper_flag_after_failed_stop(present, tmp_path):
+    gadget = tmp_path / "sys/kernel/config/usb_gadget/teslausb"
+    gadget.mkdir(parents=True)
+    (gadget / "UDC").touch()
+    boot = "00000000-0000-0000-0000-000000000001"
+    (tmp_path / "boot_id").write_text(boot)
+    command(tmp_path / "id", "echo 0")
+    command(tmp_path / "systemctl", 'if [[ "$1" == stop ]]; then exit 1; fi')
+    helper = tmp_path / "scripts/web/helpers/safe_mode.py"
+    helper.write_text(f"""
+import os, sys
+sys.path.insert(0, {str(ROOT / 'scripts/web/helpers')!r})
+import safe_mode as sm
+root = {str(tmp_path)!r}
+sm.STATE_DIR = root
+sm.STATE_FILE = root + "/boot_count"
+sm.BOOT_ID_FILE = root + "/boot_id"
+sm.POISON_FILE = root + "/flag"
+sm.os.geteuid = lambda: 0
+with open(os.environ["TRACE"], "a") as log:
+    print(*sys.argv[1:], file=log)
+sys.exit(sm.main())
+""")
+    trace, message = present("--boot", enabled=False)
+    assert trace == ["deactivate --poison", "confirm-poison", "bind"]
+    assert "Poisoned primary credit" in message
+    for name in ("flag", "boot_revoked"):
+        assert json.loads((tmp_path / name).read_text())["boot_id"] == boot
+
+
+def test_boot_retry_without_confirmed_flag_preserves_other_gadgets(present, tmp_path):
+    gadget = tmp_path / "sys/kernel/config/usb_gadget/teslausb"
+    gadget.mkdir(parents=True)
+    (gadget / "UDC").touch()
+    command(tmp_path / "id", "echo 1000")
+    command(tmp_path / "lsmod", "echo g_mass_storage")
+    command(tmp_path / "sudo", """
+case "$*" in
+    *safe_mode.py*) echo "${!#}" >> "$TRACE"; exit 1 ;;
+    systemctl*stop*|rmmod*|tee*|rm*) echo "$*" >> "$TRACE" ;;
+    nsenter*) exit 1 ;;
+esac""")
+    trace, message = present("--boot", rc=1)
+    assert "Leaving the gadget unchanged" in message
+    assert trace == ["--poison", "confirm-poison", "boot retry deactivate rc=1", "confirm-poison"]

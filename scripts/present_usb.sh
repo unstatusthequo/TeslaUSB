@@ -21,6 +21,60 @@ log_timing() {
   echo "[TIMING] ${label}: ${elapsed}ms ($(date '+%H:%M:%S.%3N'))"
 }
 
+run_safe_mode() {
+  local helper="$SCRIPT_DIR/web/helpers/safe_mode.py" budget=30
+  # Leave time for binding even if boot retry bookkeeping stalls.
+  if [ "${BOOT_MODE:-0}" -eq 1 ] && [ "$1" != activate ]; then
+    budget=5
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    timeout "$budget" /usr/bin/python3 -I "$helper" "$@"
+  else
+    timeout "$budget" sudo -n /usr/bin/python3 -I "$helper" "$@"
+  fi
+}
+
+activate_usb_stability() {
+  if [ "$POISONED" -eq 1 ]; then
+    return 0
+  fi
+  run_safe_mode activate "$@" >/dev/null ||
+    echo "WARNING: USB activation was not recorded for stability." >&2
+}
+
+DEACTIVATED=0
+POISONED=0
+deactivate_usb_stability() {
+  if [ "$DEACTIVATED" -eq 1 ] || [ "$POISONED" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${BOOT_MODE:-0}" -eq 1 ]; then
+    local rc=0
+    run_safe_mode deactivate --poison >/dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      DEACTIVATED=1
+      return 0
+    fi
+    # Python also exits 2 for a missing script. Confirm poison explicitly.
+    # A timed-out writer can leave a valid same-boot flag behind.
+    if run_safe_mode confirm-poison >/dev/null ||
+       run_safe_mode poison "boot retry deactivate rc=$rc" >/dev/null ||
+       run_safe_mode confirm-poison >/dev/null; then
+      echo "WARNING: Boot retry could not clear USB stability. Poisoned primary credit and presenting USB anyway." >&2
+      POISONED=1
+      return 0
+    fi
+    echo "ERROR: Boot retry could not record the poison flag. Leaving the gadget unchanged." >&2
+    return 1
+  fi
+  if run_safe_mode deactivate >/dev/null; then
+    DEACTIVATED=1
+    return 0
+  fi
+  echo "ERROR: USB activation was not invalidated. Leaving the gadget unchanged." >&2
+  return 1
+}
+
 # Smart wait with verification - replaces fixed sleeps for safety with speed
 # Usage: wait_until <check_command> <max_seconds> <description>
 wait_until() {
@@ -99,12 +153,18 @@ log_timing "Lock check completed"
 # Boot mode detection: skip Samba/unmount/loop cleanup when called at boot
 # (nothing is mounted yet — saves ~2-3 seconds)
 CONFIGFS_GADGET="/sys/kernel/config/usb_gadget/teslausb"
+HAD_GADGET=0
+[ -d "$CONFIGFS_GADGET" ] && HAD_GADGET=1
 BOOT_MODE=0
 if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
   if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
     echo "USB already bound. Skipping image checks and presentation."
+    activate_usb_stability --keep-live
     exit 0
+  fi
+  if [ "$HAD_GADGET" -eq 1 ]; then
+    deactivate_usb_stability || exit 1
   fi
   echo "Boot mode: skipping Samba/unmount/loop cleanup (nothing mounted yet)"
   log_timing "Boot mode — skipping cleanup"
@@ -112,7 +172,8 @@ fi
 
 echo "Switching to USB gadget presentation mode..."
 
-if [ $BOOT_MODE -eq 0 ]; then
+if [ "$BOOT_MODE" -eq 0 ]; then
+  deactivate_usb_stability || exit 1
   # Ask Samba to drop any open handles before shutting it down
   echo "Closing Samba shares..."
   sudo smbcontrol all close-share gadget_part1 2>/dev/null || true
@@ -251,6 +312,8 @@ sync
 # gadget exists yet. Skip them unless we're not in boot mode OR an unexpected
 # leftover gadget is actually present (~700ms saved per boot).
 if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
+  # A gadget can also appear after the initial boot check.
+  deactivate_usb_stability || exit 1
   # Stop conflicting rpi-usb-gadget service if running (Pi OS Bookworm+ default)
   # This service claims the UDC for a USB Ethernet gadget, blocking our mass-storage gadget
   for svc in rpi-usb-gadget.service usb-gadget.service; do
@@ -274,12 +337,14 @@ if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
 
     # Unbind UDC first
     if [ -f "$CONFIGFS_GADGET/UDC" ]; then
+      deactivate_usb_stability || exit 1
       echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
       # Brief settle time (reduced from 1s - unbind is synchronous)
       sleep 0.3
     fi
 
     # Clear LUN backing files to release kernel file references
+    deactivate_usb_stability || exit 1
     for lun in "$CONFIGFS_GADGET"/functions/mass_storage.usb0/lun.*; do
       if [ -f "$lun/file" ]; then
         echo "" | sudo tee "$lun/file" > /dev/null 2>&1 || true
@@ -379,6 +444,9 @@ sudo mkdir -p functions/mass_storage.usb0
 # Configure LUN 0: TeslaCam (READ-WRITE)
 echo 1 | sudo tee functions/mass_storage.usb0/stall > /dev/null
 echo 1 | sudo tee functions/mass_storage.usb0/lun.0/removable > /dev/null
+if [ $BOOT_MODE -eq 0 ] || [ $HAD_GADGET -eq 1 ]; then
+  deactivate_usb_stability || exit 1
+fi
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/ro > /dev/null  # Read-write for Tesla to record
 echo 0 | sudo tee functions/mass_storage.usb0/lun.0/cdrom > /dev/null
 echo "$IMG_CAM" | sudo tee functions/mass_storage.usb0/lun.0/file > /dev/null
@@ -418,7 +486,11 @@ if [ -z "$UDC_DEVICE" ]; then
 fi
 
 echo "Binding to UDC: $UDC_DEVICE"
+if [ $BOOT_MODE -eq 0 ] || [ $HAD_GADGET -eq 1 ]; then
+  deactivate_usb_stability || exit 1
+fi
 echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
+activate_usb_stability
 
 log_timing "USB bound to controller"
 

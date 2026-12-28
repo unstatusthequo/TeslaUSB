@@ -501,14 +501,14 @@ Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings 
 | `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
 | `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
 
-**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules, and the watchdog, and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
+**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules and [legacy watchdog settings](#check-the-hardware-watchdog), and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
 
 ```bash
 cd ~/TeslaUSB
 sudo bash ./setup_usb.sh
 ```
 
-Reboot if prompted. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
+If setup writes `RuntimeWatchdogSec=60s` and exits 1, reboot and run setup again. For other watchdog errors, [check ownership and configuration](#check-the-hardware-watchdog) before proceeding. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
 
 ## Manage recordings and media
 
@@ -559,20 +559,56 @@ The archive accepts whole days such as `180`, `180.0` or `"180"`. Only an explic
 
 **If database recovery stops**, check free space and competing writers first. Cloud tracking leaves an unreadable database in place. Preserve the database and its adjacent `-wal` and `-shm` files together while offline. Retry after resolving storage errors. Older geodata upgrades need room for a verified snapshot and the migration itself.
 
-**If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. The third unresolved startup in ten minutes skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
+**If the recording drive is missing**, check for `/run/teslausb-safe-mode` over SSH. A resolved boot resets the streak. The third consecutive unresolved startup within a rolling ten-minute window skips USB presentation and the web app. The Wi-Fi monitor remains eligible to start. Leave the Pi powered for just over ten minutes, inspect the logs, then reboot once when safe. The recovery flag stays in place until reboot.
 
-If a boot check or stability update reports a directory sync failure, a same-boot retry syncs the existing record without counting another boot.
+The ten-minute window uses the Pi's wall clock. Without a real-time clock, a power cut can move the clock backward. TeslaUSB can then count failures that happened more than ten minutes apart and enter recovery earlier than expected. Check the dates in the boot logs before diagnosing a rapid restart loop. Retries during one boot count only once.
 
-After a successful USB start, a 95-second timer marks that boot stable for the next startup. Recording need not wait for the timer. A shorter power cycle can still count as an interrupted start. This signal cannot confirm that the vehicle recorded a clip. Existing installations need the updated helper and both [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together.
+**If a USB refresh is deferred**, the saved change applies on the next reconnect. That may be the next boot. TeslaUSB does not disconnect USB automatically when the stability check finishes. This also applies to random chime selection at startup. A batch of Boombox uploads requests one refresh after saving the files in present mode.
+
+**If a USB refresh fails or the dashboard cannot confirm boot stability**, the dashboard shows a warning. Check that Dashcam is recording before driving. A successful file change stays on disk. Check the service journal before repeating the change. A reconnect after the startup deadline can succeed even when the Pi can no longer confirm stability for that boot.
+
+**If a mode switch fails because storage is full**, leave the USB connection in place. Over SSH, check `df -h /var/lib` and `df -i /var/lib` for free space and inodes. Preserve recordings and recovery files. Free space only from known disposable files outside the USB images. Retry the switch when the vehicle is parked and recording can safely pause.
+
+**How to interpret the boot logs.** TeslaUSB needs systemd to start the timer before 45 seconds of uptime. The camera drive must stay connected and writable for 95 seconds. For a scored boot, the USB host must also verify a flushed recording before second 120. Both the stability check and its matching record must finish before 150 seconds for primary success. After ten minutes, a separate fallback can reset the streak without proving primary success. Neither check proves that the vehicle recorded a clip. See [USB startup and recovery](docs/ARCHITECTURE.md#usb-startup-and-recovery) for the timing and storage checks.
+
+A damaged USB revocation record blocks primary credit. The 600-second fallback can still resolve the boot if the damaged record matches the file identified at startup. If TeslaUSB cannot confirm the damaged file is unchanged, it refuses fallback credit. A revocation for this boot or a matching or unreadable runtime poison flag also blocks the fallback. After counting the unresolved attempt, a later boot moves malformed evidence to `/var/lib/teslausb/boot_revoked.damaged.<boot-id>`. An unreadable record must survive a boot unchanged first. If the move fails, check the journal and storage health. Preserve the record for diagnosis.
+
+The boot, timer and USB helpers use Python isolated mode (`-I`). Keep the installed checkout and its parent directories under trusted administration. Isolated mode excludes local imports but still executes the installed script as root.
+
+**If a boot retry cannot cancel the old timer**, TeslaUSB requires a matching failure flag in `/run/teslausb/primary-poisoned` before it changes USB. With the flag, USB can still connect, but neither timer can resolve that boot. If the flag cannot be confirmed, the retry stops. Check the service journal and free space. Leave the flag in place until reboot.
+
+Use the installed [web service](templates/gadget_web.service) for USB refreshes. It runs as root. A non-root web process refuses a refresh before it can cancel the stability timer or disconnect USB. If you already saved a file, the change stays on disk.
+
+Upgrade the helper, both USB scripts and the [boot](templates/present_usb_on_boot.service) and [recovery](templates/teslausb-safe-mode.service) units together. Rerun setup to install the helper permissions for manual use of `present_usb.sh` and `edit_usb.sh`. An old boot unit still calls bare `stable`, which fails closed before 600 seconds.
 
 For a missing gadget or stalled archive, inspect the USB controller, free space, and service logs on the Pi.
 
 ```bash
 ls /sys/class/udc
 df -h
-sudo systemctl status gadget_web.service present_usb_on_boot.service watchdog.service
-sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service -u watchdog.service
+sudo systemctl status gadget_web.service present_usb_on_boot.service
+sudo journalctl -b -u teslausb-safe-mode.service -u gadget_web.service -u present_usb_on_boot.service
 ```
+
+### Check the hardware watchdog
+
+Run these read-only checks from the checkout before setup, after setup and after the next normal reboot. Never open a watchdog device to test it. Opening it can arm the reset timer.
+
+```bash
+sudo python3 -I scripts/hardware_watchdog.py
+sudo systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec
+sudo systemctl show watchdog.service -p UnitFileState -p ActiveState -p Result
+sudo journalctl -b --grep='watchdog|wd_keepalive'
+```
+
+Avoid editing `/etc/watchdog.conf` or changing the watchdog owner during setup. Setup locks the configuration directory against other TeslaUSB migrations. It reserves /etc/.teslausb-watchdog-migration.tmp for interrupted replacements. It leaves editor backups and older temporary files alone.
+
+Setup requires PID 1 to own `/dev/watchdog0` with an observed sysfs timeout of 60 seconds or less. It also checks that PID 1 reports a one-minute runtime watchdog. If this check fails, inspect system.conf and its drop-ins before retrying setup. Setup accepts a shorter hardware timeout, but it still requires the one-minute systemd setting. Setup preserves a shorter operator setting and reports failure. The requested setting alone cannot confirm the effective timeout or reliable watchdog operation. A daemon owner, no owner, or a timeout above 60 seconds fails setup. Setup can stage the systemd drop-in for an available watchdog with no holder, a recognized legacy daemon or an excessive PID 1 timeout. If setup reports that the drop-in is already staged, inspect `systemd-analyze cat-config systemd/system.conf` and `journalctl -b _PID=1 --grep=watchdog` before rebooting again. If `/sys/class/watchdog/watchdog0` is missing, setup cannot enable the device. Check the kernel and boot configuration before retrying. The 95-second USB delay cannot detect a stalled application while systemd keeps feeding the watchdog.
+
+- **Fresh installation.** Setup relies on systemd for the hardware watchdog. To avoid a second device owner, setup leaves the `watchdog` package uninstalled if it is absent. It adds no `max-load-1` or `max-load-5` checks. A stalled application can remain stuck while systemd feeds the watchdog. Archive throttling still limits disk pressure.
+- **Upgrade with systemd in control.** Setup leaves PID 1 in control. For a recognized legacy TeslaUSB configuration only, setup comments out the daemon device and the 60- or 90-second timeout. Setup stops for other device claims, including the old 15-second configuration with memory and repair actions. Review those settings manually before rebooting. Migration keeps the load limits and leaves the service enabled or disabled as it found it. For a recognized migration, setup starts an enabled service if it failed or stopped. It checks the service state and confirms PID 1 still owns the device. On failure inspect `journalctl -b -u watchdog.service` and rerun setup after correcting the cause. Check after reboot that the daemon actually runs the load checks and that only PID 1 holds the device. Look for failed starts, device contention and unexpected resets in the journal. Setup leaves custom monitoring alone and asks you to verify it. If `/etc/watchdog.conf` is missing, check whether the service uses another file. Setup leaves the service unchanged. If verification or a write failed, rerun the read-only checks before rebooting.
+- **The daemon owns the device.** Setup leaves the running daemon alone and exits with status 1. For an enabled daemon with a recognized configuration, setup stages a temporary pre-start check in `watchdog.service.d/teslausb-handoff.conf` before requesting systemd ownership. On reboot the check removes the device claim only if PID 1 owns the hardware with the required timeout and the configuration is unchanged. The daemon can then start with its existing load limits. If the check fails, the daemon still attempts to start with its original configuration. Verify both ownership and load checks before relying on protection. Rerun setup to confirm the transfer and remove the temporary check and its Python helper. New checks record the helper digest so a later installer can recognize the staged version. If setup warns that it cannot remove them, compare both files with the version used to stage the transfer before rebooting. Setup preserves unexpected files and reports failure. Inspect the service journal and check conflicting local overrides if ownership does not change. If `wd_keepalive` holds the device, investigate the daemon failure first.
+- **Ownership is unclear or the device is unavailable.** If the watchdog is active with no visible holder, the Pi may reset unexpectedly. Check PID 1 and `watchdog.service` immediately. Do not assume automatic recovery. If setup wrote the drop-in, reboot and confirm PID 1 holds the device. Never stop a working owner to free the device.
 
 ## Upstream comparison
 

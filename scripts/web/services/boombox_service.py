@@ -36,7 +36,7 @@ from services.samba_service import close_samba_share
 from services.music_service import _fsync_dir, _fsync_path, _sanitize_name
 # Generic USB-rebind helper made public in PR #60. Boombox uses the same
 # Tesla cache invalidation pattern as wraps.
-from services.wrap_service import safe_rebind_usb_gadget
+from services.wrap_service import FileChangeMessage, safe_rebind_usb_gadget
 
 logger = logging.getLogger(__name__)
 
@@ -330,11 +330,12 @@ def resolve_boombox_file_path(filename: str) -> str:
     return file_path
 
 
-def upload_boombox_file(uploaded_file, filename: str) -> Tuple[bool, str]:
+def upload_boombox_file(uploaded_file, filename: str, *, defer_rebind=False) -> Tuple[bool, str]:
     """Validate and persist a boombox file. Mode-aware.
 
     In present mode uses ``quick_edit_part3`` for a short RW window plus a
-    USB rebind so Tesla notices. In edit mode writes directly to the RW
+    USB rebind. Batch uploads defer the rebind and report its result once.
+    In edit mode writes directly to the RW
     mount. Atomic write (temp-in-same-dir + fsync + ``os.replace``) is
     used in both modes so a crash mid-write can never leave a partial
     file that Tesla then tries to play.
@@ -429,13 +430,9 @@ def upload_boombox_file(uploaded_file, filename: str) -> Tuple[bool, str]:
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-        if success:
-            # Tesla caches the USB filesystem; without this the new
-            # sound doesn't appear in the in-car Boombox menu until
-            # the next natural rebind. Failure of the rebind itself
-            # is non-fatal — the file is on disk and the safe_rebind
-            # helper logs a warning for operators.
-            safe_rebind_usb_gadget()
+        if success and not defer_rebind:
+            note = safe_rebind_usb_gadget()
+            msg = FileChangeMessage(msg, note)
         return success, msg
 
     # Edit mode: gadget is unbound, no rebind needed.
@@ -479,7 +476,8 @@ def delete_boombox_file(filename: str) -> Tuple[bool, str]:
 
         success, msg = quick_edit_part3(_quick_callback, timeout=30)
         if success:
-            safe_rebind_usb_gadget()
+            note = safe_rebind_usb_gadget()
+            msg = FileChangeMessage(msg, note)
         return success, msg
 
     rw_mount = os.path.join(MNT_DIR, 'part3')

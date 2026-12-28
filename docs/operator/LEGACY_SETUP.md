@@ -45,7 +45,7 @@ Edit these tracked files locally before setup. Keep passwords out of commits.
 
 **Setup writes to disk and changes the OS.** It creates and formats missing `usb_cam.img` and `usb_lightshow.img` files in the checkout. Each uses FAT32 through 32 GiB and exFAT above that. Setup can mount existing images for writing and move chimes. Changing the sizes does not resize existing images.
 
-Setup can disable the graphical desktop. It changes boot settings, passwordless sudo rules, Samba, networking, and the watchdog. It adds a persistent 1 GiB swap file at `/var/swap/fsck.swap` to `/etc/fstab`. Run the installer with Bash because the checkout lacks its execute bit.
+Setup can disable the graphical desktop. It changes boot settings, passwordless sudo rules, Samba, networking and [legacy watchdog settings](../../readme.md#check-the-hardware-watchdog). It adds a persistent 1 GiB swap file at `/var/swap/fsck.swap` to `/etc/fstab`. Run the installer with Bash because the checkout lacks its execute bit.
 
 ```bash
 cd /home/pi/TeslaUSB

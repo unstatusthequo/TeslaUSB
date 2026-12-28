@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Hardware watchdog
+
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.
+- Upgrades preserve load limits and service enablement. Setup recognizes both 60-second templates and the 90-second template. It preserves custom monitoring and reports conflicting device claims. A temporary check before the first daemon start lets recognized upgrades keep load checks when systemd takes ownership. It checks ownership before migrating a configuration, starts an enabled monitor if needed and checks again. Setup and cleanup avoid automatic package removal so that existing monitoring stays installed.
+- Fresh installations rely on systemd and add no load-triggered reboots. An application can stall while systemd continues feeding the hardware watchdog. Verification on both Bookworm and Trixie remains open.
+
+### USB startup and recovery
+
+- The third consecutive unresolved startup in a rolling ten-minute window enters recovery. On a Pi without a real-time clock, clock rollback can make failures appear closer together.
+- Primary success requires systemd to start the timer before second 45, a writable camera drive for 95 seconds and a matching commit before second 150. Interrupted scheduling or a detected loss of write access invalidates the pending timer. If a primary check fails during publication, TeslaUSB tries to revoke the record even when it cannot remove the marker. The ten-minute fallback can resolve the streak separately.
+- If a boot retry cannot cancel the old timer, it must confirm a failure flag for this boot before changing USB. The flag blocks both primary and fallback success. Shutdown detaches and flushes USB before attempting cancellation. A damaged revocation record blocks primary success. The fallback can tolerate an unchanged damaged record if the runtime flag check passes. See [USB startup and recovery](docs/ARCHITECTURE.md#usb-startup-and-recovery) for timing, interrupted writes and recovery checks.
+- Rerun setup after upgrading to install the helper permissions for manual USB commands. A non-root web process refuses a refresh before it can cancel the timer or disconnect USB.
+- While a startup check is pending, refreshes from second 25 can wait until the next reconnect. This includes random chime selection. Boombox uploads request one refresh per batch. The dashboard distinguishes saved files from failed or deferred USB refreshes. A failed refresh or unconfirmed boot stability triggers a warning to check that Dashcam is recording before driving.
+
 ### Private alerts
 
 - [#24](https://github.com/unstatusthequo/TeslaUSB/issues/24) adds [private alerts](docs/operator/ALERTS.md) for Sentry, incident requests, camera gaps and archive failures. The drive and archive share initial Sentry history. A late mount still allows new archive detections. Alerts survive restarts and respect quiet hours and metered limits.

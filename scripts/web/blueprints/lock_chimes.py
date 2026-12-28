@@ -12,6 +12,7 @@ from config import (GADGET_DIR, LOCK_CHIME_FILENAME, CHIMES_FOLDER, MAX_LOCK_CHI
                     IMG_LIGHTSHOW_PATH)
 from utils import format_file_size, get_base_context
 from services.mode_service import current_mode
+from services.wrap_service import file_change_category
 from services.partition_service import get_mount_path
 from services.partition_mount_service import check_operation_in_progress
 from services.samba_service import close_samba_share, restart_samba_services
@@ -478,7 +479,7 @@ def set_as_chime(filename):
         # Small delay to let filesystem settle after quick_edit remount
         time.sleep(0.2)
 
-        flash(message, "success")
+        flash(message, file_change_category(message))
     else:
         flash(message, "error")
 

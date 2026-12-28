@@ -495,7 +495,10 @@ async function uploadMultipleFiles() {
         return;
     }
 
-    const uploadBtn = document.getElementById('uploadSelectedBtn');
+    sendUpload(validFiles, document.getElementById('uploadSelectedBtn'));
+}
+
+function sendUpload(validFiles, uploadBtn) {
     const clearBtn = document.getElementById('clearSelectedBtn');
     const progressDiv = document.getElementById('wrapUploadProgress');
     const progressBar = document.getElementById('wrapProgressBar');
@@ -535,65 +538,12 @@ async function uploadMultipleFiles() {
         });
 
         // Handle completion
-        xhr.addEventListener('load', function() {
-            if (xhr.status === 200) {
-                try {
-                    const response = JSON.parse(xhr.responseText);
+        const finish = () => showUploadStatus(xhr, progressBar, statusText, uploadBtn, clearBtn, showUploadResults);
+        xhr.addEventListener('load', finish);
+        xhr.addEventListener('error', finish);
 
-                    progressBar.style.width = '100%';
-                    progressBar.textContent = '100%';
-                    progressBar.style.background = '#28a745';
-
-                    if (response.success) {
-                        statusText.textContent = response.summary || 'Upload complete!';
-                        statusText.style.color = '#28a745';
-
-                        // Show detailed results
-                        showUploadResults(response.results);
-
-                        // Clear selections and reload after delay
-                        setTimeout(function() {
-                            selectedFiles = [];
-                            fileValidationResults.clear();
-                            window.location.reload();
-                        }, 2000);
-                    } else {
-                        statusText.textContent = 'Upload completed with errors';
-                        statusText.style.color = '#ffc107';
-                        showUploadResults(response.results);
-
-                        // Re-enable buttons
-                        if (uploadBtn) uploadBtn.disabled = false;
-                        if (clearBtn) clearBtn.disabled = false;
-                    }
-                } catch (e) {
-                    progressBar.style.background = '#dc3545';
-                    statusText.textContent = 'Upload complete! Redirecting...';
-                    statusText.style.color = '#28a745';
-                    setTimeout(function() {
-                        window.location.reload();
-                    }, 1000);
-                }
-            } else {
-                progressBar.style.background = '#dc3545';
-                statusText.textContent = 'Upload failed: ' + xhr.statusText;
-                statusText.style.color = '#dc3545';
-                if (uploadBtn) uploadBtn.disabled = false;
-                if (clearBtn) clearBtn.disabled = false;
-            }
-        });
-
-        // Handle errors
-        xhr.addEventListener('error', function() {
-            progressBar.style.background = '#dc3545';
-            statusText.textContent = 'Upload failed: Network error';
-            statusText.style.color = '#dc3545';
-            if (uploadBtn) uploadBtn.disabled = false;
-            if (clearBtn) clearBtn.disabled = false;
-        });
-
-        // Send request
         xhr.open('POST', '{{ url_for("wraps.upload_multiple_wraps") }}');
+        xhr.responseType = 'json';
         xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
         xhr.send(formData);
 
@@ -650,75 +600,12 @@ function initializeSimpleUpload() {
     form.addEventListener('submit', function(e) {
         e.preventDefault();
 
-        const uploadBtn = document.getElementById('wrapUploadBtn');
-        const progressDiv = document.getElementById('wrapUploadProgress');
-        const progressBar = document.getElementById('wrapProgressBar');
-        const statusText = document.getElementById('wrapUploadStatus');
-
         if (!fileInput.files || fileInput.files.length === 0) {
             alert('Please select a file to upload');
             return;
         }
 
-        const file = fileInput.files[0];
-        const formData = new FormData(form);
-
-        // Disable upload button and show progress
-        uploadBtn.disabled = true;
-        uploadBtn.textContent = '⏳ Uploading...';
-        progressDiv.style.display = 'block';
-
-        // Create AJAX request with progress tracking
-        const xhr = new XMLHttpRequest();
-
-        // Track upload progress
-        xhr.upload.addEventListener('progress', function(e) {
-            if (e.lengthComputable) {
-                const percentComplete = Math.round((e.loaded / e.total) * 100);
-                progressBar.style.width = percentComplete + '%';
-                progressBar.textContent = percentComplete + '%';
-
-                // Format file size display
-                const loadedKB = (e.loaded / 1024).toFixed(1);
-                const totalKB = (e.total / 1024).toFixed(1);
-                statusText.textContent = `Uploading ${file.name}... (${loadedKB} KB / ${totalKB} KB)`;
-            }
-        });
-
-        // Handle completion
-        xhr.addEventListener('load', function() {
-            if (xhr.status === 200 || xhr.status === 302) {
-                progressBar.style.width = '100%';
-                progressBar.textContent = '100%';
-                progressBar.style.background = '#28a745';
-                statusText.textContent = 'Upload complete! Redirecting...';
-                statusText.style.color = '#28a745';
-
-                // Redirect after short delay
-                setTimeout(function() {
-                    window.location.reload();
-                }, 1000);
-            } else {
-                progressBar.style.background = '#dc3545';
-                statusText.textContent = 'Upload failed: ' + xhr.statusText;
-                statusText.style.color = '#dc3545';
-                uploadBtn.disabled = false;
-                uploadBtn.textContent = '📤 Upload';
-            }
-        });
-
-        // Handle errors
-        xhr.addEventListener('error', function() {
-            progressBar.style.background = '#dc3545';
-            statusText.textContent = 'Upload failed: Network error';
-            statusText.style.color = '#dc3545';
-            uploadBtn.disabled = false;
-            uploadBtn.textContent = '📤 Upload';
-        });
-
-        // Send the request
-        xhr.open('POST', form.action);
-        xhr.send(formData);
+        sendUpload([fileInput.files[0]], document.getElementById('wrapUploadBtn'));
     });
 }
 

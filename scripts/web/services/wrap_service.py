@@ -185,34 +185,38 @@ def validate_wrap_file(file_bytes, filename):
     return True, None, (width, height)
 
 
-def safe_rebind_usb_gadget():
-    """Call ``rebind_usb_gadget()`` and swallow any failure.
+REBIND_WARNING = "USB refresh failed. Check that Dashcam is recording."
 
-    A rebind is a courtesy to Tesla's USB cache — the file is already
-    on disk by the time we get here. If unbind/rebind fails (gadget
-    in an odd state, /sys/kernel/config inaccessible, etc.) the user
-    still gets the new wrap on the next reboot or other rebind.
-    Logging the warning is enough; failing the upload would leave
-    the file written but the API saying "failed", which is worse.
 
-    Returns ``None``. Callers don't act on success/failure of the
-    rebind itself — the disk write is the source of truth, and a
-    failed rebind is logged for operators but not surfaced to users.
-    """
-    from services.partition_mount_service import rebind_usb_gadget
+class FileChangeMessage(str):
+    """Keep service messages printable for CLI callers and carry USB status to Flask."""
+
+    def __new__(cls, message, note):
+        text = f"{message} ({note})" if note else message
+        result = super().__new__(cls, text)
+        result.note = note
+        return result
+
+
+def file_change_category(message):
+    if not isinstance(message, FileChangeMessage) or not message.note:
+        return "success"
+    from services.partition_mount_service import RebindNotice
+    return "info" if message.note == RebindNotice.DEFERRED.value else "warning"
+
+
+def safe_rebind_usb_gadget(**kwargs):
+    """Report USB status separately from the file change already on disk."""
+    from services.partition_mount_service import RebindNotice, rebind_usb_gadget
     try:
-        success, msg = rebind_usb_gadget()
-        if not success:
-            logger.warning(
-                f"USB gadget rebind after wrap change failed: {msg}. "
-                "Tesla will pick up the change on next re-enumeration."
-            )
-    except Exception as e:
-        logger.warning(
-            f"USB gadget rebind raised: {e}. "
-            "Tesla will pick up the change on next re-enumeration.",
-            exc_info=True,
-        )
+        success, msg = rebind_usb_gadget(**kwargs)
+    except Exception:
+        logger.exception("USB rebind failed after file change")
+        return REBIND_WARNING
+    if not success:
+        logger.warning("USB rebind failed after file change: %s", msg)
+        return REBIND_WARNING
+    return msg.value if isinstance(msg, RebindNotice) else None
 
 
 def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,
@@ -305,9 +309,9 @@ def upload_wrap_file(uploaded_file, filename, part2_mount_path=None,
                 # without a reboot. Failure here is non-fatal — the
                 # file is already on disk and will be picked up on
                 # the next natural rebind.
-                if not defer_rebind:
-                    safe_rebind_usb_gadget()
-                return True, f"Successfully uploaded {filename} ({dimensions[0]}x{dimensions[1]})", dimensions
+                note = None if defer_rebind else safe_rebind_usb_gadget()
+                message = f"Successfully uploaded {filename} ({dimensions[0]}x{dimensions[1]})"
+                return True, FileChangeMessage(message, note), dimensions
             else:
                 return False, copy_msg, None
 
@@ -413,7 +417,8 @@ def delete_wrap_file(filename, part2_mount_path=None, defer_rebind=False):
         if success and not defer_rebind:
             # Force Tesla to invalidate its USB cache so the deleted
             # wrap disappears from the in-car Background selector.
-            safe_rebind_usb_gadget()
+            note = safe_rebind_usb_gadget()
+            msg = FileChangeMessage(msg, note)
         return success, msg
     else:
         # Normal edit mode operation — gadget is unbound, no rebind needed.
