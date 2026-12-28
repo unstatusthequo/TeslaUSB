@@ -29,10 +29,15 @@ will not be persisted partial-success even when multiple fields are
 posted (we accumulate updates and apply them in one ``update_config_yaml``
 call so a bad field aborts the whole save).
 """
+from datetime import datetime
 import logging
+from pathlib import Path
+import time
 from typing import Any, Dict, List
+from zoneinfo import ZoneInfo, available_timezones
 
-from flask import Blueprint, render_template, request, redirect, url_for, flash
+import yaml
+from flask import abort, Blueprint, render_template, request, redirect, url_for, flash
 
 from utils import get_base_context
 
@@ -263,6 +268,59 @@ def _build_tunables() -> List[Dict[str, Any]]:
     ]
 
 
+def _camera_clock():
+    import config
+    from helpers.config_updater import CONFIG_YAML
+    from helpers.config_yaml import load_config_yaml
+    from services import incident_window, recording_status
+
+    try:
+        active = config.config.get('incident', {}).get('timezone', 'UTC')
+        disk = load_config_yaml(Path(CONFIG_YAML).read_bytes())
+        saved = disk.get('incident', {}).get('timezone', 'UTC')
+    except (OSError, yaml.YAMLError, ValueError, AttributeError):
+        return None
+    zones = sorted(available_timezones())
+    choice = request.args.get('zone', saved)
+    snapshot = recording_status.monitor.snapshot() or {}
+    sample = max((row['last_closed_clip'] for row in snapshot.get('angles', [])
+                  if row['last_closed_clip']), default=None)
+    now = int(time.time())
+    clock = dict(active=active, saved=saved, choice=choice, zones=zones,
+                 sample=sample, now=now, valid=choice in zones)
+    if sample and clock['valid']:
+        try:
+            local = datetime.strptime(sample, '%Y-%m-%d_%H-%M-%S')
+        except ValueError:
+            clock['sample'] = None
+            return clock
+        instants = incident_window.filename_instants(local, ZoneInfo(choice))
+        clock['times'] = [t.isoformat(' ') for t in instants]
+        clock['drift'] = all(abs(now - t.timestamp()) > recording_status.COMPARISON_SECONDS
+                             for t in instants)
+    return clock
+
+
+@settings_advanced_bp.post('/filename-zone')
+def save_filename_zone():
+    from helpers.config_updater import update_config_yaml
+
+    if request.headers.get('Origin', request.host_url[:-1]) != request.host_url[:-1]:
+        abort(403)
+    zone = request.form.get('confirm')
+    if zone not in available_timezones():
+        flash('Choose a listed camera time zone.', 'danger')
+    else:
+        try:
+            update_config_yaml({'incident.timezone': zone})
+        except (OSError, ValueError, TypeError, yaml.YAMLError):
+            logger.exception('Could not save camera time zone')
+            flash('Check the saved camera time zone. The update failed.', 'danger')
+        else:
+            flash(f'Saved {zone}. Restart gadget_web.service for new web requests.', 'success')
+    return redirect(url_for('settings_advanced.index'))
+
+
 @settings_advanced_bp.route('/', methods=['GET'])
 def index():
     """Render the Advanced sub-page with current tunable values."""
@@ -271,6 +329,7 @@ def index():
         'settings_advanced.html',
         page='settings',
         tunables=_build_tunables(),
+        clock=_camera_clock(),
         **ctx,
     )
 
