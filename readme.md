@@ -547,7 +547,7 @@ Run these checks on the Pi after setup:
 
 1. Before connecting the car, open **Settings → Recording Status** and confirm the cameras your vehicle records. Check the Pi clock and **Advanced settings → Camera filename time zone**. Open **First recording check** to see the last local copy and optional cloud verification.
 2. While parked, use a data cable from **USB** on the Zero 2 W to the car’s Dashcam data port. **PWR IN** supplies power only. Check the Dashcam icon. A USB connection alone cannot prove recording.
-3. Wait a few minutes, then select **Refresh checks**. Look for a new timestamp and a closed clip from each expected camera in Recording Status. Play the named clip while parked and select **I played a recent clip**. If the filename changes, check the new clip before confirming.
+3. Wait a few minutes, then select **Refresh checks**. First recording check uses the newest timestamp with a closed clip from every expected camera. It checks each file before offering a filename for playback. Play the named clip while parked and select **I played a recent clip**. If the filename changes, the list refreshes automatically. Play the new clip before confirming.
 4. Find the same recording in the local archive. Check **Cloud** separately if configured. Copy and verification times cover the latest successful item, which may be a different recording. A size check can miss corruption.
 
 Reopen the check to resume without rerunning setup or switching USB mode. Ages reflect the last refresh. The Pi remembers the last playback confirmation, including its filename, even after newer clips arrive.

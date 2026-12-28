@@ -181,7 +181,7 @@
         refresh.disabled = true;
         played.hidden = true;
         message.textContent = 'Checking…';
-        results.replaceChildren();
+        let notice = '';
         try {
             const url = panel.dataset.url;
             if (confirmPlayback) {
@@ -190,13 +190,15 @@
                     body: JSON.stringify({clip})
                 });
                 if (saved.status === 409) {
-                    message.textContent = 'The recent clip changed or is unavailable. Refresh and check the filename before confirming.';
-                    return;
+                    notice = 'The recent clip changed or is unavailable. Check the filename before confirming. ';
+                } else {
+                    if (!saved.ok) throw new Error();
+                    notice = 'Playback saved. ';
                 }
-                if (!saved.ok) throw new Error();
             }
             const response = await fetch(url, {cache: 'no-store'});
             if (!response.ok) throw new Error();
+            const rows = [];
             clip = null;
             for (const stage of await response.json()) {
                 const row = document.createElement('li');
@@ -207,14 +209,15 @@
                     : age < 86400 ? Math.floor(age / 3600) + ' h ago' : Math.floor(age / 86400) + ' days ago';
                 title.textContent = labels[stage.name] + ' · ' + stage.state + ' · ' + when;
                 row.append(title, document.createElement('br'), stage.detail + ' ' + stage.next_step);
-                results.append(row);
-                if (stage.name === 'recent_clip' && stage.state === 'ok') clip = stage.detail;
+                rows.push(row);
+                if (stage.name === 'recent_clip' && stage.state === 'ok') clip = stage.clip;
             }
+            results.replaceChildren(...rows);
             played.hidden = !clip;
-            message.textContent = (confirmPlayback ? 'Playback saved. ' : '') +
+            message.textContent = notice +
                 'Ages shown at refresh. ' + (clip ? 'Confirm only after playing ' + clip + ' while parked.' : '');
         } catch {
-            message.textContent = 'Could not verify the results. Refresh to check saved progress.';
+            message.textContent = notice + 'Could not verify the results. Refresh to check saved progress.';
         } finally {
             refresh.disabled = false;
         }
