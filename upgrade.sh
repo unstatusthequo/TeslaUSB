@@ -12,7 +12,7 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCH="main"
 BACKUP_DIR=""
 POLICY="$INSTALL_DIR/scripts/web/services/network_policy.py"
-if [[ -t 0 ]] && ! python3 "$POLICY"; then
+if [[ -t 0 && -t 1 ]] && ! python3 "$POLICY"; then
   python3 "${POLICY%/*}/trusted_wifi.py"
 fi
 python3 "$POLICY"

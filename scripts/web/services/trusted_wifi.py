@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from uuid import UUID
@@ -29,7 +30,7 @@ def identity(uid):
                               "connection", "show", "uuid", uid)
     if not details:
         raise OSError
-    name, ssid = details.splitlines()
+    name, ssid = details.removesuffix("\n").split("\n")
     if not name or not ssid:
         raise ValueError
     return name, ssid
@@ -42,20 +43,25 @@ def stations():
         raise OSError
     saved = {}
     for line in output.splitlines():
-        uid, kind, timestamp, priority = line.split(":")
-        if kind not in ("wifi", "802-11-wireless") or str(UUID(uid)) != uid:
+        try:
+            uid, kind, timestamp, priority = line.split(":")
+            if kind not in ("wifi", "802-11-wireless") or str(UUID(uid)) != uid:
+                continue
+            if not policy.secure_station(uid):
+                continue
+            name, ssid = identity(uid)
+            last = "never"
+            if timestamp not in ("", "--", "0"):
+                last = datetime.fromtimestamp(int(timestamp)).strftime("%Y-%m-%d %H:%M")
+            saved[uid] = Station(name, ssid, int(priority), last)
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
             continue
-        if not policy.secure_station(uid):
-            continue
-        name, ssid = identity(uid)
-        last = "never"
-        if timestamp not in ("", "--", "0"):
-            last = datetime.fromtimestamp(int(timestamp)).strftime("%Y-%m-%d %H:%M")
-        saved[uid] = Station(name, ssid, int(priority), last)
     return saved
 
 
 def read_policy():
+    if policy.POLICY.is_symlink():
+        raise ValueError
     try:
         return list(policy.profiles(strict=True).values())
     except FileNotFoundError:
@@ -78,7 +84,7 @@ def carry_usage(source, target):
                 raise ValueError
             spent = max(spent, value)
         if spent:
-            db.execute("INSERT OR REPLACE INTO usage VALUES (?, ?)", (target, spent))
+            db.execute("INSERT OR REPLACE INTO usage (uuid, spent) VALUES (?, ?)", (target, spent))
 
 
 def save(old, new, check, transfer):
@@ -87,16 +93,16 @@ def save(old, new, check, transfer):
     if not directory.exists():
         directory.mkdir(mode=0o755)
         directory.chmod(0o755)
-    info = directory.lstat()
-    if info.st_uid != os.geteuid() or info.st_mode & 0o022 or directory.is_symlink():
-        raise OSError
     entries = [dict(uuid=link.uuid, metered=link.kind == "metered",
                     **({"upload_bytes": link.budget} if link.budget else {})) for link in new]
     with ExitStack() as stack:
-        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
+        info = os.fstat(folder)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise OSError
         fcntl.flock(folder, fcntl.LOCK_EX)
-        if path.is_symlink() or read_policy() != old:
+        if read_policy() != old:
             raise ValueError
         with tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False) as tmp:
             staged = directory / tmp.name
@@ -106,33 +112,14 @@ def save(old, new, check, transfer):
             tmp.flush()
             os.fchmod(tmp.fileno(), 0o644)
             os.fsync(tmp.fileno())
-        previous = path.exists()
-        backup = staged.with_suffix(".previous")
-        if previous:
-            os.link(path, backup)
-        try:
+        if list(policy.profiles(staged, strict=True).values()) != new:
+            raise ValueError
+        check()
+        if transfer:
+            carry_usage(*transfer)
             check()
-            if transfer:
-                carry_usage(*transfer)
-                check()
-            os.replace(staged, path)
-        except BaseException:
-            if previous:
-                backup.unlink()
-            raise
-        try:
-            os.fsync(folder)
-            if list(policy.profiles(strict=True).values()) != new:
-                raise ValueError
-            if previous:
-                backup.unlink()
-        except BaseException:
-            if previous:
-                os.replace(backup, path)
-            else:
-                path.unlink()
-            os.fsync(folder)
-            raise
+        os.replace(staged, path)
+        os.fsync(folder)
 
 
 def number(prompt, maximum, default=None):
@@ -184,7 +171,8 @@ def edit():
         uid = list(saved)[number("Saved profile number: ", len(saved)) - 1]
         existing = next((link for link in old if link.uuid == uid), None)
         matches = [link for link in old if link.uuid in saved and saved[link.uuid].ssid == saved[uid].ssid]
-        if not existing and uid == active and matches:
+        if (not existing and uid == active and matches
+                and yes("Same Wi-Fi name. Replace an existing entry instead of adding a new one?")):
             show("Same Wi-Fi name. Confirm the old profile before replacing it.", matches, labels)
             source = matches[number("Old profile number in this list: ", len(matches)) - 1]
             if not yes("Transfer trust, limit and spent usage to the connected secured profile?"):
@@ -196,12 +184,18 @@ def edit():
             if existing:
                 position = old.index(existing) + 1
                 new.remove(existing)
-            kind = input("Choose home (unmetered) or metered: ").strip().lower()
+            default_kind = existing.kind if existing else ""
+            hint = f" [{default_kind}]" if existing else ""
+            kind = input(f"Choose home (unmetered) or metered{hint}: ").strip().lower() or default_kind
+            if kind == "unmetered":
+                kind = "home"
             if kind not in ("home", "metered"):
                 raise ValueError
             budget = 0
             if kind == "metered":
-                budget = int(input("Total upload bytes [0 disables uploads]: ").strip() or "0")
+                default_budget = existing.budget if existing else 0
+                budget = int(input(f"Total upload bytes (0 disables uploads) [{default_budget}]: ").strip()
+                             or default_budget)
                 if not 0 <= budget < 2**63:
                     raise ValueError
                 if budget and not yes(f"Approve metered uploads up to {budget} bytes total?"):
@@ -228,12 +222,12 @@ def edit():
 
 
 def main():
-    if os.geteuid() or not sys.stdin.isatty():
+    if os.geteuid() or not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("Run with sudo from an interactive terminal.")
     try:
         edit()
     except (EOFError, KeyboardInterrupt, OSError, ValueError, KeyError, OverflowError,
-            RecursionError, sqlite3.Error):
+            RecursionError, sqlite3.Error, subprocess.SubprocessError):
         sys.exit("Could not save. Check your selection, connection, network policy and storage.")
 
 

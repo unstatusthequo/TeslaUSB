@@ -29,9 +29,11 @@ class Link:
     budget: int = 0
 
 
-def profiles(*, strict=False):
+def profiles(path=None, *, strict=False):
+    if path is None:
+        path = POLICY
     try:
-        entries = json.loads(POLICY.read_text())
+        entries = json.loads(path.read_text())
         if not isinstance(entries, list):
             raise ValueError("Invalid network policy")
         result = {}
@@ -329,22 +331,22 @@ def download(cmd):
 
 
 def pause_message():
-    link = current()
-    if link.kind == "offline":
-        reason = "Offline. Connect wlan0 to secured home Wi-Fi."
-    elif link.kind == "restricted":
-        reason = "Restricted. Check for an unknown network, insecure profile or another default route."
-    elif link.kind == "metered":
-        try:
+    try:
+        link = current()
+        if link.kind == "offline":
+            reason = "Offline. Connect wlan0 to secured home Wi-Fi."
+        elif link.kind == "restricted":
+            reason = "Restricted. Check for an unknown network, insecure profile or another default route."
+        elif link.kind == "metered":
             if not link.budget:
                 reason = "Metered uploads have no approval."
-            elif not _remaining(link):
+            elif _remaining(link) <= 0:
                 reason = "Metered upload budget spent. Increase the total to resume uploads."
             else:
                 reason = "Metered approval covers queued uploads only."
-        except Paused:
-            reason = "Check metered upload accounting."
-    else:
+        else:
+            reason = "Transfer interrupted."
+    except (Paused, OSError, subprocess.SubprocessError, sqlite3.Error):
         reason = "Transfer interrupted."
     return (f"Transfer paused. {reason} Run sudo python3 scripts/web/services/trusted_wifi.py "
             "from the checkout to review trust and limits. Retry downloads on trusted unmetered Wi-Fi.")

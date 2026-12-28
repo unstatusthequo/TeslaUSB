@@ -38,7 +38,7 @@ early_memory_optimization() {
   echo "  Memory optimization complete"
 }
 
-if [[ -t 0 ]] && ! python3 "$POLICY"; then
+if [[ -t 0 && -t 1 ]] && ! python3 "$POLICY"; then
   python3 "${POLICY%/*}/trusted_wifi.py"
 fi
 python3 "$POLICY"
