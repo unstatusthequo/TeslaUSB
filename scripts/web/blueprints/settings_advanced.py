@@ -7,7 +7,7 @@ the bottom of the main Settings page (NOT a top-level nav item).
 
 All writes go through ``helpers.config_updater.update_config_yaml`` (the
 same atomic temp+fsync+rename writer the other settings forms use). A
-restart of ``gadget_web.service`` is still required for the new values
+restart of ``gadget_web.service`` is still required for numeric tunables
 to take effect — that is communicated by the flash message.
 
 Each tunable has:
@@ -269,15 +269,16 @@ def _build_tunables() -> List[Dict[str, Any]]:
 
 
 def _camera_clock():
-    import config
     from helpers.config_updater import CONFIG_YAML
     from helpers.config_yaml import load_config_yaml
     from services import incident_window, recording_status
 
     try:
-        active = config.config.get('incident', {}).get('timezone', 'UTC')
         disk = load_config_yaml(Path(CONFIG_YAML).read_bytes())
-        saved = disk.get('incident', {}).get('timezone', 'UTC')
+        incident = disk.get('incident')
+        saved = incident.get('timezone') if incident is not None else None
+        if saved is None:
+            saved = 'UTC'
     except (OSError, yaml.YAMLError, ValueError, AttributeError):
         return None
     zones = sorted(available_timezones())
@@ -286,7 +287,7 @@ def _camera_clock():
     sample = max((row['last_closed_clip'] for row in snapshot.get('angles', [])
                   if row['last_closed_clip']), default=None)
     now = int(time.time())
-    clock = dict(active=active, saved=saved, choice=choice, zones=zones,
+    clock = dict(saved=saved, choice=choice, zones=zones,
                  sample=sample, now=now, valid=choice in zones)
     if sample and clock['valid']:
         try:
@@ -303,6 +304,7 @@ def _camera_clock():
 
 @settings_advanced_bp.post('/filename-zone')
 def save_filename_zone():
+    import config
     from helpers.config_updater import update_config_yaml
 
     if request.headers.get('Origin', request.host_url[:-1]) != request.host_url[:-1]:
@@ -311,13 +313,19 @@ def save_filename_zone():
     if zone not in available_timezones():
         flash('Choose a listed camera time zone.', 'danger')
     else:
+        def zone_patch(cfg):
+            if cfg.get('incident') is None:
+                return {'incident': {'timezone': zone}}
+            return {'incident.timezone': zone}
+
         try:
-            update_config_yaml({'incident.timezone': zone})
+            update_config_yaml(zone_patch)
         except (OSError, ValueError, TypeError, yaml.YAMLError):
             logger.exception('Could not save camera time zone')
             flash('Check the saved camera time zone. The update failed.', 'danger')
         else:
-            flash(f'Saved {zone}. Restart gadget_web.service for new web requests.', 'success')
+            config.config['incident'] = {**(config.config.get('incident') or {}), 'timezone': zone}
+            flash(f'Saved {zone}. New incident requests use it immediately.', 'success')
     return redirect(url_for('settings_advanced.index'))
 
 

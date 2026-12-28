@@ -278,7 +278,7 @@ For details, open `http://<pi-ip>/api/system/health`. The `session` object gives
 
 Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately.
 
-In **Settings → Advanced settings → Camera filename time zone**, preview the zone the camera uses (default `UTC`). Compare the last closed clip with a known recording time and check the Pi clock. The browser suggests a zone offline. Travel never updates it. Confirm the zone to save `incident.timezone`. Restart `gadget_web.service` for new web requests. The next CLI invocation reads the saved setting immediately. Existing requests keep their original zone and UTC window.
+In **Settings → Advanced settings → Camera filename time zone**, preview the zone the camera uses (default `UTC`). Compare the last closed clip with a known recording time and check the Pi clock. The browser suggests a zone offline. Travel never updates it. Confirm the zone to save `incident.timezone`. New web and CLI requests use the confirmed zone immediately. Existing requests keep their original zone and UTC window.
 
 During a repeated hour, either UTC offset can match the same filename. Check the saved clips against the incident. A skipped local time cannot match a clip.
 

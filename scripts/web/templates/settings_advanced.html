@@ -59,9 +59,8 @@
     <section id="camera-clock">
         <h3>Camera filename time zone</h3>
         {% if clock %}
-        <p>Saved zone: <strong>{{ clock.saved }}</strong>. Web requests currently use {{ clock.active }}.
-           Restart gadget_web.service to apply changes to new web requests.
-           The next CLI request uses the saved zone. Existing requests keep their zone.</p>
+        <p>Saved zone: <strong>{{ clock.saved }}</strong>. New web and CLI requests use the confirmed zone immediately.
+           Existing requests keep their zone.</p>
         <p id="zone-suggestion"></p>
         <form method="get" action="#camera-clock">
             <label for="zone">Zone used by the camera</label>
@@ -83,7 +82,8 @@
         <p role="alert">This time does not exist in this zone. Check the spring clock change and camera settings.</p>
         {% elif clock.times|length == 2 %}
         <p role="alert">Repeated local hour. Either time could match. Check which clips were saved.</p>
-        {% elif clock.drift %}
+        {% endif %}
+        {% if clock.times and clock.drift %}
         <p role="alert">The sample differs from the Pi clock by over five minutes. It may be old. Check the zone and both clocks.</p>
         {% endif %}
         {% endif %}

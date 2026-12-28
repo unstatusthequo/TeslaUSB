@@ -6,7 +6,7 @@
 
 ### Incident preservation
 
-- Preview and confirm the camera filename time zone offline in Advanced settings. Incident requests warn when the clock repeats an hour. [#110](https://github.com/unstatusthequo/TeslaUSB/issues/110)
+- Preview and confirm the camera filename time zone offline in Advanced settings. New requests use it immediately. Incident requests warn when the clock repeats an hour. [#110](https://github.com/unstatusthequo/TeslaUSB/issues/110)
 
 ### Hardware watchdog
 

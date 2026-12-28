@@ -43,10 +43,15 @@ def test_confirm_then_restart(settings, monkeypatch):
         assert client.post(SAVE, data={'confirm': bad}).status_code == 302
     assert client.post(SAVE, data={'confirm': 'UTC'}, headers={'Origin': 'https://example.org'}).status_code == 403
     assert path.read_bytes() == original
-    assert client.post(SAVE, data={'confirm': 'America/New_York'}).status_code == 302
-    assert 'Confirm America/New_York' in client.get(PAGE).text
     old = incident_window.preserve()
     assert old['zone'] == 'Asia/Kathmandu'
+    assert client.post(SAVE, data={'confirm': 'America/New_York'}).status_code == 302
+    monkeypatch.setattr(incident_window, 'authorized', lambda token: token == 'synthetic')
+    response = client.post('/api/incident', headers={'Authorization': 'Bearer synthetic'})
+    assert response.status_code == 202
+    assert response.json['zone'] == 'America/New_York'
+    assert incident_window.lookup(old['id']) == old
+    assert 'Confirm America/New_York' in client.get(PAGE).text
     wrapper = path.parent / 'scripts' / 'web' / 'config.py'
     wrapper.parent.mkdir(parents=True)
     shutil.copyfile(config.__file__, wrapper)
@@ -56,6 +61,19 @@ def test_confirm_then_restart(settings, monkeypatch):
     new = incident_window.preserve()
     assert new['zone'] == 'America/New_York' and new['id'] != old['id']
     assert incident_window.lookup(old['id']) == old
+
+
+@pytest.mark.parametrize('incident', [None, {'timezone': None}])
+def test_null_zone_defaults_to_utc(settings, incident):
+    client, path = settings
+    config.config['incident'] = incident
+    path.write_text(yaml.safe_dump(config.config))
+    page = client.get(PAGE).text
+    assert 'Saved zone: <strong>UTC</strong>' in page
+    assert 'Confirm UTC' in page
+    client.post(SAVE, data={'confirm': 'America/New_York'})
+    assert yaml.safe_load(path.read_bytes())['incident']['timezone'] == 'America/New_York'
+    assert incident_window.preserve()['zone'] == 'America/New_York'
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='Browser suggestion requires Node.js')
@@ -90,6 +108,7 @@ def test_preview(settings, monkeypatch):
     assert 'sample differs' in client.get(PAGE + '?zone=UTC').text
     repeated = client.get(PAGE + '?zone=America/New_York').text
     assert 'Repeated local hour' in repeated and '-04:00' in repeated and '-05:00' in repeated
+    assert 'sample differs' in repeated
     row['last_closed_clip'] = '2025-03-09_02-30-00'
     assert 'does not exist' in client.get(PAGE + '?zone=America/New_York').text
 
