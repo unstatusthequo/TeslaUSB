@@ -1,7 +1,8 @@
 """Blueprint for API endpoints."""
 
+import json
 import os
-from flask import Blueprint, jsonify
+from flask import Blueprint, Response, jsonify
 
 from services.partition_mount_service import check_operation_in_progress
 from services.partition_service import get_mount_path
@@ -27,6 +28,22 @@ def storage_health():
     from services.storage_health import snapshot
 
     response = jsonify(snapshot())
+    response.cache_control.no_store = True
+    return response
+
+
+@api_bp.get("/storage/troubleshooting")
+def troubleshooting():
+    from services.troubleshooting import snapshot
+
+    report = snapshot()
+    # Match the browser's indented preview so the saved file also fits.
+    payload = json.dumps(report, indent=2).encode('utf-8')
+    if report is None or len(payload) > 4096:
+        response = jsonify(None)
+        response.status_code = 503
+    else:
+        response = Response(payload, mimetype='application/json')
     response.cache_control.no_store = True
     return response
 

@@ -135,6 +135,7 @@ class RecordingMonitor:
     def __init__(self):
         self.lock = threading.Lock()
         self.attempt = None
+        self.source_checked = None
         self.observed = None
         self.observed_at = None
         count = config.config['web'].get('recording_cameras')
@@ -194,11 +195,16 @@ class RecordingMonitor:
         self.observed = started
         return state
 
-    def cached_health(self):
+    def cached_health(self, *, include_source_issue=False):
         if not self.lock.acquire(blocking=False):
             return None
         try:
-            if self.observed is None or self.state in ('sleeping', 'inaccessible'):
+            if self.state in ('sleeping', 'inaccessible'):
+                if (include_source_issue and self.source_checked is not None
+                        and time.monotonic() - self.source_checked <= STALE_SECONDS):
+                    return dict(state=self.state, age_seconds=None, gaps=None)
+                return None
+            if self.observed is None:
                 return None
             age = int(time.monotonic() - self.observed)
             if age > STALE_SECONDS:
@@ -226,6 +232,7 @@ class RecordingMonitor:
                     self.state = self._observe(mount, now)
             except OSError:
                 self.state = 'inaccessible'
+            self.source_checked = now
             age = None if self.observed is None else int(time.monotonic() - self.observed)
             rows = self.rows
             if self.state in ('sleeping', 'inaccessible'):

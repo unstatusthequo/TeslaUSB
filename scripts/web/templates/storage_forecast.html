@@ -108,3 +108,49 @@
     panel.addEventListener('toggle', () => { if (panel.open) update(); });
 })();
 </script>
+
+<details class="settings-section" id="troubleshooting" data-url="{{ url_for('api.troubleshooting') }}">
+    <summary>Troubleshooting report</summary>
+    <div class="section-content">
+        <p>Preview the installed revision, service and USB state, clock sync, camera gaps,
+           storage alerts and backup progress. Nothing is uploaded. Null means unavailable.</p>
+        <button type="button" class="btn btn-secondary">Preview report</button>
+        <pre role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+        <a class="btn btn-ghost" hidden download="teslausb-troubleshooting.json">Save report</a>
+    </div>
+</details>
+<style>
+    #troubleshooting a[hidden] { display:none; }
+</style>
+<script>
+(() => {
+    const panel = document.getElementById('troubleshooting');
+    const button = panel.querySelector('button');
+    const preview = panel.querySelector('pre');
+    const save = panel.querySelector('a');
+    button.addEventListener('click', async () => {
+        button.disabled = true;
+        save.hidden = true;
+        if (save.href) URL.revokeObjectURL(save.href);
+        save.removeAttribute('href');
+        preview.textContent = 'Collecting report…';
+        const request = new AbortController();
+        const timeout = setTimeout(() => request.abort(), 6000);
+        try {
+            const response = await fetch(panel.dataset.url, {cache:'no-store', signal:request.signal});
+            if (!response.ok) throw new Error();
+            const text = JSON.stringify(await response.json(), null, 2);
+            const file = new Blob([text], {type:'application/json'});
+            if (file.size > 4096) throw new Error();
+            preview.textContent = text;
+            save.href = URL.createObjectURL(file);
+            save.hidden = false;
+        } catch {
+            preview.textContent = 'Report unavailable. Try Preview report again.';
+        } finally {
+            clearTimeout(timeout);
+            button.disabled = false;
+        }
+    });
+})();
+</script>
