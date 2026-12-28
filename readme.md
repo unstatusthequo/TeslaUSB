@@ -509,9 +509,9 @@ sudo bash ./setup_usb.sh
 ```
 
 1. Check the account, free space and swap report. If prompted, choose your saved home Wi-Fi and mark it unmetered. [Wi-Fi approval](docs/operator/HOTSPOT.md) saves separately. Setup can install missing YAML tools before the next questions.
-2. Choose a private file sharing password of at least eight characters. If you want fallback Wi-Fi, choose a name and a private password for it. Decide whether to add Music.
-3. Review the changes. Setup configures Samba, networking, startup services, sudo rules, swap and the [hardware watchdog](#check-the-hardware-watchdog). It can disable the desktop and mount existing drives for writing. Type `yes` to continue.
-4. For missing drives, review the suggested sizes. The defaults leave 5 GiB for the OS and 50 GiB for RecentClips. Sparse images grow as you use them. Check the remaining space before you accept. Press Ctrl+C at a prompt or decline either confirmation to leave settings and images alone.
+2. Choose a private file sharing password of at least eight characters. If you want fallback Wi-Fi, choose a name and a private password of 8–63 printable ASCII characters. Decide whether to add Music.
+3. Review the changes. Setup configures Samba, networking, startup services, sudo rules, swap and the [hardware watchdog](#check-the-hardware-watchdog). It can disable the desktop and mount existing drives for writing. Type `yes` to save changed settings. Setup keeps the prior version in `config.yaml.previous`.
+4. For missing drives, review the suggested sizes. The defaults leave 5 GiB for the OS and 50 GiB for RecentClips. Sparse images grow as you use them. Check the remaining space before you accept. Each new drive needs at least 512 MiB. Declining the sizes stops installation and keeps your confirmed settings and existing images.
 
 To resume, rerun the command from the same checkout. Enter keeps current answers when valid. The guide keeps existing images and skips sizing when all selected drives exist. Protect `config.yaml` and `config.yaml.previous`. They can contain passwords. Never stage or commit local settings.
 

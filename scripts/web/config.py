@@ -37,9 +37,9 @@ TARGET_USER = config['installation']['target_user']
 MNT_DIR = config['installation']['mount_dir']
 
 # Disk Images
-IMG_CAM_NAME = config['disk_images']['cam_name']
-IMG_LIGHTSHOW_NAME = config['disk_images']['lightshow_name']
-IMG_MUSIC_NAME = config['disk_images'].get('music_name', 'usb_music.img')
+IMG_CAM_NAME = config['disk_images'].get('cam_name') or 'usb_cam.img'
+IMG_LIGHTSHOW_NAME = config['disk_images'].get('lightshow_name') or 'usb_lightshow.img'
+IMG_MUSIC_NAME = config['disk_images'].get('music_name') or 'usb_music.img'
 MUSIC_ENABLED = bool(config['disk_images'].get('music_enabled', False))
 MUSIC_FS = config['disk_images'].get('music_fs', 'fat32')
 MUSIC_LABEL = config['disk_images'].get('music_label', 'Music')

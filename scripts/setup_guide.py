@@ -1,9 +1,10 @@
-"""Interactive setup. Keep answers in memory until sizing also succeeds."""
+"""Interactive setup. Save changed answers only after explicit confirmation."""
 import getpass
 import os
 from pathlib import Path
 import platform
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,52 @@ import warnings
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/web"))
 GIB = 1024 ** 3
+DRIVES = (("cam", "TeslaCam", "usb_cam.img"),
+          ("lightshow", "Lightshow", "usb_lightshow.img"),
+          ("music", "Music", "usb_music.img"))
+
+
+def existing_images(directory, images):
+    existing = {}
+    for key, label, default in DRIVES:
+        name = images.get(key + "_name") or default
+        path = directory / name.lstrip("/")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            sys.exit(f"Check the {label} image path. Setup needs a regular file or an unused name.")
+        if path.is_file():
+            existing[key] = path.stat()
+    return existing
+
+
+def size_mib(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,9}[GgMm]", value):
+        sys.exit("Check reserve sizes in config.yaml. Use whole sizes like 512M or 5G.")
+    return int(value[:-1]) * (1024 if value[-1].lower() == "g" else 1)
+
+
+def check_space(directory, config):
+    images = config.get("disk_images") or {}
+    setup = config.get("setup") or {}
+    existing = existing_images(directory, images)
+    while not directory.exists():
+        directory = directory.parent
+    free = shutil.disk_usage(directory).free
+    print(f"{free / GIB:.1f} GiB free under {directory}.")
+    if free < GIB:
+        sys.exit("Free at least 1 GiB for setup or use a larger card. Drives need additional space.")
+    missing = [key for key, _, _ in DRIVES if key not in existing
+               and (key != "music" or images.get("music_enabled") is not False)]
+    if not missing:
+        return
+    growth = sum(max(0, st.st_size - st.st_blocks * 512) for st in existing.values())
+    reserve = size_mib(setup.get("reserve_size") or "5G")
+    if not reserve:
+        sys.exit("Set a positive setup.reserve_size in config.yaml.")
+    archive = size_mib(setup.get("archive_reserve_size") or "50G")
+    required = reserve + archive + 512 * len(missing)
+    if free - growth < required * 1024**2:
+        sys.exit(f"Need {required} MiB after image growth for OS, archive and at least 512 MiB "
+                 "per missing drive. Free space, use a larger card or lower setup.archive_reserve_size.")
 
 
 def preflight():
@@ -24,10 +71,17 @@ def preflight():
         account = None
     if os.geteuid() or not account or not account.pw_uid:
         sys.exit("Sign in as a regular user and run sudo bash ./setup_usb.sh.")
-    free = shutil.disk_usage(ROOT).free
-    print(f"{free / GIB:.1f} GiB free under {ROOT}. File sharing account {account.pw_name}.")
-    if free < GIB:
-        sys.exit("Free at least 1 GiB for setup or use a larger card. Drives need additional space.")
+    print(f"File sharing account {account.pw_name}.")
+    # config.sh uses the checkout directory, ignoring installation.gadget_dir.
+    existing_images(ROOT, {})
+    try:
+        from helpers.config_yaml import load_config_yaml
+    except ModuleNotFoundError:
+        # Before the YAML bootstrap only the shipped defaults are available.
+        config = {}
+    else:
+        config = load_config_yaml((ROOT / "config.yaml").read_bytes())
+    check_space(ROOT, config)
     swap = Path("/var/swap")
     old = Path("/var/swap.old")
     for path in (swap, old, swap / "fsck.swap", Path("/swapfile")):
@@ -56,10 +110,10 @@ def password(label, current, shipped, maximum=None):
     def valid(value):
         return (isinstance(value, str) and value.isprintable() and value.strip()
                 and value != shipped and len(value) >= 8
-                and (maximum is None or len(value.encode()) <= maximum))
+                and (maximum is None or (value.isascii() and len(value) <= maximum)))
 
     hint = "Enter keeps current" if valid(current) else "new password required"
-    length = "8–63 bytes" if maximum else "at least 8 characters"
+    length = "8–63 printable ASCII characters" if maximum else "at least 8 characters"
     while True:
         value = getpass.getpass(f"{label} ({length}, {hint}): ")
         if not value and valid(current):
@@ -76,10 +130,26 @@ def changed_settings(config, answers):
     """Return just the dotted settings whose answers differ from the defaults."""
     changes = {}
     for key, value in answers.items():
-        section, field = key.split(".")
-        if config[section].get(field) != value:
+        current = config
+        for part in key.split("."):
+            current = current.get(part) if isinstance(current, dict) else None
+        if type(current) is not type(value) or current != value:
             changes[key] = value
     return changes
+
+
+def save_changed_settings(config, answers):
+    """Save only reviewed changes under the existing settings lock."""
+    changes = changed_settings(config, answers)
+    if changes:
+        from helpers.config_updater import update_config_yaml
+
+        def patch(latest):
+            if latest != config:
+                sys.exit("Settings changed during setup. Rerun to review the new defaults.")
+            return changes
+
+        update_config_yaml(patch)
 
 
 def guide():
@@ -90,28 +160,25 @@ def guide():
     print(f"Trusted home Wi-Fi on wlan0: {trusted_wifi.identity(link.uuid)[1]!r}")
     config = load_config_yaml((ROOT / "config.yaml").read_bytes())
     images = config["disk_images"]
-    existing = set()
-    for key, label in (("cam", "TeslaCam"), ("lightshow", "Lightshow"), ("music", "Music")):
-        path = ROOT / images.get(key + "_name", "usb_music.img")
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            sys.exit(f"Check the {label} image path. Setup needs a regular file or an unused name.")
-        if path.is_file():
+    existing = existing_images(ROOT, images)
+    for key, label, _ in DRIVES:
+        if key in existing:
             print(f"Keeping existing {label} image.")
-            existing.add(key)
 
     ap = config["offline_ap"]
     answers = {
-        "network.samba_password": password("File sharing password", config["network"]["samba_password"], "tesla"),
+        "network.samba_password": password("File sharing password", config["network"].get("samba_password"), "tesla"),
         "offline_ap.enabled": choice("Offer fallback Wi-Fi when away from home?", ap["enabled"]),
     }
     if answers["offline_ap.enabled"]:
+        default = str(ap.get("ssid") or "").strip()
         while True:
-            name = input(f"Fallback Wi-Fi name [{ap['ssid']!r}]: ").strip() or ap["ssid"]
+            name = input(f"Fallback Wi-Fi name [{default!r}]: ").strip() or default
             if name.isprintable() and 1 <= len(name.encode()) <= 32:
                 break
             print("Use a Wi-Fi name of 1–32 printable bytes.")
         answers["offline_ap.ssid"] = name
-        answers["offline_ap.passphrase"] = password("Fallback Wi-Fi password", ap["passphrase"],
+        answers["offline_ap.passphrase"] = password("Fallback Wi-Fi password", ap.get("passphrase"),
                                                     "teslausb1234", 63)
     music = images.get("music_enabled", True)
     if "music" not in existing:
@@ -129,18 +196,7 @@ def guide():
     if input("Continue with setup? Type yes to proceed: ").strip().lower() != "yes":
         sys.exit("Cancelled. No settings saved.")
 
-    # The parent shell receives only the numeric disk plan on fd 3.
-    subprocess.run(["bash", str(ROOT / "setup_usb.sh"), "--guided-sizes", str(music).lower()],
-                   pass_fds=(3,), check=True)
-    if changes:
-        from helpers.config_updater import update_config_yaml
-
-        def patch(latest):
-            if latest != config:
-                sys.exit("Settings changed during setup. Rerun to review the new defaults.")
-            return changes
-
-        update_config_yaml(patch)
+    save_changed_settings(config, answers)
 
 
 def main():
