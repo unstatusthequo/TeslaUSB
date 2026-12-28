@@ -1,0 +1,15 @@
+[Unit]
+Description=Switch TeslaUSB to %i mode
+Requires=teslausb-session.service
+After=teslausb-session.service
+
+# The switch has its own cgroup so that a dashboard crash, restart or memory
+# limit cannot stop it halfway. Instances: present and edit. Each run's log is in
+# journalctl -u teslausb-mode@<instance>.
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=__GADGET_DIR__
+ExecStart=/bin/bash __GADGET_DIR__/scripts/%i_usb.sh
+TimeoutStartSec=180
+OOMScoreAdjust=-500

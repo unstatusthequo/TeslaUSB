@@ -69,6 +69,7 @@ log_timing "Script start"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
 lock_usb_mode
+mode_record_start edit
 
 MUSIC_ENABLED_LC="$(printf '%s' "${MUSIC_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')"
 MUSIC_ENABLED_BOOL=0
@@ -138,6 +139,7 @@ safe_unmount_dir() {
   done
 
   # If still mounted, this is an error - don't continue
+  mode_record_holders "$target"
   echo "  ERROR: Cannot unmount $target after 3 attempts" >&2
   echo "  This mount must be cleared before edit mode can work" >&2
   return 1
@@ -146,6 +148,7 @@ safe_unmount_dir() {
 # Remove gadget if active (with force to prevent hanging)
 # First check for configfs gadget
 CONFIGFS_GADGET="/sys/kernel/config/usb_gadget/teslausb"
+mode_record_step unbind
 if [ -d "$CONFIGFS_GADGET" ]; then
   echo "Removing configfs USB gadget..."
   # Sync all pending writes first
@@ -162,6 +165,11 @@ if [ -d "$CONFIGFS_GADGET" ]; then
     echo "" | sudo tee "$CONFIGFS_GADGET/UDC" > /dev/null 2>&1 || true
     # Brief settle time (reduced from 2s - unbind is synchronous)
     sleep 0.5
+    # Never mount for writing while the car can still write.
+    if [ -n "$(cat "$CONFIGFS_GADGET/UDC" 2>/dev/null)" ]; then
+      echo "  ERROR: USB is still connected to the car. Not mounting the drives." >&2
+      exit 1
+    fi
   fi
 
   # Clear LUN backing files BEFORE removing functions
@@ -202,6 +210,7 @@ if [ -d "$CONFIGFS_GADGET" ]; then
   sleep 0.5
 
   # NOW unmount read-only mounts after gadget is fully disconnected
+  mode_record_step unmount
   echo "Unmounting read-only mounts from present mode..."
   RO_MNT_DIR="/mnt/gadget"
   RO_UNMOUNT_TARGETS=("$RO_MNT_DIR/part1-ro" "$RO_MNT_DIR/part2-ro")
@@ -263,15 +272,20 @@ elif lsmod | grep -q '^g_mass_storage'; then
     echo "  USB gadget module removed successfully"
   else
     echo "  WARNING: Module removal timed out or failed. Forcing..."
-    # Kill any processes holding the module
-    sudo lsof 2>/dev/null | grep g_mass_storage | awk '{print $2}' | xargs -r sudo kill -9 2>/dev/null || true
     # Try one more time
     sudo rmmod -f g_mass_storage 2>/dev/null || true
   fi
   sleep 1
+  # While the module is loaded the car can still write. Not grep -q: with
+  # pipefail an early exit can hide a match.
+  if lsmod | grep '^g_mass_storage' >/dev/null; then
+    echo "  ERROR: The USB gadget module is still loaded. Not mounting the drives." >&2
+    exit 1
+  fi
 fi
 
 # Verify all mounts are released (quick check - already unmounted above)
+mode_record_step unmount
 RO_MNT_DIR="/mnt/gadget"
 VERIFY_RO_TARGETS=("$RO_MNT_DIR/part1-ro" "$RO_MNT_DIR/part2-ro")
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -280,7 +294,24 @@ fi
 for mp in "${VERIFY_RO_TARGETS[@]}"; do
   if sudo nsenter --mount=/proc/1/ns/mnt mountpoint -q "$mp" 2>/dev/null; then
     echo "  Clearing remaining mount: $mp"
-    safe_unmount_dir "$mp" || true
+    safe_unmount_dir "$mp" || exit 1
+  fi
+done
+
+PART_RANGE=(1 2)
+if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
+  PART_RANGE+=(3)
+fi
+
+# A retry can find the drives still mounted for writing.
+for PART_NUM in "${PART_RANGE[@]}"; do
+  MP="$MNT_DIR/part${PART_NUM}"
+  if mountpoint -q "$MP" 2>/dev/null; then
+    echo "Unmounting existing mount at $MP"
+    if ! safe_unmount_dir "$MP"; then
+      echo "Error: could not clear existing mount at $MP" >&2
+      exit 1
+    fi
   fi
 done
 log_timing "Mounts released"
@@ -288,6 +319,7 @@ log_timing "Mounts released"
 # Detach all existing loop devices for our images
 # After clearing LUN files and unmounting, loop devices may still exist
 # We must detach them before creating fresh ones to avoid accumulation
+mode_record_step detach
 echo "Cleaning up existing loop devices..."
 LOOP_IMAGES=("$IMG_CAM" "$IMG_LIGHTSHOW")
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -303,30 +335,27 @@ for img in "${LOOP_IMAGES[@]}"; do
 done
 # Brief pause for loop device cleanup to complete
 sleep 0.3
+
+# losetup -d succeeds on a busy loop and only detaches it later. A loop that is
+# still attached may belong to a writer, so a second mount could corrupt the drive.
+images_released() {
+  local img loops
+  for img in "${LOOP_IMAGES[@]}"; do
+    loops=$(sudo losetup -j "$img") || return 1
+    [ -z "$loops" ] || return 1
+  done
+}
+if ! wait_until images_released 5 "loop release"; then
+  echo "ERROR: A drive image is still in use. Not mounting the drives." >&2
+  exit 1
+fi
 log_timing "Loop devices cleaned up"
 
 # Prepare mount points
+mode_record_step mount_rw
 echo "Preparing mount points..."
 sudo mkdir -p "$MNT_DIR/part1" "$MNT_DIR/part2"
 sudo chown "$TARGET_USER:$TARGET_USER" "$MNT_DIR/part1" "$MNT_DIR/part2"
-
-# Ensure previous mounts are cleared before setting up new loop devices
-# This prevents remounting while drives are still in use
-PART_RANGE=(1 2)
-if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-  PART_RANGE+=(3)
-fi
-
-for PART_NUM in "${PART_RANGE[@]}"; do
-  MP="$MNT_DIR/part${PART_NUM}"
-  if mountpoint -q "$MP" 2>/dev/null; then
-    echo "Unmounting existing mount at $MP"
-    if ! safe_unmount_dir "$MP"; then
-      echo "Error: could not clear existing mount at $MP" >&2
-      exit 1
-    fi
-  fi
-done
 
 # Ensure all pending operations complete before setting up loop devices
 sync
@@ -403,6 +432,7 @@ sleep 0.5
 # Trap to log on failure but NOT detach loop devices (they may be reused/shared)
 log_failure_on_exit() {
   local exit_code=$?
+  mode_record_finish "$exit_code"
   if [ $exit_code -ne 0 ]; then
     echo "Script failed with exit code $exit_code"
     echo "Loop devices preserved for debugging:"
@@ -491,6 +521,7 @@ if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
 fi
 
 # Refresh Samba so shares expose the freshly mounted drives
+mode_record_step start_samba
 echo "Refreshing Samba shares..."
 # Close any cached shares and reload config (faster than full restart)
 sudo smbcontrol all close-share gadget_part1 2>/dev/null || true
@@ -526,6 +557,14 @@ chown "$TARGET_USER:$TARGET_USER" "$STATE_FILE" 2>/dev/null || true
 
 echo "Ensuring buffered writes are flushed..."
 sync
+
+# The drives are writable now, so state.txt already says edit. Without Samba the
+# switch is still not complete.
+if ! systemctl is-active --quiet smbd; then
+  echo "ERROR: Network sharing (Samba) did not start." >&2
+  exit 1
+fi
+mode_record_step done
 
 echo "Edit mode activated successfully!"
 echo "Drives are now mounted locally and accessible via Samba shares:"

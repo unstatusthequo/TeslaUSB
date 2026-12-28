@@ -338,6 +338,10 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"Warning: Failed to register file watcher callbacks: {e}")
 
+    # A switch runs in its own unit and can outlive a dashboard restart. Hold
+    # the workers before any of them starts.
+    mode_control.adopt_running_switch()
+
     if mode_control.attach_watcher(teslacam):
         _start_teslacam_workers(teslacam)
     else:

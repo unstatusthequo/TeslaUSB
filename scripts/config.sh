@@ -119,3 +119,95 @@ lock_usb_mode() {
     fi
   done
 }
+
+# Mode switch record (#55). mode-switch.json describes the latest attempt. Its
+# only writer is the switch script that holds lock_usb_mode:
+#   {"attempt":3,"target":"present","step":"unmount","started_at":"...Z",
+#    "updated_at":"...Z","outcome":"running","exit_code":null,"holders":["smbd"]}
+# outcome is running, succeeded or failed. The script holds .mode-switch.lock for
+# as long as it lives, so readers report a "running" record as interrupted once
+# that lock is free. A failed or interrupted record is kept in
+# mode-switch.last-failure.json. Reader: web/services/mode_switch.py.
+MODE_RECORD="$GADGET_DIR/mode-switch.json"
+MODE_FAILURE="$GADGET_DIR/mode-switch.last-failure.json"
+MODE_LOCK="$GADGET_DIR/.mode-switch.lock"
+
+# Recording is diagnostic. None of these functions may stop or fail a switch.
+_mode_record_write() {  # outcome [exit_code]
+  local now name holders=""
+  local -x TZ=UTC0
+  printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+  for name in "${MODE_HOLDERS[@]}"; do holders+="${holders:+,}\"$name\""; done
+  : "${MODE_STARTED:=$now}"
+  # A unique name: an earlier run as another user may have left its own behind.
+  local tmp="$MODE_RECORD.tmp.$$.$RANDOM"
+  { printf '{"attempt":%d,"target":"%s","step":"%s","started_at":"%s","updated_at":"%s","outcome":"%s","exit_code":%s,"holders":[%s]}\n' \
+      "$MODE_ATTEMPT" "$MODE_TARGET" "$MODE_STEP" "$MODE_STARTED" "$now" "$1" "${2:-null}" "$holders" \
+      >"$tmp" && mv -f "$tmp" "$MODE_RECORD"; } 2>/dev/null || true
+}
+
+_mode_record_keep_failure() {
+  local tmp="$MODE_FAILURE.tmp.$$.$RANDOM"
+  { cp "$MODE_RECORD" "$tmp" && mv -f "$tmp" "$MODE_FAILURE"; } 2>/dev/null || true
+}
+
+mode_record_start() {  # present|edit, after lock_usb_mode
+  local previous="" lock_fd
+  MODE_TARGET="$1" MODE_STEP=lock MODE_STARTED="" MODE_HOLDERS=() MODE_ATTEMPT=1
+  # The unit runs as root and a manual run may not. Both only need to read it.
+  if [ -r "$MODE_LOCK" ] || { : >>"$MODE_LOCK"; } 2>/dev/null; then
+    chown "$TARGET_USER:$TARGET_USER" "$MODE_LOCK" 2>/dev/null || true
+    exec {lock_fd}<"$MODE_LOCK"
+    flock -w 5 "$lock_fd" || true
+  fi
+  # lock_usb_mode makes this the only writer, so leftovers are from dead runs.
+  rm -f "$MODE_RECORD".tmp* "$MODE_FAILURE".tmp* 2>/dev/null || true
+  if [ -r "$MODE_RECORD" ]; then
+    previous=$(<"$MODE_RECORD")
+  fi
+  # A record still marked running lost its writer. Keep it before replacing it.
+  if [[ "$previous" == *'"outcome":"running"'* ]]; then
+    _mode_record_keep_failure
+  fi
+  if [[ "$previous" =~ \"attempt\":([0-9]+) ]]; then
+    MODE_ATTEMPT=$((10#${BASH_REMATCH[1]} + 1))
+  fi
+  _mode_record_write running
+  trap 'mode_record_finish $?' EXIT
+  trap 'exit 143' HUP INT TERM
+}
+
+mode_record_step() {
+  MODE_STEP="$1" MODE_HOLDERS=()
+  _mode_record_write running
+}
+
+mode_record_finish() {  # exit status of the switch
+  # Only reaching the "done" step counts, so a signal can never read as success.
+  if [ "$1" -eq 0 ] && [ "$MODE_STEP" = done ]; then
+    _mode_record_write succeeded "$1"
+  else
+    _mode_record_write failed "$1"
+    _mode_record_keep_failure
+  fi
+}
+
+# Report what keeps a drive busy. Never signal it: the dashboard can be one of
+# these processes. Only process names are kept, never paths or arguments.
+mode_record_holders() {  # mountpoint
+  local pid name
+  MODE_HOLDERS=()
+  # fuser -m on a plain directory lists every user of the root filesystem. -M
+  # refuses that, including when the drive goes away after the check.
+  if sudo nsenter -t 1 -m -- mountpoint -q "$1" 2>/dev/null; then
+    for pid in $(sudo nsenter -t 1 -m -- fuser -m -M "$1" 2>/dev/null); do
+      { read -r name <"/proc/${pid//[^0-9]/}/comm"; } 2>/dev/null || continue
+      name=${name//[^A-Za-z0-9._-]/}
+      if [ -n "$name" ] && [[ " ${MODE_HOLDERS[*]} " != *" $name "* ]]; then
+        MODE_HOLDERS+=("$name")
+      fi
+    done
+  fi
+  echo "  $1 is in use by: ${MODE_HOLDERS[*]:-an unidentified process}"
+  _mode_record_write running
+}

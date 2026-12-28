@@ -557,6 +557,9 @@ Reopen the check to resume without rerunning setup or switching USB mode. Ages r
 - Open **Map** to browse events, trips, and clips. Available telemetry depends on the recording.
 - Use **Media** for chimes, light shows, wraps, plates, music, and Boombox sounds. Available controls depend on the disk images.
 - To edit files over Samba, stop recording first. Select **Settings** > **Enable Network Sharing**. This disconnects the drives from the car. Use `gadget_part1`, `gadget_part2`, and, if enabled, `gadget_part3`. Close all shares before you select **Reconnect to Tesla**.
+- A switch runs on the Pi even if the page loses its connection or the dashboard restarts. Settings shows the current step and offers another switch only after this one ends. Do not power off the Pi while it runs.
+- A switch never closes the program that is using a drive, and never force-detaches the drive. It stops and names the program before it hands the drive to the car or mounts it for writing. Close the file or share, wait a moment, then retry. Settings shows **Drives need attention** when the car connection, mounts and network sharing do not add up to either mode.
+- For the log of a switch, run `sudo journalctl -u teslausb-mode@present` or `sudo journalctl -u teslausb-mode@edit`. The latest result is in `mode-switch.json` in the install folder, and the latest failure in `mode-switch.last-failure.json`. After an upgrade, run `setup_usb.sh` to install the switch service.
 
 ## Check the recording images
 

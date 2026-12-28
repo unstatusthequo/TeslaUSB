@@ -1,6 +1,10 @@
 from configparser import ConfigParser
+import fcntl
+import json
+import os
 from pathlib import Path
 import threading
+import time
 
 import pytest
 
@@ -16,11 +20,12 @@ def test_dashboard_waits_for_attempt_without_requiring_success():
 
 @pytest.mark.parametrize('arrival', [
     'boot', 'boot-refused', 'boot-partial', 'retry', 'automatic',
-    'unreadable', 'transient', 'watch-failed',
+    'unreadable', 'transient', 'watch-failed', 'switching',
 ])
 def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from blueprints import mode_control
+    from services import mode_switch
     import runpy
     import signal
     import waitress
@@ -120,18 +125,36 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
     ]:
         monkeypatch.setattr(module, func, observe(name))
 
-    monkeypatch.setattr(mode_control, 'GADGET_DIR', str(tmp_path))
-    attempts = iter([75, 0])
+    monkeypatch.setattr(mode_switch, 'GADGET_DIR', str(tmp_path))
+    script = None
+    if arrival == 'switching':
+        # A switch that outlived the previous dashboard still holds its lock.
+        record = dict(attempt=1, target='present', step='unmount', outcome='running',
+                      exit_code=None, holders=[])
+        (tmp_path / 'mode-switch.json').write_text(json.dumps(record))
+        script = os.open(tmp_path / '.mode-switch.lock', os.O_CREAT | os.O_RDWR)
+        fcntl.flock(script, fcntl.LOCK_EX)
+        monkeypatch.setattr(mode_control, '_pause_worker_for_mode_switch',
+                            lambda **_: events.append('hold') or True)
+    attempts = iter([False, True])
     in_switch = []
 
-    def run(*args, **kwargs):
-        rc = next(attempts)
-        if rc == 0:
+    def start(target):
+        succeeded = next(attempts)
+        if succeeded:
             mounted.set()
             in_switch.append((cloud.wait(1.2), list(watched)))
-        return SimpleNamespace(returncode=rc)
+        return succeeded
 
-    monkeypatch.setattr(mode_control, 'subprocess', SimpleNamespace(run=run, STDOUT=-2))
+    monkeypatch.setattr(mode_switch, 'start', start)
+
+    def post(client):
+        assert client.post('/settings/present_usb').status_code == 202
+        deadline = time.monotonic() + 6
+        while mode_control._pending:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
     for worker in (indexing_worker, archive_worker):
         monkeypatch.setattr(worker, 'ensure_worker_started', lambda: True)
         monkeypatch.setattr(worker, 'resume_worker', lambda: None)
@@ -145,10 +168,16 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
             assert 'index' not in events and 'cloud' not in events
             if arrival == 'retry':
                 client = app.test_client()
-                assert client.post('/settings/present_usb').status_code == 302
+                post(client)
                 assert not watched and 'index' not in events
-                assert client.post('/settings/present_usb').status_code == 302
+                post(client)
                 assert in_switch == [(False, [])]
+            elif arrival == 'switching':
+                assert events.index('hold') < events.index('archive'), events
+                (tmp_path / 'mode-switch.json').write_text(
+                    json.dumps(dict(record, step='done', outcome='succeeded', exit_code=0)))
+                mounted.set()
+                os.close(script)
             else:
                 mounted.set()
         assert cloud.wait(6), events

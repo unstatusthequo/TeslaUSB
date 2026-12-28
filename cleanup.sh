@@ -270,6 +270,7 @@ cleanup_gadget_files() {
   echo "Cleaning up gadget directory files..."
 
   # Remove state file
+  rm -f "$GADGET_DIR/mode-switch.json" "$GADGET_DIR/mode-switch.last-failure.json" "$GADGET_DIR/.mode-switch.lock"
   if [ -f "$GADGET_DIR/state.txt" ]; then
     echo "  Removing state.txt"
     rm -f "$GADGET_DIR/state.txt"
@@ -324,6 +325,8 @@ main() {
   # Step 1: Stop and disable all systemd services
   echo "Step 1: Cleaning up systemd services"
   cleanup_service "gadget_web.service" "/etc/systemd/system/gadget_web.service"
+  systemctl stop 'teslausb-mode@*.service' 2>/dev/null || true
+  cleanup_service "teslausb-mode@.service" "/etc/systemd/system/teslausb-mode@.service"
   cleanup_service "present_usb_on_boot.service" "/etc/systemd/system/present_usb_on_boot.service"
   cleanup_service "chime_scheduler.service" "/etc/systemd/system/chime_scheduler.service"
   cleanup_service "chime_scheduler.timer" "/etc/systemd/system/chime_scheduler.timer"

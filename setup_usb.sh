@@ -847,7 +847,7 @@ configure_service() {
       "$template_file" > "$output_file"
 }
 
-for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler; do
+for unit in teslausb-session present_usb_on_boot gadget_web chime_scheduler teslausb-mode@; do
   configure_service "$TEMPLATES_DIR/$unit.service" "/etc/systemd/system/$unit.service"
 done
 systemctl daemon-reload

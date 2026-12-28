@@ -108,6 +108,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 log_timing "Script start"
 source "$SCRIPT_DIR/config.sh"
 lock_usb_mode
+mode_record_start present
 log_timing "Config loaded"
 
 MUSIC_ENABLED_LC="$(printf '%s' "${MUSIC_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')"
@@ -159,6 +160,7 @@ BOOT_MODE=0
 if [ "${1:-}" = "--boot" ]; then
   BOOT_MODE=1
   if [ -f "$CONFIGFS_GADGET/UDC" ] && [ -n "$(cat "$CONFIGFS_GADGET/UDC")" ]; then
+    mode_record_step done
     echo "USB already bound. Skipping image checks and presentation."
     activate_usb_stability --keep-live
     exit 0
@@ -174,6 +176,7 @@ echo "Switching to USB gadget presentation mode..."
 
 if [ "$BOOT_MODE" -eq 0 ]; then
   deactivate_usb_stability || exit 1
+  mode_record_step stop_samba
   # Ask Samba to drop any open handles before shutting it down
   echo "Closing Samba shares..."
   sudo smbcontrol all close-share gadget_part1 2>/dev/null || true
@@ -206,28 +209,21 @@ unmount_with_retry() {
       echo "  Unmounted $target"
       return 0
     fi
-    echo "  $target busy (attempt $attempt). Terminating remaining clients..."
-    sudo fuser -km "$target" 2>/dev/null || true
+    echo "  $target busy (attempt $attempt)."
+    mode_record_holders "$target"
     sleep 1
   done
 
-  echo "  Unable to unmount $target cleanly; forcing lazy unmount..."
-  sudo nsenter --mount=/proc/1/ns/mnt -- umount -lf "$target" 2>/dev/null || sudo umount -lf "$target" 2>/dev/null || true
-  sleep 1
-
-  # Check again in host namespace
-  if sudo nsenter --mount=/proc/1/ns/mnt -- mountpoint -q "$target" 2>/dev/null || mountpoint -q "$target" 2>/dev/null; then
-    echo "  Error: $target still mounted after forced unmount." >&2
-    return 1
-  fi
-
-  echo "  Lazy unmount succeeded for $target"
-  return 0
+  # Never detach lazily: the holder would keep writing to an image that the next
+  # step hands to the car or mounts again.
+  echo "  Error: $target is still in use. Leaving it mounted." >&2
+  return 1
 }
 
 # Unmount drives if mounted (skip at boot — nothing is mounted)
 if [ $BOOT_MODE -eq 0 ]; then
 log_timing "Starting unmount sequence"
+mode_record_step unmount
 echo "Unmounting drives..."
 UNMOUNT_TARGETS=("$MNT_DIR/part1" "$MNT_DIR/part2")
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -257,7 +253,10 @@ fi
 for mp in "${RO_UNMOUNT_TARGETS[@]}"; do
   if mountpoint -q "$mp" 2>/dev/null || sudo nsenter --mount=/proc/1/ns/mnt -- mountpoint -q "$mp" 2>/dev/null; then
     echo "  Unmounting $mp..."
-    unmount_with_retry "$mp" || true
+    if ! unmount_with_retry "$mp"; then
+      echo "  Aborting gadget presentation to avoid corruption." >&2
+      exit 1
+    fi
   fi
 done
 
@@ -267,6 +266,7 @@ log_timing "Final sync completed"
 
 # Clean up existing loop devices for our images
 # After unmounting, detach any lingering loop devices to avoid accumulation
+mode_record_step detach
 echo "Cleaning up existing loop devices..."
 LOOP_IMAGES=("$IMG_CAM" "$IMG_LIGHTSHOW")
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -311,6 +311,7 @@ sync
 # unconditionally, g_mass_storage is never loaded, and no prior teslausb
 # gadget exists yet. Skip them unless we're not in boot mode OR an unexpected
 # leftover gadget is actually present (~700ms saved per boot).
+mode_record_step teardown
 if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
   # A gadget can also appear after the initial boot check.
   deactivate_usb_stability || exit 1
@@ -390,6 +391,7 @@ if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
   exit 1
 fi
 
+mode_record_step image_check
 context=transition
 if [ "$BOOT_MODE" -eq 1 ]; then
   context=boot
@@ -414,6 +416,7 @@ else
 fi
 
 # Present dual-LUN gadget using configfs
+mode_record_step bind
 echo "Presenting USB gadget with dual LUNs (TeslaCam RW + Lightshow RO)..."
 
 # Create gadget directory
@@ -498,6 +501,8 @@ echo "Updating mode state..."
 echo "present" > "$STATE_FILE"
 chown "$TARGET_USER:$TARGET_USER" "$STATE_FILE" 2>/dev/null || true
 
+mode_record_step mount_ro
+
 # Mount partitions locally in read-only mode for browsing
 # NOTE: These mounts allow you to browse/read files while the gadget is presented.
 # This is generally safe for read-only access, but be aware:
@@ -534,6 +539,7 @@ for ((i=0; i<2+MUSIC_ENABLED_BOOL; i++)); do
     echo "Warning: part$((i+1)) unavailable for local browsing" >&2
 done
 log_timing "Local browsing setup complete"
+mode_record_step done
 
 echo "USB gadget presented successfully!"
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
