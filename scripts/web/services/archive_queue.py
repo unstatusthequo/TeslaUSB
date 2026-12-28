@@ -497,12 +497,17 @@ class CleanupGuard:
     def _begin(self):
         # Brief writer locks are normal. Spend at most one budget per pass,
         # shorter than the watchdog's stop timeout, then keep clips at once.
+        # Opening counts too: its first statement can meet a lock.
         wait_ms = max(0, int(self._budget * 1000))
-        if wait_ms != self._wait_ms:
-            self._conn.execute(f'PRAGMA busy_timeout={wait_ms}')
-            self._wait_ms = wait_ms
         started = time.monotonic()
         try:
+            if self._conn is None:
+                uri = Path(self.db_path).absolute().as_uri() + '?mode=rw'
+                self._conn = sqlite3.connect(uri, uri=True, timeout=wait_ms / 1000)
+                self._conn.execute('PRAGMA synchronous=FULL')
+            elif wait_ms != self._wait_ms:
+                self._conn.execute(f'PRAGMA busy_timeout={wait_ms}')
+            self._wait_ms = wait_ms
             self._conn.execute('BEGIN IMMEDIATE')
         finally:
             self._budget -= time.monotonic() - started
@@ -512,12 +517,8 @@ class CleanupGuard:
         """Hold the reservation writer lock from the conflict check through unlink."""
         if self._conn is None:
             self._identity = os.stat(self.db_path)
-            uri = Path(self.db_path).absolute().as_uri() + '?mode=rw'
-            self._conn = sqlite3.connect(uri, uri=True, timeout=0)
-            self._conn.execute('PRAGMA synchronous=FULL')
-
+        self._begin()
         with self._conn:
-            self._begin()
             if not os.path.samestat(self._identity, os.stat(self.db_path)):
                 raise OSError('archive database changed during cleanup')
             # Saved mount roots can change. Match the full TeslaCam path literally.
