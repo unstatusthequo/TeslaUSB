@@ -477,27 +477,43 @@ Protected files use the `.clip` extension and keep their original bytes. Copy th
 
 ## Use a phone hotspot
 
-On a checkout with [network_policy.py](scripts/web/services/network_policy.py), configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. After changing a password in Settings, verify the new profile UUID before updating the trusted list. Give saved profiles distinct names before using Connect or Forget. Confirm the replacement connection before forgetting the old profile. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Recording, local archiving and lightweight status stay available.
+Configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. After changing a password in Settings, verify the new profile UUID before updating the trusted list. Give saved profiles distinct names before using Connect or Forget. Confirm the replacement connection before forgetting the old profile. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Setup exits before it changes the system. Recording, local archiving and lightweight status stay available.
 
 ## Set up a spare card
 
+This guide installs revision `4b822f9`. Every feature described on this page is in that revision. Changes in [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) are still under development and are not part of it.
+
+| Test | Result |
+| --- | --- |
+| Spare card | Passed 8 of 8 measured boots on a disposable Raspberry Pi Zero 2 W on 2026-12-28. The boot test used revision `85e15aa`. Revision `4b822f9` changes only `AGENTS.md`, the contributor policy, so both have the same runtime files. |
+| Automated tests | The full Linux test suite passed on `85e15aa`. The nightly regression run passed on `4b822f9`. |
+| Vehicle | Not tested. |
+
 Use a dedicated Pi with USB device mode, a USB data cable, and enough space for the OS, disk images, and archive. The reference setup is a Pi Zero 2 W with Raspberry Pi OS Desktop, 64-bit Debian Trixie. Treat other boards and OS images as experimental.
 
-**Flashing erases the selected card.** Back up the card first. Use [Raspberry Pi Imager](https://github.com/raspberrypi/rpi-imager/releases/latest) to set up Wi-Fi, SSH, and a user named `pi`. Leave USB networking off. Disconnect the vehicle during setup.
+**Flashing erases the selected card.** Back up the card first. Use [Raspberry Pi Imager](https://github.com/raspberrypi/rpi-imager/releases/latest) to set up your private home Wi-Fi, SSH, and a user named `pi`. Leave USB networking off. Disconnect the vehicle during setup.
 
-Sign in as `pi` on a trusted network. The web service runs as root and listens over HTTP on all interfaces. Samba passwords do not protect the web app. Keep the Pi off public networks.
+The web service runs as root and listens over HTTP on all interfaces. Samba passwords do not protect the web app. Keep the Pi off public networks.
 
-Use a fresh checkout. Install Git with `sudo apt install git` if needed. The commands below select the tested code revision. Keep this guide open because the README at that revision predates these instructions.
+Complete the network steps before you download anything:
+
+1. Sign in as `pi` while the Pi is on your private home Wi-Fi.
+2. Follow [Set the order](docs/operator/HOTSPOT.md#set-the-order) to create `/etc/teslausb/networks.json`. List home Wi-Fi first and mark it unmetered. Setup downloads packages only on a trusted unmetered connection.
+
+Install Git with `sudo apt install git` if needed. Download the tested revision into a fresh checkout. Keep this guide open, because the README in that checkout is older than these instructions.
 
 ```bash
 git clone https://github.com/unstatusthequo/TeslaUSB.git ~/TeslaUSB
 cd ~/TeslaUSB
-git switch --detach 73485c0cfab1c5a871e1aa9b1c03ddb88a09bc1a
+git switch --detach 4b822f97e17ceef8cbb007b207a0ea3047bf52d9
 git rev-parse HEAD
+sudo python3 scripts/web/services/network_policy.py
 df -h .
 swapon --show
 ls -ld /var/swap /var/swap.old /swapfile
 ```
+
+`git rev-parse HEAD` must print `4b822f97e17ceef8cbb007b207a0ea3047bf52d9`. The network check prints nothing on a trusted unmetered connection. If it prints `Transfer paused`, fix `/etc/teslausb/networks.json` before you run setup.
 
 Some swap paths may be absent. **Stop if you need to preserve existing swap files.** Setup may move a regular `/var/swap` file to `/var/swap.old`, remove `/swapfile`, and change boot-time swap management.
 
@@ -518,7 +534,31 @@ cd ~/TeslaUSB
 sudo bash ./setup_usb.sh
 ```
 
-If setup writes `RuntimeWatchdogSec=60s` and exits 1, reboot and run setup again. For other watchdog errors, [check ownership and configuration](#check-the-hardware-watchdog) before proceeding. Open `http://<pi-ip>/` using the Pi's address. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. Verify a new recording, playback, and an archived copy before relying on the device.
+### Check the installation
+
+Run these checks on the Pi after setup:
+
+1. If setup prints `REBOOT REQUIRED`, run `sudo reboot`. If setup writes `RuntimeWatchdogSec=60s` and exits 1, reboot and run setup again. For other watchdog errors, [check ownership and configuration](#check-the-hardware-watchdog) before proceeding.
+2. Confirm the installed version. The services run from `~/TeslaUSB`, so the commit of that checkout is the installed version. The web app does not show a version.
+
+	```bash
+	git -C ~/TeslaUSB rev-parse HEAD
+	git -C ~/TeslaUSB status --short --untracked-files=no
+	```
+
+	The first command must print `4b822f97e17ceef8cbb007b207a0ea3047bf52d9`. The second command lists your edited `config.yaml`. Any other listed file differs from the tested revision.
+3. Check the web service.
+
+	```bash
+	systemctl is-active teslausb-session.service present_usb_on_boot.service gadget_web.service
+	sudo ss -ltnp 'sport = :80'
+	curl -sS -m 10 http://127.0.0.1/api/system/health
+	curl -sS -m 10 http://127.0.0.1/fsck/api/status
+	```
+
+	`gadget_web.service` serves the web app on all interfaces at the port in `network.web_port`, which is 80 by default. It starts after USB presentation finishes. It opens the port only after its startup tasks finish. Each unit should report `active`, and both requests should return JSON. If the port stays closed, check for `/run/teslausb-safe-mode`, because safe mode skips the web app. Then read `sudo journalctl -b -u gadget_web.service`.
+4. Open `http://<pi-ip>/` from a phone or computer on the same private network.
+5. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. This revision has no vehicle test. Verify a new recording, playback, and an archived copy before relying on the device.
 
 ## Manage recordings and media
 
@@ -552,7 +592,7 @@ See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for syn
 
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
 2. Avoid [upgrade.sh](upgrade.sh) on this branch. It can discard local changes with `git reset --hard origin/main`. Its download fallback points to the original repository.
-3. Test the reviewed revision on a spare card. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
+3. On a spare card, install the revision that [Set up a spare card](#set-up-a-spare-card) names. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
 **USB cleanup normally skips the installed boot sequence.** TeslaUSB presents the camera image to the car first. The deferred cleanup task leaves exported images and read-only mounts alone. It never mounts or remounts an image to delete files. To run cleanup yourself, switch to Edit mode when parked and review **Preview Cleanup**.
