@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
 
 import pytest
@@ -256,6 +260,81 @@ class TestPruneNowEndpoint:
             assert not os.path.exists(old_file)
         finally:
             archive_watchdog.stop_watchdog(timeout=5)
+
+    def test_prune_waits_for_brief_db_lock(
+        self, client, db, archive_root, synchronized_clock, monkeypatch,
+    ):
+        monkeypatch.setattr(archive_queue, 'CLEANUP_BUSY_BUDGET', 2.0)
+        clips = _old_clips(archive_root, 2)
+        archive_watchdog.start_watchdog(db, archive_root, check_interval_seconds=60)
+        try:
+            with _db_locked(db, release_after=0.3):
+                body = _prune(client)
+        finally:
+            archive_watchdog.stop_watchdog(timeout=5)
+
+        assert body['deleted_count'] == 2
+        assert not any(clip.exists() for clip in clips)
+
+    def test_prune_keeps_clips_and_fails_fast_on_held_db_lock(
+        self, client, db, archive_root, synchronized_clock, monkeypatch, caplog,
+    ):
+        monkeypatch.setattr(archive_queue, 'CLEANUP_BUSY_BUDGET', 0.5)
+        clips = _old_clips(archive_root, 4)
+        archive_watchdog.start_watchdog(db, archive_root, check_interval_seconds=60)
+        try:
+            with _db_locked(db), caplog.at_level(logging.WARNING):
+                started = time.monotonic()
+                body = _prune(client)
+                elapsed = time.monotonic() - started
+        finally:
+            archive_watchdog.stop_watchdog(timeout=5)
+
+        assert body['deleted_count'] == body['freed_bytes'] == 0
+        assert all(clip.read_bytes() == b"recording" for clip in clips)
+        kept = [r.getMessage() for r in caplog.records
+                if 'conflict check failed: database is locked' in r.getMessage()]
+        assert all(any(clip.name in message for message in kept) for clip in clips)
+        assert 0.4 <= elapsed < 1.5, "one wait budget per pass, not one wait per clip"
+
+
+def _old_clips(archive_root, count):
+    folder = Path(archive_root) / "RecentClips"
+    folder.mkdir()
+    clips = [folder / f"old{i}.mp4" for i in range(count)]
+    for clip in clips:
+        clip.write_bytes(b"recording")
+        os.utime(clip, (1000, 1000))
+    return clips
+
+
+def _prune(client):
+    with patch('blueprints.archive_queue.os.path.isfile', return_value=True):
+        response = client.post('/api/archive/prune_now')
+    assert response.status_code == 200
+    return response.get_json()
+
+
+@contextmanager
+def _db_locked(db, release_after=None):
+    """Hold the database writer lock from one helper thread."""
+    locked, release = Event(), Event()
+
+    def hold():
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            locked.set()
+            release.wait(release_after)
+            writer.rollback()
+
+    holder = Thread(target=hold)
+    holder.start()
+    try:
+        assert locked.wait(5)
+        yield
+    finally:
+        release.set()
+        holder.join()
 
 
 class TestDeadLettersEndpoint:
