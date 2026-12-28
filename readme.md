@@ -491,13 +491,7 @@ Run `sudo python3 scripts/web/services/trusted_wifi.py` to choose [trusted Wi-Fi
 
 ## Set up a spare card
 
-This guide installs revision `4b822f9`, the latest revision tested on a spare card. Three features on this page came later and are not in it yet: [the troubleshooting report](#download-a-troubleshooting-report) (#116), the camera filename time zone (#110) and the one-time camera layout (#111). Changes in [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) are still under development and are not part of it.
-
-| Test | Result |
-| --- | --- |
-| Spare card | Tested on a disposable Pi Zero 2 W spare card. |
-| Automated tests | The full Linux test suite passed on `85e15aa`, which has the same runtime files as `4b822f9`. The nightly regression run passed on `4b822f9`. |
-| Vehicle | Not yet tested in a vehicle... yet |
+These instructions cover guided setup on the current branch. **Spare-card verification is pending.** The last spare-card test used `4b822f9`, which predates the guide. That revision passed nightly regression tests and has no vehicle test.
 
 Use a dedicated Pi with USB device mode, a USB data cable, and enough space for the OS, disk images, and archive. The reference setup is a Pi Zero 2 W with Raspberry Pi OS Desktop, 64-bit Debian Trixie. Treat other boards and OS images as experimental.
 
@@ -505,44 +499,23 @@ Use a dedicated Pi with USB device mode, a USB data cable, and enough space for 
 
 The web service runs as root and listens over HTTP on all interfaces. Samba passwords do not protect the web app. Keep the Pi off public networks.
 
-Complete the network steps before you download anything:
-
-1. Sign in as `pi` while the Pi is on your private home Wi-Fi.
-2. For the older revision pinned below, use the manual fallback under [Set the order](docs/operator/HOTSPOT.md#set-the-order) to create `/etc/teslausb/networks.json`. List home Wi-Fi first and mark it unmetered. Setup downloads packages only on a trusted unmetered connection.
-
-Install Git with `sudo apt install git` if needed. Download the tested revision into a fresh checkout. Keep this guide open, because the README in that checkout is older than these instructions.
+Sign in as `pi` on your private home Wi-Fi. Install Git with `sudo apt install git` if needed. Run setup in an interactive terminal or SSH session and record the revision it prints.
 
 ```bash
 git clone https://github.com/unstatusthequo/TeslaUSB.git ~/TeslaUSB
 cd ~/TeslaUSB
-git switch --detach 4b822f97e17ceef8cbb007b207a0ea3047bf52d9
 git rev-parse HEAD
-sudo python3 scripts/web/services/network_policy.py
-df -h .
-swapon --show
-ls -ld /var/swap /var/swap.old /swapfile
-```
-
-`git rev-parse HEAD` must print `4b822f97e17ceef8cbb007b207a0ea3047bf52d9`. The network check prints nothing on a trusted unmetered connection. If it prints `Transfer paused`, fix `/etc/teslausb/networks.json` before you run setup.
-
-Some swap paths may be absent. **Stop if you need to preserve existing swap files.** Setup may move a regular `/var/swap` file to `/var/swap.old`, remove `/swapfile`, and change boot-time swap management.
-
-Edit [config.yaml](config.yaml) before setup. Keep passwords and local settings out of commits.
-
-| Setting | What to do |
-| --- | --- |
-| `network.samba_password`, `offline_ap.passphrase` | Replace both defaults. Set `offline_ap.enabled` to `false` if you do not need the fallback network. |
-| `disk_images.music_enabled` | Set to `false` to omit the Music drive. |
-| `setup.part1_size`, `setup.part2_size`, `setup.part3_size` | Leave blank for interactive sizing of TeslaCam, LightShow, and Music. Review the sizes against free space before you confirm. |
-| `setup.reserve_size`, `setup.archive_reserve_size` | Interactive sizing allows 5 GiB for OS headroom and 50 GiB for the archive by default. The sparse images can grow as the car records. |
-| `archive_queue.per_file_time_budget_seconds`, `archive_queue.chunk_pause_seconds` | Keep the defaults of 60 and 0.25 seconds. The legacy `archive.interval_minutes` setting does not control this worker. |
-
-**Setup writes to disk and changes the OS.** It creates and formats missing images, configures networking, Samba, services, sudo rules and [legacy watchdog settings](#check-the-hardware-watchdog), and can disable the desktop. It can also mount existing images for writing. Use the spare card and check the selected sizes first.
-
-```bash
-cd ~/TeslaUSB
 sudo bash ./setup_usb.sh
 ```
+
+1. Check the account, free space and swap report. If prompted, choose your saved home Wi-Fi and mark it unmetered. [Wi-Fi approval](docs/operator/HOTSPOT.md) saves separately. Setup can install missing YAML tools before the next questions.
+2. Choose a private file sharing password of at least eight characters. If you want fallback Wi-Fi, choose a name and a private password of 8–63 printable ASCII characters. Decide whether to add Music.
+3. Review the changes. Setup configures Samba, networking, startup services, sudo rules, swap and the [hardware watchdog](#check-the-hardware-watchdog). It can disable the desktop and mount existing drives for writing. Type `yes` to save changed settings. Setup keeps the prior version in `config.yaml.previous`.
+4. For missing drives, review the suggested sizes. The defaults leave 5 GiB for the OS and 50 GiB for RecentClips. Sparse images grow as you use them. Check the remaining space before you accept. Each new drive needs at least 512 MiB. Declining the sizes stops installation and keeps your confirmed settings and existing images.
+
+To resume, rerun the command from the same checkout. Enter keeps current answers when valid. The guide keeps existing images and skips sizing when all selected drives exist. Protect `config.yaml` and `config.yaml.previous`. They can contain passwords. Never stage or commit local settings.
+
+**Advanced setup.** Edit [config.yaml](config.yaml) to set drive sizes, change `setup.archive_reserve_size` or tune other settings. Piped setup skips the guide and requires you to replace the default passwords yourself.
 
 ### Check the installation
 
@@ -556,7 +529,7 @@ Run these checks on the Pi after setup:
 	git -C ~/TeslaUSB status --short --untracked-files=no
 	```
 
-	The first command must print `4b822f97e17ceef8cbb007b207a0ea3047bf52d9`. The second command lists your edited `config.yaml`. Any other listed file differs from the tested revision.
+	Compare the first command’s output with the revision you recorded. Expect local changes to `config.yaml`.
 3. Check the web service.
 
 	```bash
@@ -567,7 +540,7 @@ Run these checks on the Pi after setup:
 	```
 
 	`gadget_web.service` serves the web app on all interfaces at the port in `network.web_port`, which is 80 by default. It starts after USB presentation finishes. It opens the port only after its startup tasks finish. Each unit should report `active`, and both requests should return JSON. If the port stays closed, check for `/run/teslausb-safe-mode`, because safe mode skips the web app. Then read `sudo journalctl -b -u gadget_web.service`.
-4. Open `http://<pi-ip>/` from a phone or computer on the same private network.
+4. Open the dashboard using the `.local` address or IP printed by setup on the same private network. On the Pi, run `sudo python3 scripts/web/incident.py setup` from `~/TeslaUSB`. Review recording, storage and network sharing in **Settings**.
 5. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. This revision has no vehicle test. Verify a new recording, playback, and an archived copy before relying on the device.
 
 ## Manage recordings and media
@@ -602,7 +575,7 @@ See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for syn
 
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
 2. [upgrade.sh](upgrade.sh) preserves matching settings from `config.yaml` and lists skipped keys by name. If you have an older `upgrade.sh`, back up `config.yaml` and update the script before running it. Older scripts can overwrite your settings. Back up other local edits before upgrading because the script can overwrite them.
-3. On a spare card, install the revision that [Set up a spare card](#set-up-a-spare-card) names. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
+3. On a spare card, [set up a fresh checkout](#set-up-a-spare-card) and record its revision. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
 **USB cleanup normally skips the installed boot sequence.** TeslaUSB presents the camera image to the car first. The deferred cleanup task leaves exported images and read-only mounts alone. It never mounts or remounts an image to delete files. To run cleanup yourself, switch to Edit mode when parked and review **Preview Cleanup**.

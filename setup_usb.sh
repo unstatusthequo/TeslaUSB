@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 
 # Get the directory where this script is located
@@ -38,27 +39,43 @@ early_memory_optimization() {
   echo "  Memory optimization complete"
 }
 
-if [[ -t 0 && -t 1 ]] && ! python3 "$POLICY"; then
+prepare_memory() {
+  # Handle legacy /var/swap file (Raspberry Pi OS creates it as a file;
+  # we need it to be a directory for /var/swap/fsck.swap)
+  if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
+    echo "  Moving legacy /var/swap file to /var/swap.old..."
+    swapoff /var/swap 2>/dev/null || true
+    mv /var/swap /var/swap.old
+  fi
+
+  early_memory_optimization
+}
+
+GUIDED=0
+CREATED_SWAPFILE=0
+if [[ -t 0 && -t 1 ]]; then
+  GUIDED=1
+  python3 -I -B "$SCRIPT_DIR/scripts/setup_guide.py" --preflight
+fi
+if (( GUIDED )) && ! python3 "$POLICY"; then
   python3 "${POLICY%/*}/trusted_wifi.py"
 fi
 python3 "$POLICY"
 
-# Handle legacy /var/swap file (Raspberry Pi OS creates it as a file;
-# we need it to be a directory for /var/swap/fsck.swap)
-if [ -f "/var/swap" ] && [ ! -d "/var/swap" ]; then
-  echo "  Moving legacy /var/swap file to /var/swap.old..."
-  swapoff /var/swap 2>/dev/null || true
-  mv /var/swap /var/swap.old
+if (( ! GUIDED )); then
+  prepare_memory
 fi
 
-early_memory_optimization
-
 # Check if yq is installed (required to read config.yaml)
-if ! command -v yq &> /dev/null; then
-  echo "yq is not installed. Installing yq and python3-yaml..."
+if ! command -v yq &> /dev/null || { (( GUIDED )) && ! python3 -I -c "import yaml" 2>/dev/null; }; then
+  echo "Installing yq and python3-yaml..."
   download apt-get update -qq
   install_packages yq python3-yaml
   echo "✓ yq and python3-yaml installed"
+fi
+
+if (( GUIDED )); then
+  python3 -I "$SCRIPT_DIR/scripts/setup_guide.py"
 fi
 
 # Source the configuration file
@@ -83,6 +100,11 @@ fi
 IMG_CAM_PATH="$GADGET_DIR/$IMG_CAM_NAME"
 IMG_LIGHTSHOW_PATH="$GADGET_DIR/$IMG_LIGHTSHOW_NAME"
 IMG_MUSIC_PATH="$GADGET_DIR/$IMG_MUSIC_NAME"
+
+DF_DIR="$GADGET_DIR"
+while [[ ! -d $DF_DIR ]]; do
+  DF_DIR=$(dirname "$DF_DIR")
+done
 
 # ===== Image Dashboard Functions =====
 
@@ -127,10 +149,9 @@ show_image_dashboard() {
   done
 
   # Filesystem totals
-  mkdir -p "$GADGET_DIR" 2>/dev/null || true
   local fs_total_bytes fs_free_bytes os_reserve_bytes free_for_images_bytes
-  fs_total_bytes=$(df -B1 --output=size "$GADGET_DIR" | tail -n 1 | tr -d ' ')
-  fs_free_bytes=$(df -B1 --output=avail "$GADGET_DIR" | tail -n 1 | tr -d ' ')
+  fs_total_bytes=$(df -B1 --output=size "$DF_DIR" | tail -n 1 | tr -d ' ')
+  fs_free_bytes=$(df -B1 --output=avail "$DF_DIR" | tail -n 1 | tr -d ' ')
   # OS reserve = total size - free space - space used by everything (including images)
   # free_for_images = fs_free (already excludes existing files) + existing image logical sizes - those logical sizes
   # Simpler: free_for_images = total - os_used - image_logical
@@ -138,7 +159,7 @@ show_image_dashboard() {
   # Most accurate: OS reserve = total - free - total_logical (of existing images)
   #   This treats image logical size as "committed" even if sparse
   local fs_used_bytes
-  fs_used_bytes=$(df -B1 --output=used "$GADGET_DIR" | tail -n 1 | tr -d ' ')
+  fs_used_bytes=$(df -B1 --output=used "$DF_DIR" | tail -n 1 | tr -d ' ')
   os_reserve_bytes=$(( fs_used_bytes - total_logical ))
   # If images aren't fully allocated (sparse), os_reserve could be negative — clamp to 0
   if [ "$os_reserve_bytes" -lt 0 ]; then
@@ -151,7 +172,7 @@ show_image_dashboard() {
   local archive_reserve_str="${ARCHIVE_RESERVE_SIZE:-50G}"
   local archive_reserve_bytes=0
   if [[ "$archive_reserve_str" =~ ^([0-9]+)([Gg])$ ]]; then
-    archive_reserve_bytes=$(( ${BASH_REMATCH[1]} * 1024 * 1024 * 1024 ))
+    archive_reserve_bytes=$(( 10#${BASH_REMATCH[1]} * 1024 * 1024 * 1024 ))
   fi
 
   free_for_images_bytes=$(( fs_total_bytes - os_reserve_display - archive_reserve_bytes - total_logical ))
@@ -214,7 +235,7 @@ if [ "$EXISTING_COUNT" -eq 0 ]; then
   echo ""
 else
   # ── Path B: Upgrade (some or all images exist) ──
-  show_image_dashboard
+  if (( ! GUIDED )); then show_image_dashboard; fi
 
   # Determine which images are missing
   NEED_CAM_IMAGE=0
@@ -224,6 +245,10 @@ else
   [ ! -f "$IMG_LIGHTSHOW_PATH" ] && NEED_LIGHTSHOW_IMAGE=1
   [ $MUSIC_REQUIRED -eq 1 ] && [ ! -f "$IMG_MUSIC_PATH" ] && NEED_MUSIC_IMAGE=1
 
+  SKIP_IMAGE_CREATION=$(( MISSING_COUNT == 0 ))
+fi
+
+if (( EXISTING_COUNT && ! GUIDED )); then
   # Build menu options dynamically
   echo "What would you like to do?"
   echo ""
@@ -308,55 +333,73 @@ mib_to_gib_str() {
   fi
 }
 
-round_down_gib_mib() {
-  local mib="$1"
-  local rounded=$(( (mib / 1024) * 1024 ))
-  if [ "$rounded" -lt 512 ]; then
-    rounded=512
-  fi
-  echo "$rounded"
-}
-
 fs_avail_bytes_for_path() {
   local path="$1"
   df -B1 --output=avail "$path" | tail -n 1 | tr -d ' '
 }
 
-size_to_bytes() {
-  local s="$1"
-  if [[ "$s" =~ ^([0-9]+)([Mm])$ ]]; then
-    echo $(( ${BASH_REMATCH[1]} * 1024 * 1024 ))
-  elif [[ "$s" =~ ^([0-9]+)([Gg])$ ]]; then
-    echo $(( ${BASH_REMATCH[1]} * 1024 * 1024 * 1024 ))
+to_mib() {
+  if [[ "$1" =~ ^([0-9]{1,9})[Mm]$ ]]; then
+    echo $(( 10#${BASH_REMATCH[1]} ))
+  elif [[ "$1" =~ ^([0-9]{1,9})[Gg]$ ]]; then
+    echo $(( 10#${BASH_REMATCH[1]} * 1024 ))
   else
-    echo "Invalid size format: $s (use 512M or 5G)" >&2
-    exit 2
+    echo "Invalid size format. Use a whole size such as 512M or 5G." >&2
+    return 2
   fi
 }
+
+prompt_size() {
+  local prompt=$1 default=$2 minimum=$3 value mib
+  while true; do
+    read -r -p "$prompt (default $default): " value || return 1
+    value=${value:-$default}
+    if mib=$(to_mib "$value") && (( mib >= minimum )); then
+      echo "$value"
+      return
+    fi
+    echo "Choose at least ${minimum}M." >&2
+  done
+}
+
+MIN_IMAGE_MIB=512
 
 # If sizes are not configured and we need to create images, suggest safe defaults based on free space
 # on the filesystem that will store the image files (GADGET_DIR).
 NEED_SIZE_VALIDATION=0
 USABLE_MIB=0
 
-if [ "$SKIP_IMAGE_CREATION" = "0" ] && { [ -z "${PART1_SIZE}" ] || [ -z "${PART2_SIZE}" ] || { [ $MUSIC_REQUIRED -eq 1 ] && [ -z "${PART3_SIZE}" ]; }; }; then
-  # Ensure parent directory exists for df check
-  mkdir -p "$GADGET_DIR" 2>/dev/null || true
-  FS_AVAIL_BYTES="$(fs_avail_bytes_for_path "$GADGET_DIR")"
+if [ "$SKIP_IMAGE_CREATION" = "0" ] && { (( GUIDED )) || [ -z "${PART1_SIZE}" ] || [ -z "${PART2_SIZE}" ] || { [ $MUSIC_REQUIRED -eq 1 ] && [ -z "${PART3_SIZE}" ]; }; }; then
+  FS_AVAIL_BYTES="$(fs_avail_bytes_for_path "$DF_DIR")"
+  if (( GUIDED )); then
+    # df counts allocated blocks. Leave room for existing sparse images to fill.
+    for image in "$IMG_CAM_PATH" "$IMG_LIGHTSHOW_PATH" "$IMG_MUSIC_PATH"; do
+      [[ -f $image ]] || continue
+      logical=$(stat --format=%s "$image")
+      blocks=$(stat --format=%b "$image")
+      growth=$(( logical - blocks * 512 ))
+      if (( growth > 0 )); then
+        FS_AVAIL_BYTES=$(( FS_AVAIL_BYTES - growth ))
+      fi
+    done
+    echo "Available space accounts for future growth of existing images."
+  fi
 
   # Headroom: default 5G, user-adjustable
   DEFAULT_RESERVE_STR="5G"
 
   if [ -z "${RESERVE_SIZE}" ]; then
-    read -r -p "OS reserve — headroom to leave free (default ${DEFAULT_RESERVE_STR}): " RESERVE_INPUT
-    RESERVE_SIZE="${RESERVE_INPUT:-$DEFAULT_RESERVE_STR}"
+    RESERVE_SIZE=$(prompt_size "OS reserve — headroom to leave free" "$DEFAULT_RESERVE_STR" 1)
   fi
 
-  RESERVE_BYTES="$(size_to_bytes "$RESERVE_SIZE")"
-
-  # Archive reserve: space set aside for RecentClips archival on SD card
-  ARCHIVE_RESERVE_STR="${ARCHIVE_RESERVE_SIZE:-50G}"
-  ARCHIVE_RESERVE_BYTES="$(size_to_bytes "$ARCHIVE_RESERVE_STR")"
+  RESERVE_MIB=$(to_mib "$RESERVE_SIZE")
+  if (( RESERVE_MIB == 0 )); then
+    echo "Set a positive setup.reserve_size in config.yaml."
+    exit 1
+  fi
+  RESERVE_BYTES=$(( RESERVE_MIB * 1048576 ))
+  ARCHIVE_RESERVE_MIB=$(to_mib "${ARCHIVE_RESERVE_SIZE:-50G}")
+  ARCHIVE_RESERVE_BYTES=$(( ARCHIVE_RESERVE_MIB * 1048576 ))
 
   TOTAL_RESERVE_BYTES=$(( RESERVE_BYTES + ARCHIVE_RESERVE_BYTES ))
 
@@ -364,7 +407,7 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && { [ -z "${PART1_SIZE}" ] || [ -z "${PART2
     echo "ERROR: Not enough free space to safely create image files under $GADGET_DIR."
     echo "Free:          $((FS_AVAIL_BYTES / 1024 / 1024)) MiB"
     echo "OS reserve:    $RESERVE_SIZE ($((RESERVE_BYTES / 1024 / 1024)) MiB)"
-    echo "Archive reserve: $ARCHIVE_RESERVE_STR ($((ARCHIVE_RESERVE_BYTES / 1024 / 1024)) MiB)"
+    echo "Archive reserve: ${ARCHIVE_RESERVE_SIZE:-50G} ($((ARCHIVE_RESERVE_BYTES / 1024 / 1024)) MiB)"
     echo "Free up space or move GADGET_DIR to a larger filesystem."
     exit 1
   fi
@@ -374,63 +417,28 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && { [ -z "${PART1_SIZE}" ] || [ -z "${PART2
 
   # Default sizes: Lightshow 10G, Music 32G (if enabled), remaining to TeslaCam
   DEFAULT_P2_MIB=10240
-  DEFAULT_P2_STR="10G"
-
   DEFAULT_P3_MIB=32768
-  DEFAULT_P3_STR="32G"
+  IMAGES_TO_CREATE=$(( NEED_CAM_IMAGE + NEED_LIGHTSHOW_IMAGE + NEED_MUSIC_IMAGE ))
+  if (( USABLE_MIB < IMAGES_TO_CREATE * MIN_IMAGE_MIB )); then
+    echo "Need at least ${MIN_IMAGE_MIB} MiB per missing drive. Free space or lower setup.archive_reserve_size."
+    exit 1
+  fi
 
-  # Compute suggestions only for images being created
-  SUG_P1_MIB=0
-  SUG_P1_STR=""
-  SUG_P2_STR=""
-  SUG_P3_STR=""
-
-  # Count how many images need creation
-  IMAGES_TO_CREATE=0
-  [ "$NEED_CAM_IMAGE" = "1" ] && IMAGES_TO_CREATE=$((IMAGES_TO_CREATE + 1))
-  [ "$NEED_LIGHTSHOW_IMAGE" = "1" ] && IMAGES_TO_CREATE=$((IMAGES_TO_CREATE + 1))
-  [ "$NEED_MUSIC_IMAGE" = "1" ] && IMAGES_TO_CREATE=$((IMAGES_TO_CREATE + 1))
-
-  if [ "$IMAGES_TO_CREATE" -eq 1 ]; then
-    # Single missing image gets all usable space as suggestion
-    SINGLE_MIB="$(round_down_gib_mib $USABLE_MIB)"
-    SINGLE_STR="$(mib_to_gib_str "$SINGLE_MIB")"
-    if [ "$NEED_CAM_IMAGE" = "1" ]; then
-      SUG_P1_MIB="$SINGLE_MIB"; SUG_P1_STR="$SINGLE_STR"
-    elif [ "$NEED_LIGHTSHOW_IMAGE" = "1" ]; then
-      SUG_P2_STR="$SINGLE_STR"
-    elif [ "$NEED_MUSIC_IMAGE" = "1" ]; then
-      SUG_P3_STR="$SINGLE_STR"
-    fi
-  else
-    # Multiple images: use defaults for lightshow/music, remainder to TeslaCam
-    REMAINING_MIB=$USABLE_MIB
-    BASELINE_MIB=0
-
-    if [ "$NEED_LIGHTSHOW_IMAGE" = "1" ]; then
-      SUG_P2_STR="$DEFAULT_P2_STR"
-      REMAINING_MIB=$(( REMAINING_MIB - DEFAULT_P2_MIB ))
-      BASELINE_MIB=$(( BASELINE_MIB + DEFAULT_P2_MIB ))
-    fi
-
-    if [ "$NEED_MUSIC_IMAGE" = "1" ]; then
-      SUG_P3_STR="$DEFAULT_P3_STR"
-      REMAINING_MIB=$(( REMAINING_MIB - DEFAULT_P3_MIB ))
-      BASELINE_MIB=$(( BASELINE_MIB + DEFAULT_P3_MIB ))
-    fi
-
-    if [ "$BASELINE_MIB" -gt 0 ] && [ "$USABLE_MIB" -le "$BASELINE_MIB" ]; then
-      echo "ERROR: Not enough usable space for defaults after OS reserve."
-      echo "Usable: ${USABLE_MIB} MiB, Baseline required: ${BASELINE_MIB} MiB"
-      echo "Free up space or reduce Lightshow/Music size."
-      exit 1
-    fi
-
-    if [ "$NEED_CAM_IMAGE" = "1" ]; then
-      SUG_P1_MIB="$(round_down_gib_mib $REMAINING_MIB)"
-      SUG_P1_STR="$(mib_to_gib_str "$SUG_P1_MIB")"
+  # Keep the usual defaults when they fit. Otherwise split the space fairly,
+  # returning anything above a drive's default to the remaining drives.
+  BASELINE_MIB=$(( NEED_LIGHTSHOW_IMAGE * DEFAULT_P2_MIB + NEED_MUSIC_IMAGE * DEFAULT_P3_MIB ))
+  if (( USABLE_MIB < BASELINE_MIB + NEED_CAM_IMAGE * MIN_IMAGE_MIB )); then
+    SHARE=$(( USABLE_MIB / IMAGES_TO_CREATE ))
+    if (( NEED_LIGHTSHOW_IMAGE && SHARE < DEFAULT_P2_MIB )); then DEFAULT_P2_MIB=$SHARE; fi
+    if (( NEED_MUSIC_IMAGE )); then
+      SHARE=$(( (USABLE_MIB - NEED_LIGHTSHOW_IMAGE * DEFAULT_P2_MIB) / (1 + NEED_CAM_IMAGE) ))
+      if (( SHARE < DEFAULT_P3_MIB )); then DEFAULT_P3_MIB=$SHARE; fi
     fi
   fi
+  SUG_P2_STR=$(mib_to_gib_str "$DEFAULT_P2_MIB")
+  SUG_P3_STR=$(mib_to_gib_str "$DEFAULT_P3_MIB")
+  REMAINING_MIB=$(( USABLE_MIB - NEED_LIGHTSHOW_IMAGE * DEFAULT_P2_MIB - NEED_MUSIC_IMAGE * DEFAULT_P3_MIB ))
+  SUG_P1_STR=$(mib_to_gib_str "$REMAINING_MIB")
 
   echo ""
   echo "============================================"
@@ -450,40 +458,20 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && { [ -z "${PART1_SIZE}" ] || [ -z "${PART2
 
   # Only prompt for sizes needed for missing images
   if [ "$NEED_LIGHTSHOW_IMAGE" = "1" ] && [ -z "${PART2_SIZE}" ]; then
-    read -r -p "Enter Lightshow size (default ${SUG_P2_STR}): " PART2_SIZE_INPUT
-    PART2_SIZE="${PART2_SIZE_INPUT:-$SUG_P2_STR}"
-    # Validate format immediately
-    if ! size_to_bytes "$PART2_SIZE" >/dev/null 2>&1; then
-      echo "ERROR: Invalid size format for Lightshow: $PART2_SIZE"
-      echo "Use format like 512M or 5G (whole numbers only)"
-      exit 2
-    fi
+    PART2_SIZE=$(prompt_size "Enter Lightshow size" "$SUG_P2_STR" "$MIN_IMAGE_MIB")
   elif [ "$NEED_LIGHTSHOW_IMAGE" = "0" ]; then
     # Image exists, set dummy size to satisfy validation
     PART2_SIZE="${PART2_SIZE:-1G}"
   fi
 
   if [ $MUSIC_REQUIRED -eq 1 ] && [ "$NEED_MUSIC_IMAGE" = "1" ] && [ -z "${PART3_SIZE}" ]; then
-    read -r -p "Enter Music size (default ${SUG_P3_STR}): " PART3_SIZE_INPUT
-    PART3_SIZE="${PART3_SIZE_INPUT:-$SUG_P3_STR}"
-    if ! size_to_bytes "$PART3_SIZE" >/dev/null 2>&1; then
-      echo "ERROR: Invalid size format for Music: $PART3_SIZE"
-      echo "Use format like 512M or 5G (whole numbers only)"
-      exit 2
-    fi
+    PART3_SIZE=$(prompt_size "Enter Music size" "$SUG_P3_STR" "$MIN_IMAGE_MIB")
   elif [ $MUSIC_REQUIRED -eq 1 ] && [ "$NEED_MUSIC_IMAGE" = "0" ]; then
     PART3_SIZE="${PART3_SIZE:-1G}"
   fi
 
   if [ "$NEED_CAM_IMAGE" = "1" ] && [ -z "${PART1_SIZE}" ]; then
-    read -r -p "Enter TeslaCam size (default ${SUG_P1_STR}): " PART1_SIZE_INPUT
-    PART1_SIZE="${PART1_SIZE_INPUT:-$SUG_P1_STR}"
-    # Validate format immediately
-    if ! size_to_bytes "$PART1_SIZE" >/dev/null 2>&1; then
-      echo "ERROR: Invalid size format for TeslaCam: $PART1_SIZE"
-      echo "Use format like 512M or 5G (whole numbers only)"
-      exit 2
-    fi
+    PART1_SIZE=$(prompt_size "Enter TeslaCam size" "$SUG_P1_STR" "$MIN_IMAGE_MIB")
   elif [ "$NEED_CAM_IMAGE" = "0" ]; then
     # Image exists, set dummy size to satisfy validation
     PART1_SIZE="${PART1_SIZE:-1G}"
@@ -517,18 +505,6 @@ TARGET_UID=$(id -u "$TARGET_USER")
 TARGET_GID=$(id -g "$TARGET_USER")
 echo "Target user: $TARGET_USER (uid=$TARGET_UID gid=$TARGET_GID)"
 
-# Helper: convert size to MiB
-to_mib() {
-  local s="$1"
-  if [[ "$s" =~ ^([0-9]+)([Mm])$ ]]; then
-    echo "${BASH_REMATCH[1]}"
-  elif [[ "$s" =~ ^([0-9]+)([Gg])$ ]]; then
-    echo $(( ${BASH_REMATCH[1]} * 1024 ))
-  else
-    echo "Invalid size format: $s (use 2048M or 4G)" >&2
-    exit 2
-  fi
-}
 P1_MB=$(to_mib "$PART1_SIZE")
 P2_MB=$(to_mib "$PART2_SIZE")
 if [ $MUSIC_REQUIRED -eq 1 ]; then
@@ -537,7 +513,12 @@ else
   P3_MB=0
 fi
 
-# Note: We no longer need TOTAL_MB since we're creating separate images
+if (( ! SKIP_IMAGE_CREATION && ((NEED_CAM_IMAGE && P1_MB < MIN_IMAGE_MIB) ||
+                               (NEED_LIGHTSHOW_IMAGE && P2_MB < MIN_IMAGE_MIB) ||
+                               (NEED_MUSIC_IMAGE && P3_MB < MIN_IMAGE_MIB)) )); then
+  echo "Choose at least ${MIN_IMAGE_MIB} MiB per new drive."
+  exit 1
+fi
 
 # Validate selected sizes against usable space (if computed and images need creation)
 if [ "${NEED_SIZE_VALIDATION:-0}" = "1" ] && [ "$SKIP_IMAGE_CREATION" = "0" ]; then
@@ -576,14 +557,23 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ]; then
   echo "Images are stored under: $GADGET_DIR"
   echo "If these sizes are too large, the Pi can run out of disk and behave badly."
   echo ""
+  if (( NEED_SIZE_VALIDATION )); then
+    echo "Remaining for OS after drives and archive: $(( (FS_AVAIL_BYTES - ARCHIVE_RESERVE_BYTES) / 1048576 - TOTAL_MIB )) MiB"
+    echo "Reserved for RecentClips archive: $(( ARCHIVE_RESERVE_BYTES / 1048576 )) MiB"
+  fi
   read -r -p "Proceed with these sizes? [y/N]: " PROCEED
   PROCEED_LC="$(printf '%s' "$PROCEED" | tr '[:upper:]' '[:lower:]')"
   case "$PROCEED_LC" in
     y|yes) echo "Proceeding..." ;;
-    *) echo "Aborted by user."; exit 0 ;;
+    *) echo "Aborted by user."; exit "$GUIDED" ;;
   esac
   echo ""
 fi
+
+if (( GUIDED )); then
+  prepare_memory
+fi
+mkdir -p "$GADGET_DIR"
 
 # Install prerequisites (only fetch/install if something is missing)
 
@@ -806,7 +796,8 @@ optimize_memory_for_setup() {
 
     # Create temporary swap for setup
     echo "    Creating temporary 512MB swap..."
-    if dd if=/dev/zero of=/swapfile bs=1M count=512 status=none 2>/dev/null; then
+    if dd if=/dev/zero of=/swapfile conv=excl bs=1M count=512 status=none 2>/dev/null; then
+      CREATED_SWAPFILE=1
       chmod 600 /swapfile
       mkswap /swapfile >/dev/null 2>&1
       swapon /swapfile 2>/dev/null && echo "    ✓ Temporary swap created and enabled (512MB)"
@@ -1160,6 +1151,15 @@ cleanup_loop_devices() {
   fi
 }
 
+# A rerun or another process could have created an image since the preview.
+create_sparse_image() {
+  python3 -I - "$1" "$2" <<'PYTHON'
+import sys
+with open(sys.argv[1], "xb") as image:
+    image.truncate(int(sys.argv[2]) * 1024 * 1024)
+PYTHON
+}
+
 # Create TeslaCam image (if missing)
 if [ "$SKIP_IMAGE_CREATION" = "0" ] && [ "$NEED_CAM_IMAGE" = "1" ]; then
   # Set trap to cleanup on exit/error
@@ -1167,7 +1167,7 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && [ "$NEED_CAM_IMAGE" = "1" ]; then
 
   echo "Creating TeslaCam image $IMG_CAM_PATH (${P1_MB}M)..."
   # Create sparse file (thin provisioned) - only allocates space as needed
-  truncate -s "${P1_MB}M" "$IMG_CAM_PATH" || {
+  create_sparse_image "$IMG_CAM_PATH" "$P1_MB" || {
     echo "Error: Failed to create TeslaCam image file"
     exit 1
   }
@@ -1214,7 +1214,7 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && [ "$NEED_LIGHTSHOW_IMAGE" = "1" ]; then
   trap cleanup_loop_devices EXIT INT TERM
 
   echo "Creating Lightshow image $IMG_LIGHTSHOW_PATH (${P2_MB}M)..."
-  truncate -s "${P2_MB}M" "$IMG_LIGHTSHOW_PATH" || {
+  create_sparse_image "$IMG_LIGHTSHOW_PATH" "$P2_MB" || {
     echo "Error: Failed to create Lightshow image file"
     exit 1
   }
@@ -1259,7 +1259,7 @@ if [ "$SKIP_IMAGE_CREATION" = "0" ] && [ $MUSIC_REQUIRED -eq 1 ] && [ "${NEED_MU
   trap cleanup_loop_devices EXIT INT TERM
 
   echo "Creating Music image $IMG_MUSIC_PATH (${P3_MB}M)..."
-  truncate -s "${P3_MB}M" "$IMG_MUSIC_PATH" || {
+  create_sparse_image "$IMG_MUSIC_PATH" "$P3_MB" || {
     echo "Error: Failed to create Music image file"
     exit 1
   }
@@ -1320,7 +1320,10 @@ echo "Archive directory at: $ARCHIVE_DIR"
 
 # ===== Configure Samba for authenticated user =====
 # Add user to Samba with configured password
-(echo "$SAMBA_PASS"; echo "$SAMBA_PASS") | sudo smbpasswd -s -a "$TARGET_USER" || true
+if ! printf '%s\n' "$SAMBA_PASS" "$SAMBA_PASS" | sudo smbpasswd -s -a "$TARGET_USER"; then
+  echo "Could not set the file sharing password. Check Samba and rerun setup."
+  exit 1
+fi
 
 # Backup smb.conf
 SMB_CONF="/etc/samba/smb.conf"
@@ -1757,14 +1760,6 @@ if [ ! -f "$SWAP_FILE" ]; then
   # Enable swap now
   swapon "$SWAP_FILE" 2>/dev/null || echo "  Note: Swap enabled, will activate on reboot"
 
-  # Clean up temporary swapfile from optimize_memory_for_setup if it exists
-  if [ -f "/swapfile" ] && [ "$SWAP_FILE" != "/swapfile" ]; then
-    echo "  Cleaning up temporary /swapfile..."
-    swapoff /swapfile 2>/dev/null || true
-    rm -f /swapfile
-    echo "  ✓ Temporary swapfile removed"
-  fi
-
 else
   echo "  Swapfile already exists at $SWAP_FILE"
 
@@ -1776,19 +1771,19 @@ else
     echo "  ✓ Swap will be enabled automatically on boot"
   fi
 
-  # Clean up temporary swapfile from optimize_memory_for_setup if it exists
-  if [ -f "/swapfile" ] && [ "$SWAP_FILE" != "/swapfile" ]; then
-    echo "  Cleaning up temporary /swapfile..."
-    swapoff /swapfile 2>/dev/null || true
-    rm -f /swapfile
-    echo "  ✓ Temporary swapfile removed"
-  fi
-
   # Enable swap if not already active
   if ! swapon --show 2>/dev/null | grep -q "$SWAP_FILE"; then
     echo "  Enabling swap..."
     swapon "$SWAP_FILE" 2>/dev/null || true
   fi
+fi
+
+# Clean up temporary swapfile only if created by this run and not used for persistent swap
+if [[ -f /swapfile && $CREATED_SWAPFILE == 1 && $SWAP_FILE != /swapfile ]]; then
+  echo "  Cleaning up temporary /swapfile..."
+  swapoff /swapfile 2>/dev/null || true
+  rm -f /swapfile
+  echo "  ✓ Temporary swapfile removed"
 fi
 
 # ===== Disable Raspberry Pi OS Swap Management (we manage our own swap) =====
@@ -1875,12 +1870,12 @@ mkdir -p "$TEMP_MOUNT/LightShow"  # Also ensure LightShow folder exists
 echo "Migrating existing WAV files to Chimes folder..."
 MIGRATED_COUNT=0
 for wavfile in "$TEMP_MOUNT"/*.wav "$TEMP_MOUNT"/*.WAV; do
-  if [ -f "$wavfile" ]; then
+  if [[ -f $wavfile && ! -e "$TEMP_MOUNT/Chimes/${wavfile##*/}" ]]; then
     filename=$(basename "$wavfile")
     # Skip LockChime.wav (case-insensitive)
     if [[ "${filename,,}" != "lockchime.wav" ]]; then
       echo "  Moving $filename to Chimes/"
-      mv "$wavfile" "$TEMP_MOUNT/Chimes/"
+      mv -n "$wavfile" "$TEMP_MOUNT/Chimes/"
       MIGRATED_COUNT=$((MIGRATED_COUNT + 1))
     fi
   fi
@@ -1933,9 +1928,19 @@ echo
 echo "Installation complete."
 echo " - present script: $GADGET_DIR/scripts/present_usb.sh"
 echo " - edit script:    $GADGET_DIR/scripts/edit_usb.sh"
-echo " - web UI:         http://<pi_ip>/  (service: gadget_web.service)"
+port=":$WEB_PORT"
+if [[ $WEB_PORT == 80 ]]; then port=""; fi
+host=$(hostname -s 2>/dev/null || echo teslausb)
+echo "Open the dashboard after startup at http://$host.local$port/"
+for address in $(hostname -I 2>/dev/null || true); do
+  [[ $address == [fF][eE][89aAbB]?:* ]] && continue
+  [[ $address == *:* ]] && address="[$address]"
+  echo "  http://$address$port/"
+done
+echo "Then run sudo python3 scripts/web/incident.py setup from $GADGET_DIR"
+echo "Open Settings and check recording, storage and network sharing."
 echo " - gadget auto-present on boot: present_usb_on_boot.service (with optional cleanup)"
-echo "Samba shares: use user '$TARGET_USER' and the password set in SAMBA_PASS"
+echo "Samba shares: use user '$TARGET_USER' and your file sharing password"
 echo
 echo "System reliability:"
 watchdog_status=0
