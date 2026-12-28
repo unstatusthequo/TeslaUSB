@@ -90,6 +90,7 @@ this table is also a map of where each topic **will** be documented.
 | Telemetry / SEI parsing        | `subsystems/TELEMETRY_AND_SEI.md` *(Wave 3)*                         |
 | Local status, position, trip search and incident record format | [`LOCAL_INTERFACES.md`](LOCAL_INTERFACES.md) |
 | Power-loss and recovery tests  | [`POWER_RECOVERY.md`](POWER_RECOVERY.md)                             |
+| Test results and review history for changelog entries | [`CHANGE_EVIDENCE.md`](CHANGE_EVIDENCE.md) |
 
 ---
 
