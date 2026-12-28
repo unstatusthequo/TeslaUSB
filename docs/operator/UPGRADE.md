@@ -7,9 +7,10 @@ account for upgrade and rollback. Start in the TeslaUSB installation directory.
 ## Review the plan
 
 1. Run `bash upgrade.sh --preflight` on trusted, unmetered Wi-Fi.
-   The script saves a temporary private copy of your settings. Git fetches
-   into `.git`. A download installation unpacks the archive in temporary
-   storage. Neither path replaces installed files during this check.
+   The script saves a private copy of your settings and fetches the Git
+   revision or unpacks the download in temporary storage. Preflight leaves
+   the installation, including `.git`, unchanged. The plan marks completed
+   steps. If recovery is pending or space is low, it stops before downloading.
 2. Check the method, old and new revisions, and ordered writes. Git shows
    commit IDs. Download installs show fingerprints of the local files to
    replace and the incoming archive.
@@ -40,13 +41,20 @@ The private sibling directory named after the installation with
 `_rollback` appended holds one active point. Keep it private. It contains
 the original settings, including credentials. Each confirmed upgrade
 replaces the point. Git restores the recorded commit and discards tracked
-edits. Keep the local Git objects. Download installs restore the files
-replaced by the archive and remove unchanged files it added. Both restore
-the original settings bytes, owner, group, and permissions.
+edits. The local ref `refs/teslausb/rollback` keeps that commit available.
+Download installs restore the files replaced by the archive and remove
+unchanged files it added. After an interruption they remove even partial
+additions. Both restore the original settings bytes, owner, group, and
+permissions.
 
-If the installed script cannot start, run the recovery copy from the
-installation directory with
-`python3 "${PWD}_rollback/current/upgrade.py" --rollback`.
+The launcher uses the private recovery copy for rollback, even if the
+installed Python helper is damaged. If the launcher itself cannot start,
+run this from the installation directory with the same account.
+
+```sh
+python3 "$(pwd -P)_rollback/current/upgrade.py" "$(pwd -P)" --rollback
+```
+
 Rollback leaves images, recordings, thumbnails, databases, and USB state
 in place. It cannot undo setup, operating system changes, or media damage.
 

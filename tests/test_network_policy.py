@@ -236,6 +236,8 @@ def test_install_refuses_unknown_wifi_before_fetch(tmp_path, script):
     services = tmp_path / "scripts/web/services"
     services.mkdir(parents=True)
     shutil.copy(policy.__file__, services)
+    if script == "upgrade.sh":
+        shutil.copy(ROOT / "scripts/web/upgrade.py", services.parent)
     (tmp_path / ".git").mkdir()
     for command in ["git", "curl", "nmcli", "systemctl", "apt-get", "swapoff", "swapon"]:
         path = tmp_path / command

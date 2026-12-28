@@ -216,9 +216,20 @@ esac
     stub.chmod(0o755)
     if mode == "trusted":
         (tmp_path / "approved").touch()
+    command = ["bash", script]
+    if script == "upgrade.sh":
+        services = tmp_path / "scripts/web/services"
+        services.mkdir(parents=True)
+        for name in ("network_policy.py", "trusted_wifi.py"):
+            (services / name).write_text(
+                "import os, sys\nos.execv('./python3', ['./python3', __file__])\n")
+        command = [sys.executable, "-c",
+                   f"import sys; sys.path.insert(0, {str(ROOT / 'scripts/web')!r}); "
+                   "from upgrade import Upgrade, Path; Upgrade(Path('.')).network_gate(True); "
+                   "open('trace', 'a').write('admitted\\n')"]
     master, slave = pty.openpty()
     try:
-        result = subprocess.run(["bash", script], cwd=tmp_path,
+        result = subprocess.run(command, cwd=tmp_path,
                                 stdin=subprocess.DEVNULL if mode == "no_stdin" else slave,
                                 stdout=subprocess.PIPE if mode == "no_stdout" else slave,
                                 env=dict(os.environ, MODE=mode, PATH=f"{tmp_path}:{os.environ['PATH']}"),

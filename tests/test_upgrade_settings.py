@@ -1,5 +1,5 @@
 """Run both upgrade transports without network access or setup."""
-import json
+import ast
 import re
 import os
 from pathlib import Path
@@ -57,7 +57,7 @@ def test_callback_retry(tmp_path, monkeypatch, capsys):
     import carry_settings
     from helpers import config_updater
 
-    def retry(callback):
+    def retry(callback, *, lock_fd):
         callback({})
         callback({'kept': 1})
 
@@ -109,6 +109,8 @@ if len(sys.argv) > 1:
     (install / 'usb_cam.img').write_bytes(b'original image')
     (install / 'state.txt').write_text('present' if fault == 'preview' else 'edit')
     config = install / 'config.yaml'
+    (release / 'new').mkdir()
+    (release / 'new/module.py').write_text('added')
     if fault == 'longer':
         with (release / 'upgrade.sh').open('a') as script:
             script.write('\n' * 8192 + 'exit 42\n')
@@ -126,6 +128,9 @@ for name in ('config.yaml', 'config.yaml.previous'):
         (release / 'usb_cam.img').write_bytes(b'unexpected replacement')
     if fault == 'blocked':
         (tmp_path / 'install_rollback').symlink_to(install)
+    if fault == 'space':
+        (tmp_path / 'sitecustomize.py').write_text(
+            'import shutil\ndef fail(*a, **kw): raise OSError(28, "full")\nshutil.copyfile = fail')
     if fault == 'low':
         (tmp_path / 'sitecustomize.py').write_text(
             'import shutil, types\nshutil.disk_usage = lambda path: types.SimpleNamespace(free=1)')
@@ -161,12 +166,15 @@ for name in ('config.yaml', 'config.yaml.previous'):
             archive.add(release, arcname='release')
 
     commands = {
-        'cat': 'if [ "$FAULT" = space ]; then echo partial; exit 1; fi; exec /bin/cat "$@"',
         'stat': 'exit 99',
         'sudo': 'test "$PWD" = "$FIX/install"; test "$1" = ./setup_usb.sh; touch "$FIX/setup"; exit',
         'chmod': 'if [ "$FAULT:$1" = late:+x ]; then exit 1; fi; exec /bin/chmod "$@"',
         'git': '''
+if [ "$1" = -c ]; then test "$2" = gc.auto=0; shift 2; fi
 case "$1" in
+  init|update-ref|read-tree) exit ;;
+  remote) echo origin; exit ;;
+  fetch) exit ;;
   rev-parse) if [ "$2" = HEAD ]; then printf "%040d" 1; else printf "%040d" 2; fi; exit ;;
   show) exec /bin/cat "$FIX/release/config.yaml" ;;
   ls-tree) if [ "$FAULT" = media ]; then printf "100644 blob x 1234\\tusb_cam.img\\0"; fi
@@ -179,7 +187,7 @@ case "$1" in
     [ "$3" = "$(printf '%040d' 2)" ]
     [ "$FAULT" != reset_fail ] || exit 1
     /bin/cp "$FIX/release/config.yaml" "$FIX/release/cleanup.sh" . ;;
-  fetch|ls-files) exit ;;
+  ls-files) exit ;;
   *) exit 1 ;;
 esac
 ''',
@@ -191,7 +199,11 @@ esac
         path = tmp_path / name
         path.write_text('#!/bin/sh\nset -e\n' + command + """
 if [ "$FAULT" = kill ]; then kill -KILL "$UPGRADE_PID"; kill -KILL "$PPID"; fi
-if [ "$FAULT" = interrupt ]; then kill -TERM "$PPID"; fi
+if [ "$FAULT" = interrupt ] || [ "$FAULT" = sigint ]; then
+    if [ "$FAULT" = sigint ]; then kill -INT "$PPID"; else kill -TERM "$PPID"; fi
+    sleep 0.4
+    echo orphan > cleanup.sh
+fi
 if [ "$FAULT" = restore_fail ]; then
     mkdir "$FIX/install/blocked"
     /bin/mv "$FIX/install/config.yaml" "$FIX/install/blocked/"
@@ -207,10 +219,10 @@ fi
     if fault == 'dash':
         (tmp_path / '-temp').mkdir()
         env['TMPDIR'] = '-temp'
-    if fault == 'low':
+    if fault in ('space', 'low'):
         env['PYTHONPATH'] = str(tmp_path)
     args = ['--yes']
-    if fault in ('clean', 'setup'):
+    if fault in ('clean', 'setup', 'eof', 'spaces'):
         args = []
     if fault in ('preview', 'empty_preview'):
         args = ['--preflight']
@@ -219,7 +231,7 @@ fi
     if fault == 'kill':
         command = ['bash', '-c', 'export UPGRADE_PID=$$; exec "$@"', 'bash', *command]
     result = subprocess.run(command, cwd=tmp_path, env=env,
-                            input='y\n' if fault == 'setup' else 'n\n', text=True,
+                            input={'setup': 'y\n', 'spaces': ' yes  \n', 'eof': ''}.get(fault, 'n\n'), text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
     output = result.stdout
     assert SECRET not in output
@@ -227,6 +239,7 @@ fi
     assert not list(install.glob('.config-restore.*'))
     if fault != 'kill':
         assert not list(tmp_path.rglob('teslausb-config.*'))
+        assert not list(tmp_path.glob('teslausb-release.*'))
     if fault in ('clean', 'preview', 'empty_preview', 'blocked', 'invalid', 'low'):
         assert tree == snapshot(install)
         assert not (tmp_path / 'install_rollback/current').exists()
@@ -234,6 +247,8 @@ fi
         assert result.returncode != 0 and not (tmp_path / 'checked').exists()
         message = 'outside the installation' if fault == 'inside' else 'Cannot save'
         assert message in output
+    elif fault in ('low', 'blocked'):
+        assert not (tmp_path / 'checked').exists()
     else:
         assert (tmp_path / 'checked').exists(), output
     return config, before, original, defaults, result.returncode, output
@@ -289,7 +304,7 @@ def test_restore_failure(tmp_path):
 
 
 @pytest.mark.parametrize('transport', ['git', 'curl'])
-@pytest.mark.parametrize('fault', ['none', 'write', 'interrupt', 'invalid'])
+@pytest.mark.parametrize('fault', ['none', 'write', 'interrupt', 'sigint', 'invalid'])
 def test_upgrade(tmp_path, transport, fault):
     config, before, original, defaults, status, output = run_upgrade(tmp_path, transport, fault, 0o644)
     if fault == 'none':
@@ -327,6 +342,9 @@ def checks_from(output):
 @pytest.mark.parametrize('fault', ['preview', 'empty_preview', 'blocked', 'low'])
 def test_preflight(tmp_path, transport, fault):
     _, _, _, _, status, output = run_upgrade(tmp_path, transport, fault)
+    if fault in ('low', 'blocked'):
+        assert status == 1 and checks_from(output) == {('space' if fault == 'low' else 'rollback'): 'block'}
+        return
     assert checks_from(output) == {
         'configuration': 'ok' if fault == 'empty_preview' else 'warn',
         'recording': 'warn' if fault == 'preview' else 'ok',
@@ -334,14 +352,17 @@ def test_preflight(tmp_path, transport, fault):
         'rollback': 'block' if fault == 'blocked' else 'ok',
     }
     assert status == int(fault in ('blocked', 'low'))
-    assert re.search(r'^Upgrade plan \((git|download)\): \S+ -> \S+$', output, re.M)
+    fingerprint = r'[0-9a-f]{12}'
+    old, new = ('', '') if transport == 'git' else ('local-', 'archive-')
+    assert re.search(rf'^Upgrade plan .*: {old}{fingerprint} -> {new}{fingerprint}$', output, re.M)
+    assert len(re.findall(r'^  [12]\. .*already done', output, re.M)) == 2
     assert re.search(r'^Disk-writing steps:\n  1\. ', output, re.M)
     if fault == 'preview':
         assert 'parked' in output and 'interrupts recording' in output
         assert re.search(r'^Settings carried: .*offline_ap\.passphrase', output, re.M)
         assert re.search(r'^Settings dropped: .*removed', output, re.M)
         assert re.search(r'^New settings with defaults: .*network\.web_port', output, re.M)
-        assert 'Setting not carried: mapping.enabled (type changed)' in output
+        assert 'Setting not carried: mapping.enabled (type changed from str to bool)' in output
 
 
 def rerun(tmp_path, option):
@@ -431,3 +452,63 @@ def test_release_cannot_replace_media(tmp_path, transport):
     assert config.read_bytes() == original
     assert (config.parent / 'usb_cam.img').read_bytes() == b'original image'
     assert not (tmp_path / 'install_rollback').exists()
+
+
+@pytest.mark.parametrize('fault', ['spaces', 'eof'])
+def test_confirmation(tmp_path, fault):
+    config, _, original, _, status, output = run_upgrade(tmp_path, 'curl', fault)
+    assert status == 0, output
+    assert (config.read_bytes() == original) == (fault == 'eof')
+
+
+def test_launcher_and_recovery_paths():
+    launcher = (ROOT / 'upgrade.sh').read_text()
+    assert 'exec python3' in launcher and 'git fetch' not in launcher
+    assert '$(pwd -P)_rollback' in (ROOT / 'docs/operator/UPGRADE.md').read_text()
+    source = (ROOT / 'scripts/web/upgrade.py').read_text()
+    ast.parse(source, feature_version=(3, 11))
+    assert 'Path.cwd()' not in source
+
+
+@pytest.mark.parametrize('name,allowed', [
+    ('USB.IMG', False), ('data/sub/clip.MP4', False), ('data/db.SQLITE', False),
+    ('tests/fixtures/clip.mp4', True), ('scripts/thumbnails/test.py', True),
+    ('tests/cert.pem', True), ('../outside', False), ('link', False), ('hard', False),
+])
+def test_release_path(tmp_path, name, allowed):
+    from upgrade import check_path
+    (tmp_path / 'target').touch()
+    (tmp_path / 'link').symlink_to('target')
+    os.link(tmp_path / 'target', tmp_path / 'hard')
+    if allowed:
+        check_path(tmp_path, name)
+    else:
+        with pytest.raises(ValueError, match='Unsafe release path'):
+            check_path(tmp_path, name)
+
+
+def test_archive_root_and_atomic_restore(tmp_path, monkeypatch):
+    from upgrade import extract
+    path = tmp_path / 'file'
+    path.write_text('old')
+    path.chmod(0o664)
+    archive = tmp_path / 'backup.tar'
+    with tarfile.open(archive, 'w') as tar:
+        tar.add(path, arcname='file')
+    with pytest.raises(ValueError, match='archive'):
+        extract(tmp_path, archive, tmp_path, release=True)
+    path.write_text('new')
+    path.chmod(0o444)
+    with path.open() as original:
+        monkeypatch.delattr(tarfile, 'data_filter', raising=False)
+        extract(tmp_path, archive, tmp_path)
+        assert original.read() == 'new'
+    assert path.read_text() == 'old' and path.stat().st_mode & 0o777 == 0o664
+
+
+@pytest.mark.parametrize('drop', [True, False])
+def test_warning_only_names_relevant_changes(tmp_path, drop):
+    from upgrade import configuration_detail
+    detail = configuration_detail({'dropped': ['x'] if drop else [], 'skipped': [] if drop else ['x']})
+    assert ('Dropped' in detail) == drop
+    assert ('type changes' in detail) != drop
