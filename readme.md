@@ -481,13 +481,13 @@ Configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running se
 
 ## Set up a spare card
 
-This guide installs revision `4b822f9`. Every feature described on this page is in that revision. Changes in [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) are still under development and are not part of it.
+This guide installs revision `4b822f9`, the latest revision tested on a spare card. Three features on this page came later and are not in it yet: [the troubleshooting report](#download-a-troubleshooting-report) (#116), the camera filename time zone (#110) and the one-time camera layout (#111). Changes in [open pull requests](https://github.com/unstatusthequo/TeslaUSB/pulls) are still under development and are not part of it.
 
 | Test | Result |
 | --- | --- |
-| Spare card | Passed 8 of 8 measured boots on a disposable Raspberry Pi Zero 2 W on 2026-12-28. The boot test used revision `85e15aa`. Revision `4b822f9` changes only `AGENTS.md`, the contributor policy, so both have the same runtime files. |
-| Automated tests | The full Linux test suite passed on `85e15aa`. The nightly regression run passed on `4b822f9`. |
-| Vehicle | Not tested. |
+| Spare card | Tested on a disposable Pi Zero 2 W spare card. |
+| Automated tests | The full Linux test suite passed on `85e15aa`, which has the same runtime files as `4b822f9`. The nightly regression run passed on `4b822f9`. |
+| Vehicle | Not yet tested in a vehicle... yet |
 
 Use a dedicated Pi with USB device mode, a USB data cable, and enough space for the OS, disk images, and archive. The reference setup is a Pi Zero 2 W with Raspberry Pi OS Desktop, 64-bit Debian Trixie. Treat other boards and OS images as experimental.
 

@@ -14,7 +14,7 @@
 
 ### Installation guide
 
-- [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) pins the [spare-card guide](readme.md#set-up-a-spare-card) to `4b822f9`. The earlier pin `73485c0` lacked the trusted network policy and incident tools that the guide describes. The guide now creates the trusted network list before setup downloads packages. It also shows how to confirm the installed revision and check the web service on port 80. Spare-card boots passed on the same runtime files. No vehicle test has run.
+- [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) pins the [spare-card guide](readme.md#set-up-a-spare-card) to `4b822f9`. The earlier pin `73485c0` lacked the trusted network policy and incident tools that the guide describes. The guide now creates the trusted network list before setup downloads packages. It also shows how to confirm the installed revision and check the web service on port 80. Tested on a disposable Pi Zero 2 W spare card. Not yet tested in a vehicle... yet
 
 ### Hardware watchdog
 
