@@ -196,12 +196,16 @@ def test_failed_first_save(console, monkeypatch, failure):
 ])
 def test_interactive_gate(tmp_path, script, mode, expected):
     source = (ROOT / script).read_text()
-    source = source[:source.index('\npython3 "$POLICY"\n')]
+    if script == "setup_usb.sh":
+        source = source.split("  if (( ! GUIDED )); then", 1)[0] + "fi\n"
+    else:
+        source = source.split('\npython3 "$POLICY"\n', 1)[0] + '\npython3 "$POLICY"\n'
     path = tmp_path / script
-    path.write_text(source + '\npython3 "$POLICY"\necho admitted >> trace\n')
+    path.write_text(source + 'echo admitted >> trace\n')
     stub = tmp_path / "python3"
     stub.write_text("""#!/bin/sh
 case "$1" in
+  -I) test "$3" = --preflight ;;
   */trusted_wifi.py)
     echo guide >> trace
     case "$MODE" in
