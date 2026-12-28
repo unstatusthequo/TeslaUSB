@@ -9,7 +9,7 @@
             <p>Each conflict groups local archive jobs for one clip path.
                A backlog or an offline drive alone does not count as a conflict.</p>
             <p id="conflict-connect">Open this page directly over HTTPS or through an SSH tunnel
-               to localhost to review clips. See the README for setup.</p>
+               to localhost to review clips. See docs/operator/ARCHIVE.md, "Enable owner access".</p>
             <form id="conflict-unlock" autocomplete="off" hidden>
                 <label for="conflict-key">Archive review key</label>
                 <div class="review-controls">
@@ -17,7 +17,7 @@
                            autocomplete="off" required pattern="[a-f0-9]{64}" title="64 lowercase hexadecimal characters">
                     <button class="btn btn-primary" type="submit">Unlock</button>
                 </div>
-                <p>Read <code>/etc/teslausb/archive-review.key</code> on the Pi. See the README for setup.</p>
+                <p>Read <code>/etc/teslausb/archive-review.key</code> on the Pi. See docs/operator/ARCHIVE.md, "Enable owner access".</p>
             </form>
             <div class="review-controls">
                 <button class="btn btn-secondary" type="button" id="conflict-refresh">Refresh</button>
