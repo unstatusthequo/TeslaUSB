@@ -50,7 +50,7 @@ Pi, a disposable card and an isolated USB host. Keep uploads off. Use only
 synthetic clips with known lengths, camera names, sequence numbers and SHA-256
 hashes. Keep the manifest and a clean card image on a separate machine.
 
-1. Record the revision, Pi model, OS, card and image sizes. [Verify ownership](../../readme.md#check-the-hardware-watchdog)
+1. Record the revision, Pi model, OS, card and image sizes. [Verify ownership](../operator/MAINTENANCE.md#check-the-hardware-watchdog)
    before and after fresh setup, repeated setup, upgrade and orderly reboot.
    Record the actual timeout and any competing opens or fallback starts.
    Use a stopwatch or a monotonic host clock. Start at power-on. Record USB
@@ -68,7 +68,7 @@ hashes. Keep the manifest and a clean card image on a separate machine.
 4. Repeat from a clean baseline for each cut during a synthetic recording,
    an archive copy and recovery of an unfinished copy. Restart twice per
    case. Inspect **Previous Session**, the image report and archive recovery
-   status. Check the [service logs](../../readme.md#upgrade-or-recover) for
+   status. Check the [service logs](../operator/MAINTENANCE.md#upgrade-or-recover) for
    watchdog resets. Leave watchdog protection enabled throughout.
 5. After each run, stop writes and shut down before offline inspection.
    Compare completed files with the manifest. Log missing sequence numbers,

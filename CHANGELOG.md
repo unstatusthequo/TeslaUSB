@@ -6,7 +6,7 @@
 
 - [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) keeps owner settings, file permissions and ownership on Git and direct-download upgrades. If the settings merge fails, the script restores the original `config.yaml` and stops.
 
-- [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#set-up-a-spare-card) through private passwords, fallback Wi-Fi, Music and drive sizing. Reruns keep existing images. Confirm settings before sizing. Declining the sizes keeps the saved settings.
+- [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#install) through private passwords, fallback Wi-Fi, Music and drive sizing. Reruns keep existing images. Confirm settings before sizing. Declining the sizes keeps the saved settings.
 
 - [#108](https://github.com/unstatusthequo/TeslaUSB/issues/108) adds a [trusted Wi-Fi guide](docs/operator/HOTSPOT.md) before setup and upgrade downloads. Choose saved profiles by name, set hotspot limits and confirm replacements without losing spent usage.
 
@@ -30,11 +30,11 @@
 
 ### Installation guide
 
-- [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) pins the [spare-card guide](readme.md#set-up-a-spare-card) to `4b822f9`. The earlier pin `73485c0` lacked the trusted network policy and incident tools that the guide describes. The guide now creates the trusted network list before setup downloads packages. It also shows how to confirm the installed revision and check the web service on port 80. Tested on a disposable Pi Zero 2 W spare card. Not yet tested in a vehicle... yet
+- [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) pins the [spare-card guide](readme.md#install) to `4b822f9`. The earlier pin `73485c0` lacked the trusted network policy and incident tools that the guide describes. The guide now creates the trusted network list before setup downloads packages. It also shows how to confirm the installed revision and check the web service on port 80. Tested on a disposable Pi Zero 2 W spare card. Not yet tested in a vehicle... yet
 
 ### Hardware watchdog
 
-- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](docs/operator/MAINTENANCE.md#check-the-hardware-watchdog) before rerunning setup.
 - Upgrades preserve load limits and service enablement. Setup recognizes both 60-second templates and the 90-second template. It preserves custom monitoring and reports conflicting device claims. A temporary check before the first daemon start lets recognized upgrades keep load checks when systemd takes ownership. It checks ownership before migrating a configuration, starts an enabled monitor if needed and checks again. Setup and cleanup avoid automatic package removal so that existing monitoring stays installed.
 - Fresh installations rely on systemd and add no load-triggered reboots. An application can stall while systemd continues feeding the hardware watchdog. Verification on both Bookworm and Trixie remains open.
 
@@ -52,7 +52,7 @@
 
 ### Offline trip search
 
-- [#23](https://github.com/unstatusthequo/TeslaUSB/issues/23) adds a [local trip timeline](readme.md#search-a-trip-offline) for owners with location and media access. Filter by vehicle, date, rectangle and event. Review parking and gaps, play a matching camera or preview preservation of that clip across cameras.
+- [#23](https://github.com/unstatusthequo/TeslaUSB/issues/23) adds a [local trip timeline](docs/contributor/LOCAL_INTERFACES.md#search-a-trip-offline) for owners with location and media access. Filter by vehicle, date, rectangle and event. Review parking and gaps, play a matching camera or preview preservation of that clip across cameras.
 
 ### Metered hotspots
 
@@ -60,11 +60,11 @@
 
 ### Last recorded position
 
-- [#21](https://github.com/unstatusthequo/TeslaUSB/issues/21) adds an [optional clip position](readme.md#read-the-last-recorded-position) for separately paired clients. The display shows when the clip recorded the position, when the owner observed it and how old it is. Owners can hide private zones, limit retention, pause sharing and purge the cached position.
+- [#21](https://github.com/unstatusthequo/TeslaUSB/issues/21) adds an [optional clip position](docs/contributor/LOCAL_INTERFACES.md#read-the-last-recorded-position) for separately paired clients. The display shows when the clip recorded the position, when the owner observed it and how old it is. Owners can hide private zones, limit retention, pause sharing and purge the cached position.
 
 ### Offline incident preservation
 
-- [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](readme.md#preserve-an-incident-offline) before use.
+- [#14](https://github.com/unstatusthequo/TeslaUSB/issues/14) adds a loopback-only **Preserve incident** button and an administrator CLI. Requests survive restarts, merge overlapping taps and report missing camera intervals. Each saved clip uses the signed vault. Check the [setup and timing limits](docs/operator/INCIDENTS.md#preserve-an-incident-offline) before use.
 
 ### Portable incident exports
 
@@ -90,23 +90,23 @@
 
 ### Local status service
 
-- [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](readme.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.
+- [#18](https://github.com/unstatusthequo/TeslaUSB/issues/18) adds an [in-process status service](docs/contributor/LOCAL_INTERFACES.md#read-status-from-a-local-client) for paired clients. It reports recording health, observation age, archive backlog and storage from a published snapshot. Polls never refresh the data. The service opens no listener.
 
 ### Storage forecast
 
-- [#9](https://github.com/unstatusthequo/TeslaUSB/issues/9) adds [recording and local archive estimates](readme.md#check-storage-and-catch-up-time) and a redacted JSON download to Settings. The event player estimates temporary ZIP space. A separate offline command checks sequential read speed on a write-locked spare SD card.
+- [#9](https://github.com/unstatusthequo/TeslaUSB/issues/9) adds [recording and local archive estimates](docs/operator/RECORDING_AND_STORAGE.md#check-storage-and-catch-up-time) and a redacted JSON download to Settings. The event player estimates temporary ZIP space. A separate offline command checks sequential read speed on a write-locked spare SD card.
 
 ### Storage warnings
 
-- [#44](https://github.com/unstatusthequo/TeslaUSB/issues/44) adds optional [manufacturer health reports](readme.md#enable-manufacturer-health-reports) for pinned Swissbit S-56u cards and native PCIe NVMe drives to the local storage snapshot. Both readers default to off.
+- [#44](https://github.com/unstatusthequo/TeslaUSB/issues/44) adds optional [manufacturer health reports](docs/operator/RECORDING_AND_STORAGE.md#enable-manufacturer-health-reports) for pinned Swissbit S-56u cards and native PCIe NVMe drives to the local storage snapshot. Both readers default to off.
 
-- [#41](https://github.com/unstatusthequo/TeslaUSB/issues/41) adds a read-only [Storage Health dashboard](readme.md#check-storage-health) to Settings. It ranks risks, shows observation ages and the latest verified backup, and suggests safe next steps.
+- [#41](https://github.com/unstatusthequo/TeslaUSB/issues/41) adds a read-only [Storage Health dashboard](docs/operator/RECORDING_AND_STORAGE.md#check-storage-health) to Settings. It ranks risks, shows observation ages and the latest verified backup, and suggests safe next steps.
 
-- [#40](https://github.com/unstatusthequo/TeslaUSB/issues/40) adds [passive storage checks](readme.md#what-the-storage-monitor-observes). The web service keeps local warnings for disk errors, read-only mounts, repeated repairs and slow writes. It tracks space and power separately.
+- [#40](https://github.com/unstatusthequo/TeslaUSB/issues/40) adds [passive storage checks](docs/operator/RECORDING_AND_STORAGE.md#what-the-storage-monitor-observes). The web service keeps local warnings for disk errors, read-only mounts, repeated repairs and slow writes. It tracks space and power separately.
 
 ### Recording status
 
-- [#8](https://github.com/unstatusthequo/TeslaUSB/issues/8) adds [Recording Status](readme.md#check-the-cameras) to Settings. It shows the last closed clip for each expected camera, the age of the observation and recent gaps. It reads the existing recording view without changing USB mode, mounts or the watchdog.
+- [#8](https://github.com/unstatusthequo/TeslaUSB/issues/8) adds [Recording Status](docs/operator/RECORDING_AND_STORAGE.md#check-the-cameras) to Settings. It shows the last closed clip for each expected camera, the age of the observation and recent gaps. It reads the existing recording view without changing USB mode, mounts or the watchdog.
 
 ### Cloud backups
 
@@ -116,29 +116,29 @@
 
 ### Filesystem checks
 
-- [#38](https://github.com/unstatusthequo/TeslaUSB/issues/38) makes `disk_images.boot_fsck_enabled` control bounded read-only validation before USB connects. Existing `false` settings remain disabled. Settings reports unresolved checks. The [offline recovery command](readme.md#recover-an-image-offline) replaces in-place repair and needs space for a full copy.
+- [#38](https://github.com/unstatusthequo/TeslaUSB/issues/38) makes `disk_images.boot_fsck_enabled` control bounded read-only validation before USB connects. Existing `false` settings remain disabled. Settings reports unresolved checks. The [offline recovery command](docs/operator/MAINTENANCE.md#recover-an-image-offline) replaces in-place repair and needs space for a full copy.
 
 ### Local archive
 
-- [#71](https://github.com/unstatusthequo/TeslaUSB/issues/71) prevents archive retries from overwriting recordings. The worker reuses an exact match and reports different or missing source evidence in [Archive conflicts](readme.md#review-local-archive-conflicts), even for a single job. It requests indexing only after the copy and queue updates are durable.
-- [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13) signs new incident selections and links protection, export and release receipts. [Initialize a key](readme.md#lock-originals-in-the-incident-vault) before the first preview. Save the public key and incident checkpoints separately for [offline verification](readme.md#verify-a-signed-incident-offline). Existing selections remain unsigned.
-- [#12](https://github.com/unstatusthequo/TeslaUSB/issues/12) adds an [offline incident vault](readme.md#lock-originals-in-the-incident-vault). Administrators can preview, protect and recheck original clips, retry interrupted copies and explicitly release a selection. Cleanup skips the vault and saved conflict copies.
-- [#10](https://github.com/unstatusthequo/TeslaUSB/issues/10) adds [automatic SD preservation for opaque clips](readme.md#recover-an-opaque-sd-snapshot). TeslaUSB verifies the copy byte for byte and stores it under `.opaque/` in the archive. Incomplete MP4s still have to pass the existing recording checks. Private snapshots require manual cleanup.
-- [#70](https://github.com/unstatusthequo/TeslaUSB/issues/70) keeps disputed archive files through cleanup until the worker resolves the [archive conflict](readme.md#review-local-archive-conflicts). Cleanup skips files that change during a pass or whose conflict status it cannot verify.
-- [#59](https://github.com/unstatusthequo/TeslaUSB/issues/59) adds a local archive conflict count to System Health. Owners can [review the evidence](readme.md#review-local-archive-conflicts), recheck jobs or preserve each available version without replacing footage. Set up the owner key and a protected connection before review.
+- [#71](https://github.com/unstatusthequo/TeslaUSB/issues/71) prevents archive retries from overwriting recordings. The worker reuses an exact match and reports different or missing source evidence in [Archive conflicts](docs/operator/ARCHIVE.md#review-local-archive-conflicts), even for a single job. It requests indexing only after the copy and queue updates are durable.
+- [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13) signs new incident selections and links protection, export and release receipts. [Initialize a key](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault) before the first preview. Save the public key and incident checkpoints separately for [offline verification](docs/operator/INCIDENTS.md#verify-a-signed-incident-offline). Existing selections remain unsigned.
+- [#12](https://github.com/unstatusthequo/TeslaUSB/issues/12) adds an [offline incident vault](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault). Administrators can preview, protect and recheck original clips, retry interrupted copies and explicitly release a selection. Cleanup skips the vault and saved conflict copies.
+- [#10](https://github.com/unstatusthequo/TeslaUSB/issues/10) adds [automatic SD preservation for opaque clips](docs/operator/ARCHIVE.md#recover-an-opaque-sd-snapshot). TeslaUSB verifies the copy byte for byte and stores it under `.opaque/` in the archive. Incomplete MP4s still have to pass the existing recording checks. Private snapshots require manual cleanup.
+- [#70](https://github.com/unstatusthequo/TeslaUSB/issues/70) keeps disputed archive files through cleanup until the worker resolves the [archive conflict](docs/operator/ARCHIVE.md#review-local-archive-conflicts). Cleanup skips files that change during a pass or whose conflict status it cannot verify.
+- [#59](https://github.com/unstatusthequo/TeslaUSB/issues/59) adds a local archive conflict count to System Health. Owners can [review the evidence](docs/operator/ARCHIVE.md#review-local-archive-conflicts), recheck jobs or preserve each available version without replacing footage. Set up the owner key and a protected connection before review.
 - [#51](https://github.com/unstatusthequo/TeslaUSB/issues/51) prevents duplicate archive jobs for clips added in Edit Mode. The worker can use the recording mount after a mode switch and preserves a suspended copy before starting over on the other mount.
-- [#56](https://github.com/unstatusthequo/TeslaUSB/issues/56) reconciles older duplicate jobs as the archive worker drains the queue. Both queue readers reuse a verified archive. Pairs with conflicting evidence stay visible in the [archive recovery log](readme.md#check-the-previous-session).
+- [#56](https://github.com/unstatusthequo/TeslaUSB/issues/56) reconciles older duplicate jobs as the archive worker drains the queue. Both queue readers reuse a verified archive. Pairs with conflicting evidence stay visible in the [archive recovery log](docs/operator/MAINTENANCE.md#check-the-previous-session).
 
 ### Interrupted sessions
 
-- [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60) reads the [previous session](readme.md#check-the-previous-session) without launching another Python process and reports lookup timing and fallback reasons. The dashboard starts after the boot presentation attempt. It retries incomplete file watches and avoids starting a second watcher or repeatedly waiting on one that is still stopping. Install the updated web unit with the scripts.
+- [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60) reads the [previous session](docs/operator/MAINTENANCE.md#check-the-previous-session) without launching another Python process and reports lookup timing and fallback reasons. The dashboard starts after the boot presentation attempt. It retries incomplete file watches and avoids starting a second watcher or repeatedly waiting on one that is still stopping. Install the updated web unit with the scripts.
 
 - [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) adds **Previous Session** to System Health. TeslaUSB records shutdown separately from startup stability. Install the updated service units with the scripts. USB presentation and the web app require a durable session record.
-- The local archive worker recovers unfinished claims on restart regardless of their age. It keeps incomplete copies in `.staging/recovered/` and waits for unavailable drives. The old stale-claim age setting no longer applies. See [Check the previous session](readme.md#check-the-previous-session).
+- The local archive worker recovers unfinished claims on restart regardless of their age. It keeps incomplete copies in `.staging/recovered/` and waits for unavailable drives. The old stale-claim age setting no longer applies. See [Check the previous session](docs/operator/MAINTENANCE.md#check-the-previous-session).
 
 ### Map playback
 
-- [#10](https://github.com/unstatusthequo/TeslaUSB/issues/10) explains playback failures by camera and adds [Download original](readme.md#preserve-a-clip-that-will-not-play). An unreadable header no longer labels a file as encrypted. The player checks the selected file on demand. Manual cloud archives now include MOV, AVI, and MKV clips alongside MP4 and TS files.
+- [#10](https://github.com/unstatusthequo/TeslaUSB/issues/10) explains playback failures by camera and adds [Download original](docs/operator/ARCHIVE.md#preserve-a-clip-that-will-not-play). An unreadable header no longer labels a file as encrypted. The player checks the selected file on demand. Manual cloud archives now include MOV, AVI, and MKV clips alongside MP4 and TS files.
 
 ### Map event counts
 

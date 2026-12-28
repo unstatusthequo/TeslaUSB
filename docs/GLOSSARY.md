@@ -28,7 +28,7 @@ reset if PID 1 stops feeding the timer.
 ### Hardware watchdog
 The timer that resets the Pi if heartbeats stop. Setup requires PID 1
 to own it with an observed timeout of 60 seconds or less.
-[Check the owner and effective timeout](../readme.md#check-the-hardware-watchdog).
+[Check the owner and effective timeout](operator/MAINTENANCE.md#check-the-hardware-watchdog).
 
 ### UDC (USB Device Controller)
 The kernel interface that binds or unbinds the USB gadget from the
