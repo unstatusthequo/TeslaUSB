@@ -276,7 +276,11 @@ For details, open `http://<pi-ip>/api/system/health`. The `session` object gives
 
 ## Preserve an incident offline
 
-Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately. Check the Pi clock and the time shown in a camera filename. In `config.yaml`, set `incident.timezone` to the filename time zone, for example `America/New_York`. The default is `UTC`. The web process reads these settings at startup.
+Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately.
+
+In **Settings → Advanced settings → Camera filename time zone**, preview the zone the camera uses (default `UTC`). Compare the last closed clip with a known recording time and check the Pi clock. The browser suggests a zone offline. Travel never updates it. Confirm the zone to save `incident.timezone`. New web and CLI requests use the confirmed zone immediately. Existing requests keep their original zone and UTC window.
+
+During a repeated hour, either UTC offset can match the same filename. Check the saved clips against the incident. A skipped local time cannot match a clip.
 
 By default, **Preserve incident** requests the previous 120 seconds and the next 60 seconds. Set `before_seconds` and `after_seconds` to whole numbers between 0 and 900. At least one must be positive. Set `expected_cameras` to the angles your vehicle records. TeslaUSB expects front, back and both repeaters by default. It also collects either pillar camera when present. List both pillars explicitly to report a missing pillar even when it never appears.
 

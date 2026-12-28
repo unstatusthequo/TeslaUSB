@@ -37,6 +37,7 @@
   <section hidden id="result">
     <h2 id="state" role="status"></h2>
     <p id="summary"></p>
+    <p id="warning" role="alert"></p>
     <p id="problem"></p>
     <ul id="gaps"></ul>
     <details id="records"><summary>Signed vault IDs</summary><pre id="ids"></pre></details>
@@ -59,6 +60,7 @@ function show(report) {
   byId('result').hidden = !report;
   if (!report) return;
   byId('state').textContent = labels[report.state];
+  byId('warning').textContent = report.warning || '';
   const count = report.ids.length;
   byId('summary').textContent = `Request #${report.id} · ${stamp(report.start)} to ${stamp(report.end)} (your local time). ${count} ${count === 1 ? 'clip' : 'clips'} saved.`;
   byId('records').hidden = report.ids.length === 0;

@@ -91,10 +91,26 @@ def authorized(token):
             saved['digest'], hashlib.sha256(token.encode()).digest())
 
 
+def filename_instants(local, zone):
+    """A wall time can occur twice at rollback or never at spring-forward."""
+    first = local.replace(tzinfo=zone, fold=0)
+    second = first.replace(fold=1)
+    if first.utcoffset() == second.utcoffset():
+        return (first,)
+    return tuple(t for t in (first, second)
+                 if datetime.fromtimestamp(t.timestamp(), zone).replace(tzinfo=None) == local)
+
+
 def _report(db, row):
     if row is None:
         return None
     result = dict(row)
+    zone = ZoneInfo(row['zone'])
+    for stamp in (row['start'] - _SEGMENT + 1, row['start'], row['end'] - 1):
+        local = datetime.fromtimestamp(stamp, zone).replace(tzinfo=None)
+        if len(filename_instants(local, zone)) == 2:
+            result['warning'] = 'Repeated local hour. Filenames cannot distinguish the two times. Check the saved clips.'
+            break
     result['missing'] = json.loads(row['missing'])
     result['angles'] = row['angles'].split(',')
     result['ids'] = [r[0] for r in db.execute(
@@ -190,9 +206,10 @@ def _candidates(row):
                     if not info['angle'] or not info['filename_time']:
                         continue
                     local = datetime.fromisoformat(info['filename_time'])
-                    stamp = int(local.replace(tzinfo=zone).timestamp())
-                    if row['start'] - _SEGMENT < stamp < row['end']:
-                        found.setdefault((stamp, info['angle']), []).append(name)
+                    for instant in filename_instants(local, zone):
+                        stamp = int(instant.timestamp())
+                        if row['start'] - _SEGMENT < stamp < row['end']:
+                            found.setdefault((stamp, info['angle']), []).append(name)
         except BlockingIOError:
             raise
         except OSError:

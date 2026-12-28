@@ -56,6 +56,61 @@
         {% endif %}
     {% endwith %}
 
+    <section id="camera-clock">
+        <h3>Camera filename time zone</h3>
+        {% if clock %}
+        <p>Saved zone: <strong>{{ clock.saved }}</strong>. New web and CLI requests use the confirmed zone immediately.
+           Existing requests keep their zone.</p>
+        <p id="zone-suggestion"></p>
+        <form method="get" action="#camera-clock">
+            <label for="zone">Zone used by the camera</label>
+            <input id="zone" name="zone" list="zone-list" required value="{{ clock.choice }}"
+                   autocomplete="off" style="max-width:100%">
+            <datalist id="zone-list">
+                {% for zone in clock.zones %}<option value="{{ zone }}"></option>{% endfor %}
+            </datalist>
+            <button type="submit">Preview</button>
+        </form>
+        {% if not clock.valid %}
+        <p role="alert">Choose a listed time zone, such as America/New_York.</p>
+        {% elif not clock.sample %}
+        <p>No completed clip time available. Check Recording Status after a clip closes or verify the camera clock manually.</p>
+        {% else %}
+        <p>Last closed filename time: <code>{{ clock.sample }}</code>.
+           Local time in {{ clock.choice }} with UTC offset: {{ clock.times|join(' or ') }}.</p>
+        {% if not clock.times %}
+        <p role="alert">This time does not exist in this zone. Check the spring clock change and camera settings.</p>
+        {% elif clock.times|length == 2 %}
+        <p role="alert">Repeated local hour. Either time could match. Check which clips were saved.</p>
+        {% endif %}
+        {% if clock.times and clock.drift %}
+        <p role="alert">The sample differs from the Pi clock by over five minutes. It may be old. Check the zone and both clocks.</p>
+        {% endif %}
+        {% endif %}
+        {% if clock.valid %}
+        <form method="post" id="confirm-zone" action="{{ url_for('settings_advanced.save_filename_zone') }}">
+            <button name="confirm" value="{{ clock.choice }}">Confirm {{ clock.choice }}</button>
+        </form>
+        {% endif %}
+        <script>
+        (() => {
+            const suggestion = document.getElementById('zone-suggestion');
+            const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            suggestion.textContent = zone ? 'This browser suggests ' + zone + '. Travel never changes the saved zone.' : '';
+            if (Math.abs(Date.now() / 1000 - {{ clock.now }}) > 60) {
+                suggestion.textContent += ' Browser and Pi clocks differ by over a minute. Check both before preserving clips.';
+            }
+            document.getElementById('zone').addEventListener('input', () => {
+                const confirm = document.getElementById('confirm-zone');
+                if (confirm) confirm.hidden = true;
+            });
+        })();
+        </script>
+        {% else %}
+        <p>Cannot read saved settings. Check config.yaml before changing the time zone.</p>
+        {% endif %}
+    </section>
+
     <form method="POST" action="{{ url_for('settings_advanced.save') }}"
           id="advancedSettingsForm">
 
