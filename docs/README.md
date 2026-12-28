@@ -65,12 +65,12 @@ Runbooks and reference for people deploying and managing devices.
 | Document                                                    | When to read                                                  |
 |-------------------------------------------------------------|---------------------------------------------------------------|
 | [`operator/README.md`](operator/README.md)                  | Entry point — points you at the right runbook                  |
-
-> Additional operator runbooks (installation walkthrough, configuration
-> reference, services and timers, web interface tour, storage and
-> retention, cloud providers setup, WiFi and AP, failed jobs and health,
-> backup and recovery, upgrading, troubleshooting) are being filled in
-> across the documentation waves. See **Documentation status** below.
+| [`operator/RECORDING_AND_STORAGE.md`](operator/RECORDING_AND_STORAGE.md) | Recording Status, Storage Health and storage forecasts |
+| [`operator/ARCHIVE.md`](operator/ARCHIVE.md)                | Local archive, downloads, unplayable clips and conflicts       |
+| [`operator/INCIDENTS.md`](operator/INCIDENTS.md)            | Incident preservation, verification and export                 |
+| [`operator/MAINTENANCE.md`](operator/MAINTENANCE.md)        | Installation checks, mode switches, upgrades and recovery      |
+| [`operator/HOTSPOT.md`](operator/HOTSPOT.md)                | Trusted Wi-Fi and metered hotspots                             |
+| [`operator/ALERTS.md`](operator/ALERTS.md)                  | Private alerts                                                 |
 
 ---
 
