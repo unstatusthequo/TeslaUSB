@@ -2,13 +2,52 @@
 
 import json
 import os
-from flask import Blueprint, Response, jsonify
+import sqlite3
+from urllib.parse import urlsplit
+from flask import Blueprint, Response, abort, jsonify, request
 
 from services.partition_mount_service import check_operation_in_progress
 from services.partition_service import get_mount_path
 from config import CHIMES_FOLDER
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
+
+
+def _origin(value):
+    parsed = urlsplit(value)
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
+            or parsed.path or parsed.query or parsed.fragment):
+        raise ValueError('Invalid origin')
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == 'https' else 80
+    return parsed.scheme, parsed.hostname, port
+
+
+@api_bp.route('/first-check', methods=['GET', 'POST'])
+def first_check():
+    from services import first_check as checks
+
+    if request.method == 'POST':
+        try:
+            if _origin(request.headers.get('Origin', '')) != _origin(request.host_url[:-1]):
+                abort(403)
+        except ValueError:
+            abort(403)
+        body = request.get_json()
+        if not isinstance(body, dict) or not isinstance(body.get('clip'), str) or not body['clip'].strip():
+            abort(400)
+        try:
+            if body['clip'] != checks.confirmable_clip():
+                abort(409)
+            checks.confirm(body['clip'])
+        except (OSError, ValueError, sqlite3.Error):
+            abort(503)
+        return '', 204
+
+    response = jsonify(checks.snapshot())
+    response.cache_control.no_store = True
+    return response
 
 
 @api_bp.get("/recording/status")

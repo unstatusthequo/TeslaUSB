@@ -146,6 +146,9 @@ class RecordingMonitor:
         self.advanced = False
         self.unchanged_since = None
         self.rows = []
+        self.extra_camera = False
+        self.closed_group = {}
+        self.newest = None
         self._apply_layout()
 
     def _apply_layout(self):
@@ -209,6 +212,21 @@ class RecordingMonitor:
         self.pace = None
         if state == 'active' and all(row['state'] == 'current' for row in rows):
             self.pace = _recording_pace(expected, closed, now)
+        # Retained camera rows may refer to previous scans. Only offer a
+        # playback candidate from this scan and check newer writes for drift.
+        self.newest = max((clip for clips in expected.values() for clip in clips.values()),
+                          key=lambda clip: clip.modified, default=None)
+        common = set.intersection(*closed.values())
+        stamp = max(common, default=None)
+        if not stamp:
+            # Report missing angles for the latest partial recording.
+            _, stamp = max(((expected[camera][s].modified, s)
+                            for camera, stamps in closed.items() for s in stamps),
+                           default=(None, None))
+        self.extra_camera = self.layout.confirmed and any(
+            stamp in files[camera] for camera in seen.difference(expected))
+        self.closed_group = {camera: clips[stamp] for camera, clips in expected.items()
+                             if stamp in closed[camera]}
         self.expected = angles
         self.rows = rows
         self.observed_at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
@@ -237,9 +255,9 @@ class RecordingMonitor:
         finally:
             self.lock.release()
 
-    def snapshot(self):
+    def snapshot(self, *, include_clip=False):
         mount = Path(config.RO_MNT_DIR) / 'part1-ro'
-        if not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(timeout=2 if include_clip else 0):
             return None
         try:
             now = time.monotonic()
@@ -258,10 +276,14 @@ class RecordingMonitor:
             if self.state in ('sleeping', 'inaccessible'):
                 self.attempt = self.tip = None
                 rows = [dict(row, state='unknown', gap_at=None) for row in rows]
-            return dict(state=self.state, observed_at=self.observed_at,
-                        observation_age_seconds=age, angles=rows,
-                        pace=self.pace if self.state == 'active' else None,
-                        layout_conflict=self.layout.conflict)
+            sample = dict(state=self.state, observed_at=self.observed_at,
+                          observation_age_seconds=age, angles=rows,
+                          pace=self.pace if self.state == 'active' else None,
+                          layout_conflict=self.layout.conflict)
+            if include_clip and self.state in ('active', 'waiting', 'stale'):
+                sample.update(clips=self.closed_group.copy(), newest=self.newest,
+                              layout_conflict=self.layout.conflict or self.extra_camera)
+            return sample
         finally:
             self.lock.release()
 
