@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 import config
-from helpers import session
+from helpers import progress_status, session
 from services import archive_worker, cloud_archive_service, media_health, recording_status, storage_forecast
 from services.storage_health import _ALERTS, _read_or_none
 
@@ -138,6 +138,7 @@ def _collect():
         revision=revision if re.fullmatch('[0-9a-f]{40}', revision or '') else 'unavailable',
         previous_session=_state(previous.get('result'), 'interrupted', 'orderly'),
         services=_services(),
+        progress=_read_or_none(progress_status.read),
         usb_mode=_state(_read_or_none(_mode), 'present', 'edit', 'blocked'),
         clock_synchronized=_state(sync, 'yes', 'no'),
         recording=dict(state=_state(camera.get('state'), 'active', 'waiting', 'stale',

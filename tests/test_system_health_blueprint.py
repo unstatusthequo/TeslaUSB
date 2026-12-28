@@ -43,12 +43,9 @@ if _WEB_DIR not in sys.path:
 def test_build_health_returns_all_subsystems():
     from blueprints.system_health import _build_health
     payload = _build_health()
-    for key in ('indexer', 'archive', 'cloud',
-                'disk', 'wifi', 'overall', 'generated_at'):
+    assert 'generated_at' in payload
+    for key in ('indexer', 'archive', 'cloud', 'disk', 'wifi', 'progress', 'overall'):
         assert key in payload, f"missing key: {key}"
-    # Each block must declare a severity.
-    for key in ('indexer', 'archive', 'cloud',
-                'disk', 'wifi'):
         assert payload[key].get('severity') in (
             'ok', 'warn', 'error', 'unknown'
         ), f"{key} has invalid severity: {payload[key].get('severity')}"

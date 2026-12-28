@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [#121](https://github.com/unstatusthequo/TeslaUSB/issues/121) adds [Service Progress](docs/operator/STALLS.md) to System Health and troubleshooting downloads. Check for stalled web requests, archiving or indexing from the Pi without sudo even when Settings is unavailable. The monitor takes no recovery action.
+
 - [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11) adds an [upgrade preview and offline rollback](docs/operator/UPGRADE.md). Preview settings and free space without changing the installation. Run setup separately while parked.
 
 - [#138](https://github.com/unstatusthequo/TeslaUSB/issues/138) makes archive cleanup wait briefly for a busy database instead of keeping every clip. Each cleanup pass waits at most 4 seconds in total, then keeps the remaining clips and logs a warning.

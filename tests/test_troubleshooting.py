@@ -43,7 +43,7 @@ def test_full_card_and_private_sources(sample, tmp_path):
     assert SECRET not in response.text and str(tmp_path) not in response.text
     assert len(response.data) < 4096
     assert response.json == dict(
-        revision='a' * 40, usb_mode='present',
+        revision='a' * 40, usb_mode='present', progress=None,
         services={unit: dict(active_state='unavailable', sub_state='unavailable',
                              result='unavailable', n_restarts=None) for unit in report._UNITS},
         previous_session='interrupted', clock_synchronized='no',

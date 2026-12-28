@@ -35,6 +35,8 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
                           mapping_service, media_health,
                           pipeline_queue_service, video_service, wal_checkpoint_service)
 
+    from services import stall_monitor
+    monkeypatch.setattr(stall_monitor.Monitor, 'run', lambda self: None)
     events = []
     cloud = threading.Event()
     mounted = threading.Event()
@@ -161,6 +163,7 @@ def test_web_startup_keeps_monitoring_and_releases_media_once(arrival, monkeypat
         monkeypatch.setattr(worker, 'is_running', lambda: False)
 
     def serve(app, **kwargs):
+        assert isinstance(app.wsgi_app, stall_monitor.Ledger)
         app.secret_key = 'test'
         assert 'health' in events and 'recovery' in events and 'archive' in events
         if arrival != 'boot':

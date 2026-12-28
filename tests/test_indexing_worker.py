@@ -454,12 +454,15 @@ class TestStatus:
                     time.sleep(0.05)
                 st = indexing_worker.get_worker_status()
                 assert st['worker_running'] is True
+                cached = indexing_worker.get_worker_status(worker_only=True)
+                assert cached['pending'] and cached['active_mono'] <= time.monotonic()
                 assert st['active_file'] == '/x/foo-front.mp4'
                 assert st['source'] == 'manual'  # default for enqueue_for_indexing
                 assert 'queue_depth' in st
             finally:
                 gate.set()
                 indexing_worker.stop_worker(timeout=5.0)
+            assert indexing_worker.get_worker_status(worker_only=True)['processed'] == 1
 
 
 class TestApplyLowPriority:
@@ -570,3 +573,103 @@ class TestApplyLowPriority:
         assert policy_arg == 5, (
             f"Policy must be SCHED_IDLE (5), got {policy_arg}"
         )
+
+
+def test_progress_seeds_backlog_before_first_claim(db, tmp_path, monkeypatch):
+    assert enqueue_for_indexing(db, '/x/first-front.mp4')
+    monkeypatch.setattr(queue_svc, 'work_pending', False)  # fresh process
+    indexing_worker.pause_worker()
+    assert indexing_worker.start_worker(db, str(tmp_path))
+    assert indexing_worker.get_worker_status(worker_only=True)['pending']
+
+
+def test_progress_stop_before_empty_claim(db, tmp_path, monkeypatch):
+    assert enqueue_for_indexing(db, '/x/first-front.mp4')
+
+    def stop_after_one(*args):
+        indexing_worker._stop_event.set()
+        return IndexResult(IndexOutcome.INDEXED, 1, 0)
+
+    monkeypatch.setattr(mapping_service, 'index_single_file', stop_after_one)
+    assert indexing_worker.start_worker(db, str(tmp_path))
+    assert indexing_worker._stop_event.wait(5)
+    assert indexing_worker.stop_worker()
+    assert queue_svc.get_queue_status(db)['queue_depth'] == 0
+    assert not indexing_worker.get_worker_status(worker_only=True)['pending']
+
+
+def test_progress_ignores_rolled_back_archive_job(db, monkeypatch):
+    monkeypatch.setattr(queue_svc, 'work_pending', False)
+    with queue_svc._open_queue_conn(db) as conn:
+        conn.execute('BEGIN')
+        queue_svc.record_archive_index(conn, '/x/clip-front.mp4')
+        conn.rollback()
+    conn.close()
+    assert not queue_svc.work_pending
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_progress_ignores_zero_row_insert(db, monkeypatch, batch):
+    monkeypatch.setattr(queue_svc, 'work_pending', False)
+    conn = queue_svc._open_queue_conn(db)
+    conn.execute('CREATE TRIGGER ignore_job BEFORE INSERT ON indexing_queue '
+                 'BEGIN SELECT RAISE(IGNORE); END')
+    conn.close()
+    path = '/x/clip-front.mp4'
+    if batch:
+        queue_svc.enqueue_many_for_indexing(db, [(path, None)])
+    else:
+        enqueue_for_indexing(db, path)
+    assert not queue_svc.work_pending
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_progress_published_after_commit(db, monkeypatch, batch):
+    monkeypatch.setattr(queue_svc, 'work_pending', not batch)
+    open_db = queue_svc._open_queue_conn
+
+    class Interleave:
+        def __init__(self):
+            self.conn = open_db(db)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args):
+            if sql != 'COMMIT':
+                return self.conn.execute(sql, *args)
+            assert queue_svc.work_pending is not batch
+            result = self.conn.execute(sql)
+            if not batch:
+                # Producer publishes after the empty read but before its hint.
+                monkeypatch.setattr(queue_svc, '_open_queue_conn', open_db)
+                assert enqueue_for_indexing(db, '/x/new-front.mp4')
+            return result
+
+    monkeypatch.setattr(queue_svc, '_open_queue_conn', lambda _: Interleave())
+    if batch:
+        assert queue_svc.enqueue_many_for_indexing(db, [('/x/clip-front.mp4', None)]) == 1
+    else:
+        assert claim_next_queue_item(db, 'worker') is None
+    assert queue_svc.work_pending
+    monkeypatch.setattr(queue_svc, '_open_queue_conn', open_db)
+    row = claim_next_queue_item(db, 'worker')
+    assert queue_svc.complete_queue_item(db, row['canonical_key'])
+    assert claim_next_queue_item(db, 'worker') is None
+    assert not queue_svc.work_pending
+
+
+def test_progress_archive_commit_notification(db, monkeypatch):
+    from services import archive_worker
+    monkeypatch.setattr(queue_svc, 'work_pending', False)
+    path = '/x/archive-front.mp4'
+    conn = queue_svc._open_queue_conn(db)
+    try:
+        conn.execute('BEGIN')
+        queue_svc.record_archive_index(conn, path)
+        assert not queue_svc.work_pending
+        conn.commit()
+    finally:
+        conn.close()
+    archive_worker._enqueue_indexed(path, db)
+    assert queue_svc.work_pending

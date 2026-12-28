@@ -43,8 +43,10 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from services.mapping_service import canonical_key
@@ -193,8 +195,46 @@ def record_archive_index(conn, file_path):
     _insert_index_job(conn, key, file_path, priority_for_path(file_path), time.time(), 0, 'archive')
 
 
+# Only publishers take this lock. The monitor reads a single boolean.
+work_pending = False
+_pending_lock = threading.Lock()
+_enqueue_generation = 0
+
+
+def note_index_enqueue():
+    """Publish a committed upsert, including those owned by the archive transaction."""
+    global work_pending, _enqueue_generation
+    with _pending_lock:
+        _enqueue_generation += 1
+        work_pending = True
+
+
+def _observe_pending(generation, pending):
+    global work_pending
+    with _pending_lock:
+        if generation == _enqueue_generation:
+            work_pending = pending
+
+
+def refresh_pending(db_path):
+    """Reconcile at worker start and clean stop, outside the claim loop."""
+    with _pending_lock:
+        generation = _enqueue_generation
+    try:
+        uri = Path(db_path).absolute().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn:
+            row = conn.execute("""
+                SELECT 1 FROM indexing_queue
+                 WHERE claimed_by IS NULL AND next_attempt_at <= ? AND attempts < ?
+                 LIMIT 1
+            """, (time.time(), _PARSE_ERROR_MAX_ATTEMPTS)).fetchone()
+    except (OSError, sqlite3.Error):
+        return
+    _observe_pending(generation, row is not None)
+
+
 def _insert_index_job(conn, key, file_path, priority, now, next_at, source):
-    conn.execute(
+    return conn.execute(
         """
         INSERT INTO indexing_queue
             (canonical_key, file_path, priority,
@@ -214,7 +254,7 @@ def _insert_index_job(conn, key, file_path, priority, now, next_at, source):
             END
         """,
         (key, file_path, priority, now, next_at, source),
-    )
+    ).rowcount
 
 
 def enqueue_for_indexing(db_path: str, file_path: str, *,
@@ -254,7 +294,8 @@ def enqueue_for_indexing(db_path: str, file_path: str, *,
         # connections (it only commits/rollbacks). Use explicit
         # try/finally to guarantee close.
         conn = _open_queue_conn(db_path)
-        _insert_index_job(conn, key, file_path, priority, now, next_at, source)
+        if _insert_index_job(conn, key, file_path, priority, now, next_at, source) > 0:
+            note_index_enqueue()
         _dual_write_pipeline_indexing(db_path, file_path, key, priority, source)
         return True
     except sqlite3.Error as e:
@@ -313,7 +354,7 @@ def enqueue_many_for_indexing(db_path: str,
         return 0
     try:
         with _atomic_indexing_op(db_path) as conn:
-            conn.executemany(
+            changed = conn.executemany(
                 """
                 INSERT INTO indexing_queue
                     (canonical_key, file_path, priority,
@@ -333,7 +374,9 @@ def enqueue_many_for_indexing(db_path: str,
                     END
                 """,
                 rows,
-            )
+            ).rowcount
+        if changed > 0:
+            note_index_enqueue()
         _dual_write_pipeline_indexing_many(db_path, rows)
         return len(rows)
     except sqlite3.Error as e:
@@ -512,6 +555,8 @@ def claim_next_queue_item(db_path: str,
         conn = _open_queue_conn(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            with _pending_lock:
+                generation = _enqueue_generation
             row = conn.execute(
                 """
                 SELECT canonical_key, file_path, priority, enqueued_at,
@@ -527,6 +572,7 @@ def claim_next_queue_item(db_path: str,
             ).fetchone()
             if row is None:
                 conn.execute("COMMIT")
+                _observe_pending(generation, False)
                 return None
             conn.execute(
                 """
@@ -537,6 +583,7 @@ def claim_next_queue_item(db_path: str,
                 (worker_id, now, row['canonical_key']),
             )
             conn.execute("COMMIT")
+            _observe_pending(generation, True)
             result = dict(row)
             # Include the claim token so the worker can pass it back as
             # an owner-guard for complete/release/defer.
