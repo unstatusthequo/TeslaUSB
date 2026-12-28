@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -21,6 +22,7 @@ from services.archive_queue import recording_mounts
 
 _WAKE = threading.Event()
 _ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
+REQUEST_MIN_FREE = 1024 * 1024
 _SEGMENT = 60
 _GRACE = 120
 
@@ -44,14 +46,19 @@ def _database(create=False):
     vault._check_root(root)
     path = root / 'requests.db'
     if create:
-        if vault._free() < 1024 * 1024:
+        if vault._free() < REQUEST_MIN_FREE:
             raise OSError('recording reserve reached')
         root.mkdir(mode=0o700, exist_ok=True)
         vault._check_root(root)
         with ExitStack() as stack:
             os.fsync(files._directory(stack, root.parent))
-    with closing(sqlite3.connect(path.as_uri() + ('?mode=rwc' if create else '?mode=rw'),
-                                 uri=True, isolation_level=None)) as db:
+        # SQLite's default creation mode can allow group and other reads.
+        try:
+            path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+    _existing_database(path)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA synchronous=EXTRA')
         if create:
@@ -74,11 +81,36 @@ def _database(create=False):
         yield db
 
 
-def web_token():
+def _existing_database(path):
+    # The 0700 root-owned parent guards mode bits; older installs created 0644 files.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != vault._OWNER:
+        raise OSError('unsafe incident request database')
+    return True
+
+
+def has_web_token():
+    root = file_safety.incident_requests()
+    vault._check_root(root)
+    path = root / 'requests.db'
+    if not _existing_database(path):
+        return False
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT typeof(digest), length(digest) FROM access WHERE id=1').fetchone()
+        if row is not None and row != ('blob', 32):
+            raise ValueError('invalid incident token record')
+        return row is not None
+
+
+def web_token(*, replace=True):
     vault.public_key()
     token = secrets.token_hex(32)
     with _database(create=True) as db:
-        db.execute('INSERT OR REPLACE INTO access VALUES (1, ?)',
+        insert = 'INSERT OR REPLACE' if replace else 'INSERT'
+        db.execute(insert + ' INTO access VALUES (1, ?)',
                    (hashlib.sha256(token.encode()).digest(),))
     return {'token': token}
 

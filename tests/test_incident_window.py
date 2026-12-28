@@ -576,3 +576,24 @@ def test_rotation_refuses_unverified_or_released_source(window, rotated, change)
     assert vault.inventory()['ids'] == [key]
     assert not window.latest()['archive_recovery_attempts']
     assert destination.exists()
+
+
+def test_reconnect_after_lost_confirmation(archive, window, monkeypatch):
+    from web_control import app
+
+    clip(archive, -60, 'front')
+    token = window.web_token()['token']
+    headers = {'Authorization': 'Bearer ' + token}
+    client = app.test_client()
+    assert client.get('/api/incident', headers={'Authorization': 'Bearer ' + '0' * 64}).status_code == 401
+    assert window.latest() is None
+    client.post('/api/incident', headers=headers)  # Response lost before the owner sees the ID.
+    client = app.test_client()
+    assert client.get('/api/incident').status_code == 401
+    pending = client.get('/api/incident', headers=headers).json
+    assert pending['state'] == 'received' and pending['taps'] == 1
+    monkeypatch.setattr('time.time', lambda: NOW + 500)
+    window.collect()
+    report = client.get('/api/incident', headers=headers).json
+    assert report['id'] == pending['id'] and report['state'] == 'protected'
+    assert vault.status(report['ids'][0])['state'] == 'protected'

@@ -8,14 +8,72 @@ import sys
 
 with redirect_stdout(sys.stderr):
     import verify_incident
-    from services import incident_export
+    from services import incident_export, incident_setup
     from services import incident_vault as vault
     from services import incident_window as window
+
+
+def setup():
+    checks = incident_setup.readiness()
+    for item in checks:
+        state = 'ready' if item['ready'] else 'not ready'
+        print(f"{item['name']} [{state}] {item['detail']} {item['action']}".rstrip())
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return int(any(not item['ready'] for item in checks))
+
+    def confirm(question):
+        try:
+            return input(question + ' Type yes to continue: ').strip().lower() == 'yes'
+        except EOFError:
+            return False
+
+    by_name = {item['name']: item for item in checks}
+    key = by_name['signing_key']
+    token = by_name['web_token']
+    space_ready = by_name['space']['ready']
+    public = None
+    if key['ready']:
+        public = vault.public_key()
+    elif (space_ready and key['detail'] == incident_setup.MISSING
+          and confirm('Initialize the signing key once (init-key)?')):
+        try:
+            public = vault.init_key()
+        except FileExistsError:
+            public = vault.public_key()
+            print('Kept the existing signing key.')
+    if public:
+        print('Save this public key in a trusted file off the Pi. Show it again with public-key.')
+        print(public['public_key'])
+    existing = 'Use your saved token. Running web-token invalidates the previous token.'
+    if token['ready']:
+        print(existing)
+    elif (space_ready and public and token['detail'] == incident_setup.MISSING
+          and confirm('Create and show a new token on this private console?')):
+        try:
+            value = window.web_token(replace=False)['token']
+        except sqlite3.IntegrityError:
+            print(existing)
+        else:
+            print('Save this token privately. It is shown only once.')
+            print(value)
+
+    print('While parked, open http://127.0.0.1/incident on the Pi. From another computer run')
+    print('ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local (adjust account, host and web port)')
+    print('and open http://127.0.0.1:8080/incident. Enter the token only in the page and select Unlock.')
+    print('Keep it out of URLs, logs and browser storage. If disconnected, reload and unlock to check latest.')
+    remaining = [item for item in incident_setup.readiness() if not item['ready']]
+    print('Setup incomplete. Resolve the checks and rerun setup.' if remaining else 'Setup ready.')
+    for item in remaining:
+        print(f"{item['name']} [not ready] {item['action']}")
+    print('Setup does not protect a copy. Wait for the request to complete and verify each vault ID')
+    print('with sudo python3 scripts/web/incident.py status <id> before relying on a protected copy.')
+    return int(bool(remaining))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('setup', help='check and configure incident protection while parked')
     commands.add_parser('preserve', help='request the configured incident window now')
     commands.add_parser('request', help='look up an incident request').add_argument('id', type=int)
     commands.add_parser('latest', help='show the latest preservation request')
@@ -48,6 +106,8 @@ def main(argv=None):
     release.add_argument('--confirm', required=True, metavar='REPEAT_ID')
     args = parser.parse_args(argv)
     try:
+        if args.command == 'setup':
+            return setup()
         if args.command == 'preserve':
             report = window.preserve()
         elif args.command == 'request':
