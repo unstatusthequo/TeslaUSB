@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -51,8 +52,13 @@ def _database(create=False):
         vault._check_root(root)
         with ExitStack() as stack:
             os.fsync(files._directory(stack, root.parent))
-    with closing(sqlite3.connect(path.as_uri() + ('?mode=rwc' if create else '?mode=rw'),
-                                 uri=True, isolation_level=None)) as db:
+        # SQLite's default creation mode can allow group and other reads.
+        try:
+            path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+    _existing_database(path)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA synchronous=EXTRA')
         if create:
@@ -75,13 +81,22 @@ def _database(create=False):
         yield db
 
 
+def _existing_database(path):
+    # The 0700 root-owned parent guards mode bits; older installs created 0644 files.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != vault._OWNER:
+        raise OSError('unsafe incident request database')
+    return True
+
+
 def has_web_token():
     root = file_safety.incident_requests()
     vault._check_root(root)
     path = root / 'requests.db'
-    try:
-        path.lstat()
-    except FileNotFoundError:
+    if not _existing_database(path):
         return False
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         row = db.execute('SELECT typeof(digest), length(digest) FROM access WHERE id=1').fetchone()

@@ -284,7 +284,9 @@ While parked, run this from the installation directory on a trusted Pi console o
 sudo python3 scripts/web/incident.py setup
 ```
 
-Type `yes` to [initialize a missing signing key](#lock-originals-in-the-incident-vault) once. Save the displayed **public key** in a trusted file off the Pi. Keep the private key on the Pi. If you want the local button, accept the separate token prompt and save the token privately. Rerunning setup keeps both credentials. With redirected input or output, setup only lists checks and exits nonzero if any need attention.
+Type `yes` to [initialize a missing signing key](#lock-originals-in-the-incident-vault) once. Save the displayed **public key** in a trusted file off the Pi. Keep the private key on the Pi. A web token is required for **Setup ready** and the local button. Accept the separate token prompt and save the token privately. If you decline, CLI preservation still works without a token. Rerunning setup keeps both credentials. With redirected input or output, setup only lists checks and exits nonzero if any need attention.
+
+If setup reports the request database as unavailable after an upgrade, check `/var/lib/teslausb-incidents.requests/requests.db`. Both CLI and web requests require a regular, root-owned file with one link and no group or other access (mode `0600`). Setup leaves existing permissions unchanged.
 
 Resolve any warnings and rerun setup. The space check covers the minimum for a request. Actual clips may need more. **Setup ready** means no checks failed. It saves no clips. Wait for a completed request and run `sudo python3 scripts/web/incident.py status <id>` for each returned vault ID. Check for `protected` before relying on a copy.
 

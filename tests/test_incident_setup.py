@@ -144,3 +144,114 @@ def test_shipped_zone_requires_confirmation(monkeypatch):
     shipped = yaml.safe_load((Path(__file__).parents[1] / 'config.yaml').read_text())
     monkeypatch.setattr(config, 'config', shipped)
     assert not next(item for item in setup.readiness() if item['name'] == 'timezone')['ready']
+
+
+@pytest.mark.parametrize('unsafe', ['symlink', 'fifo', 'owner'])
+def test_unsafe_token_database_never_opened(unsafe, monkeypatch):
+    root = file_safety.incident_requests()
+    root.mkdir(mode=0o700)
+    path = root / 'requests.db'
+    if unsafe == 'symlink':
+        path.symlink_to(root / 'target')
+    elif unsafe == 'fifo':
+        os.mkfifo(path, 0o600)
+    else:
+        path.touch()
+        path.chmod(0o600)
+        if unsafe == 'owner':
+            lstat = type(path).lstat
+
+            def wrong_owner(entry):
+                info = lstat(entry)
+                if entry == path:
+                    return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+                return info
+
+            monkeypatch.setattr(type(path), 'lstat', wrong_owner)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('opened unsafe database'))
+    with pytest.raises(OSError):
+        window.has_web_token()
+    with pytest.raises(OSError), window._database():
+        pass
+
+
+def test_legacy_readable_database_still_works():
+    vault.init_key()
+    window.web_token()
+    (file_safety.incident_requests() / 'requests.db').chmod(0o644)
+    assert window.has_web_token()
+    with window._database() as db:
+        assert db.execute('SELECT COUNT(*) FROM access').fetchone()[0] == 1
+
+
+def test_new_database_private():
+    vault.init_key()
+    window.web_token()
+    assert (file_safety.incident_requests() / 'requests.db').stat().st_mode & 0o077 == 0
+
+
+def test_key_created_during_prompt(monkeypatch, capsys):
+    console(monkeypatch)
+    answers = iter(['yes', 'no'])
+
+    def answer(prompt):
+        if 'init-key' in prompt:
+            vault.init_key()
+        return next(answers)
+
+    monkeypatch.setattr('builtins.input', answer)
+    assert incident.main(['setup']) == 1
+    output = capsys.readouterr().out
+    assert vault.public_key()['public_key'] in output
+    assert 'Setup incomplete' in output
+
+
+def test_token_created_during_prompt(monkeypatch, capsys):
+    vault.init_key()
+    console(monkeypatch)
+    saved = []
+
+    def answer(prompt):
+        saved.append(window.web_token()['token'])
+        return 'yes'
+
+    monkeypatch.setattr('builtins.input', answer)
+    assert incident.main(['setup']) == 0
+    output = capsys.readouterr().out
+    assert window.authorized(saved[0]) and saved[0] not in output
+    assert 'Use your saved token' in output and 'Save this token' not in output
+    assert 'Setup ready.' in output
+
+
+def test_space_lost_during_token_prompt(monkeypatch, capsys):
+    vault.init_key()
+    console(monkeypatch)
+
+    def answer(prompt):
+        monkeypatch.setattr(vault, '_free', lambda: 1)
+        return 'yes'
+
+    monkeypatch.setattr('builtins.input', answer)
+    assert incident.main(['setup']) == 1
+    result = capsys.readouterr()
+    assert 'recording reserve reached' in result.err
+    assert 'Save this token' not in result.out
+
+
+def test_public_key_derivation_failure(monkeypatch):
+    vault.init_key()
+
+    def invalid():
+        raise ValueError('cannot derive public key')
+
+    monkeypatch.setattr(vault, 'public_key', invalid)
+    key = next(item for item in setup.readiness() if item['name'] == 'signing_key')
+    assert not key['ready'] and key['detail'] == 'unsafe or invalid'
+
+
+def test_final_actions_after_declining_token(monkeypatch, capsys):
+    console(monkeypatch, 'yes', 'no')
+    assert incident.main(['setup']) == 1
+    summary = capsys.readouterr().out.split('Setup incomplete.')[1]
+    assert 'web_token' in summary and 'Create a token' in summary
+    assert 'signing_key' not in summary

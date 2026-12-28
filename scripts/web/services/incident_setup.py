@@ -34,7 +34,7 @@ def readiness():
     else:
         check('vault', True, 'vault location passed safety checks', '')
         try:
-            vault._seed()
+            vault.public_key()
         except FileNotFoundError:
             check('signing_key', False, MISSING, 'Initialize once on a trusted console.')
         except (OSError, ValueError):

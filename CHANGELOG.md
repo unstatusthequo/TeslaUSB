@@ -6,7 +6,7 @@
 
 ### Incident preservation
 
-- Run `sudo python3 scripts/web/incident.py setup` while parked to check prerequisites and create missing credentials without replacing existing ones. [#112](https://github.com/unstatusthequo/TeslaUSB/issues/112)
+- Run `sudo python3 scripts/web/incident.py setup` while parked to check prerequisites and create missing credentials without replacing existing ones. Setup lists remaining actions and requires a web token for the local button. CLI preservation works without one. [#112](https://github.com/unstatusthequo/TeslaUSB/issues/112)
 
 - Preview and confirm the camera filename time zone offline in Advanced settings. New requests use it immediately. Incident requests warn when the clock repeats an hour. [#110](https://github.com/unstatusthequo/TeslaUSB/issues/110)
 

@@ -36,26 +36,38 @@ def setup():
         public = vault.public_key()
     elif (space_ready and key['detail'] == incident_setup.MISSING
           and confirm('Initialize the signing key once (init-key)?')):
-        public = vault.init_key()
+        try:
+            public = vault.init_key()
+        except FileExistsError:
+            public = vault.public_key()
+            print('Kept the existing signing key.')
     if public:
         print('Save this public key in a trusted file off the Pi. Show it again with public-key.')
         print(public['public_key'])
+    existing = 'Use your saved token. Running web-token invalidates the previous token.'
     if token['ready']:
-        print('Use your saved token. Running web-token invalidates the previous token.')
+        print(existing)
     elif (space_ready and public and token['detail'] == incident_setup.MISSING
           and confirm('Create and show a new token on this private console?')):
-        print('Save this token privately. It is shown only once.')
-        print(window.web_token(replace=False)['token'])
+        try:
+            value = window.web_token(replace=False)['token']
+        except sqlite3.IntegrityError:
+            print(existing)
+        else:
+            print('Save this token privately. It is shown only once.')
+            print(value)
 
     print('While parked, open http://127.0.0.1/incident on the Pi. From another computer run')
     print('ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local (adjust account, host and web port)')
     print('and open http://127.0.0.1:8080/incident. Enter the token only in the page and select Unlock.')
     print('Keep it out of URLs, logs and browser storage. If disconnected, reload and unlock to check latest.')
-    ready = all(item['ready'] for item in incident_setup.readiness())
-    print('Setup ready.' if ready else 'Setup incomplete. Resolve the checks and rerun setup.')
+    remaining = [item for item in incident_setup.readiness() if not item['ready']]
+    print('Setup incomplete. Resolve the checks and rerun setup.' if remaining else 'Setup ready.')
+    for item in remaining:
+        print(f"{item['name']} [not ready] {item['action']}")
     print('Setup does not protect a copy. Wait for the request to complete and verify each vault ID')
     print('with sudo python3 scripts/web/incident.py status <id> before relying on a protected copy.')
-    return int(not ready)
+    return int(bool(remaining))
 
 
 def main(argv=None):
