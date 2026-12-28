@@ -12,6 +12,10 @@
 
 - [#111](https://github.com/unstatusthequo/TeslaUSB/issues/111) lets you confirm your cameras once under Settings, without editing YAML. Recording Status and new incident requests both use that list. Until you confirm, older camera settings still apply to both, and disagreements are shown without dropping a camera. Earlier incident records do not change.
 
+### Installation guide
+
+- [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) pins the [spare-card guide](readme.md#set-up-a-spare-card) to `4b822f9`. The earlier pin `73485c0` lacked the trusted network policy and incident tools that the guide describes. The guide now creates the trusted network list before setup downloads packages. It also shows how to confirm the installed revision and check the web service on port 80. Tested on a disposable Pi Zero 2 W spare card. Not yet tested in a vehicle... yet
+
 ### Hardware watchdog
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.
