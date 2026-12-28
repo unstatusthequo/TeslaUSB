@@ -6,6 +6,9 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
+from threading import Timer
 from unittest.mock import patch
 
 import pytest
@@ -256,6 +259,44 @@ class TestPruneNowEndpoint:
             assert not os.path.exists(old_file)
         finally:
             archive_watchdog.stop_watchdog(timeout=5)
+
+    @pytest.mark.parametrize("release_early", [True, False], ids=["brief", "held"])
+    def test_prune_with_busy_database(
+        self, client, db, archive_root, synchronized_clock, caplog, monkeypatch,
+        release_early,
+    ):
+        monkeypatch.setattr(archive_queue, 'CLEANUP_BUSY_TIMEOUT', 2.0)
+        clips = [Path(archive_root) / "RecentClips" / f"old{i}.mp4" for i in (1, 2)]
+        clips[0].parent.mkdir()
+        for clip in clips:
+            clip.write_bytes(b"recording")
+            os.utime(clip, (1000, 1000))
+        archive_watchdog.start_watchdog(db, archive_root, check_interval_seconds=60)
+        try:
+            with closing(sqlite3.connect(db, check_same_thread=False)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                release = Timer(0.2, writer.rollback)
+                if release_early:
+                    release.start()
+                started = time.monotonic()
+                with patch('blueprints.archive_queue.os.path.isfile', return_value=True):
+                    response = client.post('/api/archive/prune_now')
+                elapsed = time.monotonic() - started
+                if release_early:
+                    release.join()
+        finally:
+            archive_watchdog.stop_watchdog(timeout=5)
+
+        assert response.status_code == 200
+        body = response.get_json()
+        if release_early:
+            assert body['deleted_count'] == 2
+            assert not any(clip.exists() for clip in clips)
+        else:
+            assert body['deleted_count'] == body['freed_bytes'] == 0
+            assert all(clip.read_bytes() == b"recording" for clip in clips)
+            assert "conflict check failed: database is locked" in caplog.text
+            assert elapsed < 3.5, "a held lock must cost one wait per pass, not one per clip"
 
 
 class TestDeadLettersEndpoint:
