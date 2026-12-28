@@ -121,7 +121,7 @@ logger = logging.getLogger(__name__)
 PRIORITY_EVENTS = 1           # SentryClips / SavedClips — events are the highest-value footage
 PRIORITY_RECENT_CLIPS = 2     # Driving / dashcam footage; SEI-peek skips parked-no-event clips
 PRIORITY_OTHER = 3            # Default for anything else (e.g. ArchivedClips back-fill)
-CLEANUP_BUSY_TIMEOUT = 15.0   # Seconds one cleanup pass waits for the writer lock
+CLEANUP_BUSY_BUDGET = 4.0     # Seconds one cleanup pass may wait for the writer lock, in total
 
 # Status values stored in the ``status`` column. Phase 2a only ever
 # writes ``pending``; the rest exist so :func:`get_queue_status` can
@@ -487,10 +487,25 @@ class CleanupGuard:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._conn = None
+        self._budget = CLEANUP_BUSY_BUDGET
+        self._wait_ms = None
 
     def close(self):
         if self._conn is not None:
             self._conn.close()
+
+    def _begin(self):
+        # Brief writer locks are normal. Spend at most one budget per pass,
+        # shorter than the watchdog's stop timeout, then keep clips at once.
+        wait_ms = max(0, int(self._budget * 1000))
+        if wait_ms != self._wait_ms:
+            self._conn.execute(f'PRAGMA busy_timeout={wait_ms}')
+            self._wait_ms = wait_ms
+        started = time.monotonic()
+        try:
+            self._conn.execute('BEGIN IMMEDIATE')
+        finally:
+            self._budget -= time.monotonic() - started
 
     @contextmanager
     def allowed(self, relative: str, destination=None) -> Iterator[bool]:
@@ -498,15 +513,11 @@ class CleanupGuard:
         if self._conn is None:
             self._identity = os.stat(self.db_path)
             uri = Path(self.db_path).absolute().as_uri() + '?mode=rw'
-            self._conn = sqlite3.connect(uri, uri=True, timeout=CLEANUP_BUSY_TIMEOUT)
+            self._conn = sqlite3.connect(uri, uri=True, timeout=0)
             self._conn.execute('PRAGMA synchronous=FULL')
 
         with self._conn:
-            try:
-                self._conn.execute('BEGIN IMMEDIATE')
-            except sqlite3.OperationalError:
-                self._conn.execute('PRAGMA busy_timeout=0')
-                raise
+            self._begin()
             if not os.path.samestat(self._identity, os.stat(self.db_path)):
                 raise OSError('archive database changed during cleanup')
             # Saved mount roots can change. Match the full TeslaCam path literally.

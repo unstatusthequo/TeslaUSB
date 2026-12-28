@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- [#138](https://github.com/unstatusthequo/TeslaUSB/issues/138) makes archive cleanup wait up to 15 seconds for a busy database before keeping a clip and logging a warning.
+- [#138](https://github.com/unstatusthequo/TeslaUSB/issues/138) makes archive cleanup wait briefly for a busy database instead of keeping every clip. Each cleanup pass waits at most 4 seconds in total, then keeps the remaining clips and logs a warning.
 
 - [#117](https://github.com/unstatusthequo/TeslaUSB/issues/117) rewrites the [README](readme.md) around installation and the first verified recording, under the TeslaUSB Redux name. Maintenance, recovery and incident steps moved to the [operator docs](docs/operator/README.md).
 
