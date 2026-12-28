@@ -75,10 +75,24 @@ def _describe(record, running=False):
         record['error'] = 'The switch stopped before it finished. Retry to complete it.'
     elif record['outcome'] == 'failed':
         record['error'] = recovery
-    if (record['error'] and record.get('holders')
-            and record['step'] in ('unmount', 'detach', 'image_check')):
+    if record['error'] and record.get('holders') and record['step'] == 'unmount':
         record['error'] += f" In use by: {', '.join(record['holders'])}."
     return record
+
+
+def _probe_lock():
+    """Return ``(running, fd)``. The fd is None before the first switch."""
+    try:
+        lock = os.open(_path('.mode-switch.lock'), os.O_RDONLY)
+    except OSError:
+        return False, None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True, lock
+    except OSError:
+        pass
+    return False, lock
 
 
 def read():
@@ -87,17 +101,14 @@ def read():
     A shared lock is held while reading, so a script that starts meanwhile
     cannot make its own fresh record look interrupted.
     """
-    running = False
-    lock = None
+    running, lock = _probe_lock()
     try:
-        try:
-            lock = os.open(_path('.mode-switch.lock'), os.O_RDONLY)
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            running = True
-        except OSError:
-            pass  # No switch has run yet.
-        record = _describe(_load('mode-switch.json'), running)
+        current = _load('mode-switch.json')
+        if lock is None and current and current['outcome'] == 'running':
+            # The first switch can create its lock file just after the probe.
+            running, lock = _probe_lock()
+            current = _load('mode-switch.json')
+        record = _describe(current, running)
         failure = _describe(_load('mode-switch.last-failure.json'))
     finally:
         if lock is not None:
@@ -115,11 +126,15 @@ def start(target):
     if target not in TARGETS:
         raise ValueError(target)
     systemctl = ['sudo', '-n', 'systemctl']
-    # A new switch replaces an earlier failed one in the shutdown accounting.
-    subprocess.run(systemctl + ['reset-failed'] + [UNIT.format(t) for t in TARGETS],
-                   capture_output=True, check=False)
-    return subprocess.run(systemctl + ['start', UNIT.format(target)],
-                          capture_output=True, check=False).returncode == 0
+    started = subprocess.run(systemctl + ['start', UNIT.format(target)],
+                             capture_output=True, check=False).returncode == 0
+    if started:
+        # This switch replaces an earlier failed one in the other direction in
+        # the shutdown accounting. Until then that failure must stay visible.
+        other = TARGETS[1 - TARGETS.index(target)]
+        subprocess.run(systemctl + ['reset-failed', UNIT.format(other)],
+                       capture_output=True, check=False)
+    return started
 
 
 def wait():

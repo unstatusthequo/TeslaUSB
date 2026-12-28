@@ -338,6 +338,10 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"Warning: Failed to register file watcher callbacks: {e}")
 
+    # A switch runs in its own unit and can outlive a dashboard restart. Hold
+    # the workers before any of them starts.
+    mode_control.adopt_running_switch()
+
     if mode_control.attach_watcher(teslacam):
         _start_teslacam_workers(teslacam)
     else:
@@ -399,9 +403,6 @@ if __name__ == "__main__":
             )
     except Exception as e:
         print(f"Warning: Failed to start archive queue worker: {e}")
-
-    # A switch runs in its own unit and can outlive a dashboard restart.
-    mode_control.adopt_running_switch()
 
     # Wave 4 PR-F4 (issue #184): the standalone Live Event Sync
     # worker has been deleted. Live-event uploads are now first-class

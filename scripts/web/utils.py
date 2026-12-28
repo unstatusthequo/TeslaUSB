@@ -20,10 +20,10 @@ def get_base_context():
         dict: Context with mode_token, mode_label, mode_class, share_paths, hostname
     """
     # Import here to avoid circular imports
-    from services.mode_service import mode_display
+    from services.mode_service import mode_display, shown_mode
     from services.partition_service import get_feature_availability
 
-    token, label, css_class, share_paths = mode_display()
+    token, label, css_class, share_paths = mode_display(shown_mode())
     return {
         'mode_token': token,
         'mode_label': label,

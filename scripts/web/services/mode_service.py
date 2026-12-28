@@ -31,6 +31,8 @@ from config import (
 logger = logging.getLogger(__name__)
 
 CONFIGFS_GADGET = '/sys/kernel/config/usb_gadget/teslausb'
+# While loaded, the legacy gadget serves the images to the car outside configfs.
+LEGACY_MODULE = '/sys/module/g_mass_storage'
 # The host mount namespace, where the switch scripts mount the drives.
 MOUNTS_FILE = '/proc/1/mounts'
 _DRIVES = (('part1', 'lun.0', 'TeslaCam', IMG_CAM_PATH),
@@ -136,16 +138,23 @@ def observe():
             presented=bool(backing) and os.path.realpath(backing) == os.path.realpath(image),
             writable='rw' in mounts.get(os.path.join(MNT_DIR, part), ()),
         ))
-    return dict(bound=bool(_text(os.path.join(CONFIGFS_GADGET, 'UDC'))),
-                drives=drives, smbd=_smbd_active())
+    legacy = os.path.isdir(LEGACY_MODULE)
+    return dict(bound=legacy or bool(_text(os.path.join(CONFIGFS_GADGET, 'UDC'))),
+                legacy=legacy, drives=drives, smbd=_smbd_active())
 
 
 def classify(state):
     """Return ``('present'|'edit'|'mixed', disagreements)`` for an observation."""
     drives = state['drives']
+    if not drives:
+        return 'mixed', ["No configured drives were found."]
     writable = [d['label'] for d in drives if d['writable']]
     if state['bound']:
         problems = []
+        if state['legacy']:
+            problems.append("The legacy USB gadget module is loaded.")
+        if state['smbd']:
+            problems.append("Network sharing is running while the car is connected.")
         missing = [d['label'] for d in drives if not d['presented']]
         if missing:
             problems.append(f"The car is connected without: {', '.join(missing)}.")
@@ -166,9 +175,17 @@ def classify(state):
     return 'mixed', ["The car has no USB drive."] + problems
 
 
-def mode_display():
-    """Return mode metadata and share paths when applicable."""
-    token = current_mode()
+def shown_mode():
+    """The mode to show: what the drives are doing, not what state.txt recorded."""
+    verified = classify(observe())[0]
+    if verified == 'mixed' and current_mode() == 'blocked':
+        return 'blocked'  # A refused connection has its own explanation.
+    return verified
+
+
+def mode_display(token=None):
+    """Return metadata and share paths for a mode, by default the recorded one."""
+    token = token or current_mode()
     label, css_class = MODE_DISPLAY.get(token, MODE_DISPLAY["unknown"])
     share_paths = []
 

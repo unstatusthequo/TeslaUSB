@@ -389,7 +389,8 @@ def start_worker(db_path: str, archive_root: str, *,
         _teslacam_root = teslacam_root
         _worker_id = f"archive-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         _stop_event.clear()
-        _pause_event.clear()
+        # Keep a pause set before the start: a mode switch may be moving the
+        # drives. Every pause is cleared by resume_worker or stop_worker.
         _wake_event.clear()
         _idle_event.set()
         _state['recovery'] = {'status': 'pending'}

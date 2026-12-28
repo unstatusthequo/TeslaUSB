@@ -1,11 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="container">
-    <div id="loadingOverlay" class="loading-overlay">
-        <div class="spinner"></div>
-        <div class="loading-text" id="modeSwitchText">Switching modes, please wait...</div>
-    </div>
-
     <div id="apLoadingOverlay" class="loading-overlay">
         <div class="spinner"></div>
         <div class="loading-text">Updating AP settings, please wait...</div>
@@ -14,13 +9,12 @@
     <!-- Device Status Card -->
     {% set card = card_mode|default(mode_token) %}
     {% if card == 'switching' %}
-    <div class="device-status-card device-status-unknown">
+    <div class="device-status-card device-status-unknown" data-switching="true">
         <div class="device-status-header">
             <span class="status-dot status-unknown"></span>
             <div class="device-status-info">
                 <strong>Switching to {{ switch_name }}</strong>
-                <p>{% if switch_step %}Now {{ switch_step }}.{% else %}Preparing.{% endif %}</p>
-                <p>Last completed mode: {{ mode_label }}.</p>
+                <p>Last recorded mode: {{ last_mode }}.</p>
             </div>
         </div>
     </div>
@@ -62,8 +56,16 @@
         <div class="device-status-header">
             <span class="status-dot status-unknown"></span>
             <div class="device-status-info">
+                {% if mode_token == 'blocked' %}
+                <strong>USB connection blocked</strong>
+                <p>The car cannot record to this drive. Review the filesystem checks below and close any programs using the images before retrying.</p>
+                {% else %}
                 <strong>Drives need attention</strong>
-                <p>The Pi is not fully in either mode. Last completed mode: {{ mode_label }}.</p>
+                <p>The Pi is not fully in either mode. Last recorded mode: {{ last_mode }}.</p>
+                {% endif %}
+                {% if file_operation %}
+                <p>A file operation is running and can cause this. Wait for it to finish before switching.</p>
+                {% endif %}
             </div>
         </div>
         <div class="device-status-shares">
@@ -99,9 +101,8 @@
         {% endif %}
     </div>
     {% endif %}
-    {% if switch_notice %}
-    <p class="device-status-hint" role="alert">{{ switch_notice }}</p>
-    {% endif %}
+    <p class="device-status-hint" id="modeSwitchText" role="status">{% if card == 'switching' %}{% if switch_step %}Now {{ switch_step }}.{% else %}Preparing.{% endif %}{% endif %}</p>
+    <p class="device-status-hint" id="modeSwitchError" role="alert">{{ switch_notice or '' }}</p>
 
     <!-- Files-Lost banner (Phase 4.3 — issue #101).
          Hidden by default; shown by JS poller when archive.lost_24h > 0.
@@ -1261,46 +1262,79 @@ function confirmWifiUpdate() {
 
 // Mode switching. The switch runs on the Pi whether or not this page hears back,
 // so every outcome, lost responses included, is read from the Pi before the page
-// offers another switch.
-const loadingOverlay = document.getElementById('loadingOverlay');
+// offers another switch. Requests give up after 10 seconds, because a dropped
+// Wi-Fi link can otherwise leave one hanging for minutes.
 const modeSwitchText = document.getElementById('modeSwitchText');
+const modeSwitchError = document.getElementById('modeSwitchError');
+const switchButtons = document.querySelectorAll('[data-switch-target]');
 
-function pollModeSwitch(delay) {
-    fetch('{{ url_for("mode_control.mode_status") }}', { cache: 'no-store' })
-        .then(response => {
-            if (!response.ok) throw new Error(response.status);
-            return response.json();
-        })
+function fetchWithTimeout(url, options, read) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    return fetch(url, Object.assign({ signal: controller.signal }, options))
+        .then(read)
+        .finally(() => clearTimeout(timer));
+}
+
+// The card must not keep claiming the old mode while the drives move. A page
+// loaded during a switch already has this card from the server.
+function showSwitchingCard(target) {
+    const card = document.querySelector('.device-status-card');
+    if (card.dataset.switching) return;
+    card.dataset.switching = 'true';
+    card.className = 'device-status-card device-status-unknown';
+    card.innerHTML = '<div class="device-status-header"><span class="status-dot status-unknown"></span>'
+        + '<div class="device-status-info"><strong></strong><p></p></div></div>';
+    card.querySelector('strong').textContent = 'Switching to ' + (target === 'edit' ? 'Network Sharing' : 'Tesla USB');
+    card.querySelector('p').textContent = 'Last recorded mode: ' + {{ (last_mode|default('unknown'))|tojson }} + '.';
+}
+
+// error says why the switch request failed. It is shown unless a switch is running anyway.
+function pollModeSwitch(delay, error) {
+    fetchWithTimeout('{{ url_for("mode_control.mode_status") }}', { cache: 'no-store' }, response => {
+        if (!response.ok) throw new Error(response.status);
+        return response.json();
+    })
         .then(state => {
-            if (!state.switching) {
+            if (state.switching) {
+                showSwitchingCard(state.switching);
+                const step = state.switch && state.switch.outcome === 'running' ? state.switch.step_label : 'preparing';
+                modeSwitchText.textContent = 'Switching modes: ' + step + '...';
+                setTimeout(() => pollModeSwitch(2000), 2000);
+                return;
+            }
+            if (!error) {
                 window.location.reload();
                 return;
             }
-            const step = state.switch && state.switch.outcome === 'running' ? state.switch.step_label : 'preparing';
-            modeSwitchText.textContent = 'Switching modes: ' + step + '...';
-            setTimeout(() => pollModeSwitch(2000), 2000);
+            modeSwitchText.textContent = '';
+            modeSwitchError.textContent = error;
+            switchButtons.forEach(button => { button.disabled = false; });
         })
         .catch(() => {
             modeSwitchText.textContent = 'The dashboard is not responding. A switch may still be running. This page will reconnect.';
-            setTimeout(() => pollModeSwitch(Math.min(delay * 2, 15000)), delay);
+            setTimeout(() => pollModeSwitch(Math.min(delay * 2, 15000), error), delay);
         });
 }
 
-document.querySelectorAll('[data-switch-target]').forEach(button => {
+switchButtons.forEach(button => {
     button.addEventListener('click', () => {
-        document.querySelectorAll('[data-switch-target]').forEach(other => { other.disabled = true; });
-        loadingOverlay.style.display = 'flex';
+        switchButtons.forEach(other => { other.disabled = true; });
+        modeSwitchError.textContent = '';
+        modeSwitchText.textContent = 'Switching modes, please wait...';
         const actionUrl = button.dataset.switchTarget === 'edit'
             ? '{{ url_for("mode_control.edit_usb") }}'
             : '{{ url_for("mode_control.present_usb") }}';
-        fetch(actionUrl, { method: 'POST' })
-            .catch(error => console.error('Mode switch response lost:', error))
-            .then(() => pollModeSwitch(2000));
+        fetchWithTimeout(actionUrl, { method: 'POST' }, response =>
+            response.status === 202 || response.status === 409
+                ? ''
+                : 'The switch request failed (HTTP ' + response.status + '). Retry, or reload this page.')
+            .catch(() => '')  // Response lost: the Pi may or may not be switching.
+            .then(error => pollModeSwitch(2000, error));
     });
 });
 
 if ({{ (card_mode|default('') == 'switching')|tojson }}) {
-    loadingOverlay.style.display = 'flex';
     pollModeSwitch(2000);
 }
 

@@ -70,8 +70,11 @@ def watch_for_mount(on_attached):
     threading.Thread(target=wait, name="teslacam-mount", daemon=True).start()
 
 
-def _pause_worker_for_mode_switch() -> bool:
+def _pause_worker_for_mode_switch(before_start=False) -> bool:
     """Pause the indexing worker between files. Returns True on success.
+
+    ``before_start`` also pauses workers that have not started. A later start
+    keeps the pause.
 
     On timeout (worker mid-file longer than ``_PAUSE_TIMEOUT_SECONDS``)
     we refuse the mode switch — unmounting while a clip is being parsed
@@ -113,7 +116,7 @@ def _pause_worker_for_mode_switch() -> bool:
 
     try:
         from services import indexing_worker
-        if indexing_worker.is_running():
+        if before_start or indexing_worker.is_running():
             if indexing_worker.pause_worker(
                 timeout=_PAUSE_TIMEOUT_SECONDS,
             ):
@@ -135,7 +138,7 @@ def _pause_worker_for_mode_switch() -> bool:
 
     try:
         from services import archive_worker
-        if archive_worker.is_running():
+        if before_start or archive_worker.is_running():
             if archive_worker.pause_worker(
                 timeout=_PAUSE_TIMEOUT_SECONDS,
             ):
@@ -229,6 +232,15 @@ def _restart_watcher_after_mode_switch() -> None:
         watch_for_mount(_catch_up_after_switch)
 
 
+def _finish_switch(succeeded):
+    """Watch the new mounts after a switch that worked, then resume the workers."""
+    try:
+        if succeeded:
+            _restart_watcher_after_mode_switch()
+    finally:
+        _resume_worker_after_mode_switch()
+
+
 def attach_watcher(teslacam):
     """Keep the archive watched and report whether all recording paths are covered."""
     try:
@@ -284,16 +296,16 @@ def _run_switch(target, before):
                 _refused = ("Cannot switch modes while clips are being indexed or archived. "
                             "Wait a few seconds, then retry.")
                 return
+            succeeded = False
             try:
-                if mode_switch.start(target):
-                    _restart_watcher_after_mode_switch()
-                else:
+                succeeded = mode_switch.start(target)
+                if not succeeded:
                     # A script that ran explains itself in its record.
                     after = mode_switch.read()[1]
                     if not after or (before and after['attempt'] == before['attempt']):
                         _refused = not_started
             finally:
-                _resume_worker_after_mode_switch()
+                _finish_switch(succeeded)
     except Exception:  # noqa: BLE001
         logger.exception("Mode switch to %s failed", target)
         _refused = not_started
@@ -302,22 +314,29 @@ def _run_switch(target, before):
 
 
 def adopt_running_switch():
-    """After a dashboard restart, hold the workers off a switch still running."""
+    """After a dashboard restart, hold the workers off a switch still running.
+
+    Call this before anything starts a worker: the pause is set before it
+    returns, so none can open a drive the switch is moving.
+    """
     global _pending
     running, record, _ = mode_switch.read()
     if not running:
         return
     _pending = record['target'] if record else 'present'
+    _pause_worker_for_mode_switch(before_start=True)
 
     def watch():
         global _pending
         try:
             with _mode_lock:
-                _pause_worker_for_mode_switch()
+                succeeded = False
                 try:
                     mode_switch.wait()
+                    after = mode_switch.read()[1]
+                    succeeded = bool(after) and after['outcome'] == 'succeeded'
                 finally:
-                    _resume_worker_after_mode_switch()
+                    _finish_switch(succeeded)
         finally:
             _pending = None
 
@@ -342,16 +361,11 @@ def mode_state():
     }
 
 
-def _status_card(state, token):
+def _status_card(state):
     """Pick the Settings device card and the note shown under it."""
-    if state['switching']:
-        card = 'switching'
-    elif state['verified_mode'] != 'mixed':
-        card = state['verified_mode']
-    elif state['file_operation'] or token == 'blocked':
-        card = token  # A quick edit or a refused connection explains itself.
-    else:
-        card = 'mixed'
+    # A mixed state never gets a healthy card: a quick edit or a refused
+    # connection adds its explanation to the list of disagreements.
+    card = 'switching' if state['switching'] else state['verified_mode']
 
     record = state['switch']
     notice = None
@@ -371,6 +385,8 @@ def _status_card(state, token):
         'switch_name': _MODE_NAMES.get(state['switching']),
         'retry_target': record['target'] if record and record['error'] else 'present',
         'disagreements': state['disagreements'],
+        'file_operation': state['file_operation'],
+        'last_mode': mode_display()[1],
     }
 
 
@@ -529,7 +545,7 @@ def index():
         'index.html',
         page='settings',
         **ctx,
-        **_status_card(mode_state(), ctx['mode_token']),
+        **_status_card(mode_state()),
         ap_status=ap,
         ap_config=ap_config,
         wifi_status=wifi_status,
