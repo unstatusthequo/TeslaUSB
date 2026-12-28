@@ -13,7 +13,7 @@
 ### Mode switching
 
 - [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55) runs each switch between Tesla USB and Network Sharing in its own service, so a dashboard crash or restart no longer stops it halfway. Settings shows the step, waits after a lost response or reload, and allows one switch at a time.
-- A switch no longer kills programs that are using a drive. It reports their names and leaves the car disconnected until you retry. Edit Mode also stops if the car is still connected or network sharing does not start.
+- A switch no longer kills programs that are using a drive, or force-detaches a busy drive. It reports their names and stops before it hands the drive to the car or mounts it for writing. Edit Mode also stops if the car is still connected or network sharing does not start.
 - Settings checks the car connection, mounts and network sharing before it shows a mode. The failed step survives a retry. Switch logs moved from `present_usb_web.log` and `edit_usb_web.log` to `journalctl -u teslausb-mode@present` and `teslausb-mode@edit`. Run `setup_usb.sh` after upgrading. Not yet tested on a Pi.
 
 - [#116](https://github.com/unstatusthequo/TeslaUSB/issues/116) adds a local troubleshooting report. Preview and save redacted recording, storage and backup diagnostics in Settings without SSH.

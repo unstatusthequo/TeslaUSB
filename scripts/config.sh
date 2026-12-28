@@ -139,22 +139,29 @@ _mode_record_write() {  # outcome [exit_code]
   printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
   for name in "${MODE_HOLDERS[@]}"; do holders+="${holders:+,}\"$name\""; done
   : "${MODE_STARTED:=$now}"
+  # A unique name: an earlier run as another user may have left its own behind.
+  local tmp="$MODE_RECORD.tmp.$$.$RANDOM"
   { printf '{"attempt":%d,"target":"%s","step":"%s","started_at":"%s","updated_at":"%s","outcome":"%s","exit_code":%s,"holders":[%s]}\n' \
       "$MODE_ATTEMPT" "$MODE_TARGET" "$MODE_STEP" "$MODE_STARTED" "$now" "$1" "${2:-null}" "$holders" \
-      >"$MODE_RECORD.tmp" && mv -f "$MODE_RECORD.tmp" "$MODE_RECORD"; } 2>/dev/null || true
+      >"$tmp" && mv -f "$tmp" "$MODE_RECORD"; } 2>/dev/null || true
 }
 
 _mode_record_keep_failure() {
-  { cp "$MODE_RECORD" "$MODE_FAILURE.tmp" && mv -f "$MODE_FAILURE.tmp" "$MODE_FAILURE"; } 2>/dev/null || true
+  local tmp="$MODE_FAILURE.tmp.$$.$RANDOM"
+  { cp "$MODE_RECORD" "$tmp" && mv -f "$tmp" "$MODE_FAILURE"; } 2>/dev/null || true
 }
 
 mode_record_start() {  # present|edit, after lock_usb_mode
   local previous="" lock_fd
   MODE_TARGET="$1" MODE_STEP=lock MODE_STARTED="" MODE_HOLDERS=() MODE_ATTEMPT=1
-  if { : >>"$MODE_LOCK"; } 2>/dev/null; then
+  # The unit runs as root and a manual run may not. Both only need to read it.
+  if [ -r "$MODE_LOCK" ] || { : >>"$MODE_LOCK"; } 2>/dev/null; then
+    chown "$TARGET_USER:$TARGET_USER" "$MODE_LOCK" 2>/dev/null || true
     exec {lock_fd}<"$MODE_LOCK"
     flock -w 5 "$lock_fd" || true
   fi
+  # lock_usb_mode makes this the only writer, so leftovers are from dead runs.
+  rm -f "$MODE_RECORD".tmp* "$MODE_FAILURE".tmp* 2>/dev/null || true
   if [ -r "$MODE_RECORD" ]; then
     previous=$(<"$MODE_RECORD")
   fi
@@ -171,7 +178,7 @@ mode_record_start() {  # present|edit, after lock_usb_mode
 }
 
 mode_record_step() {
-  MODE_STEP="$1"
+  MODE_STEP="$1" MODE_HOLDERS=()
   _mode_record_write running
 }
 
@@ -189,13 +196,18 @@ mode_record_finish() {  # exit status of the switch
 # these processes. Only process names are kept, never paths or arguments.
 mode_record_holders() {  # mountpoint
   local pid name
-  for pid in $(sudo fuser -m "$1" 2>/dev/null); do
-    { read -r name <"/proc/${pid//[^0-9]/}/comm"; } 2>/dev/null || continue
-    name=${name//[^A-Za-z0-9._-]/}
-    if [ -n "$name" ] && [[ " ${MODE_HOLDERS[*]} " != *" $name "* ]]; then
-      MODE_HOLDERS+=("$name")
-    fi
-  done
+  MODE_HOLDERS=()
+  # fuser -m on a plain directory lists every user of the root filesystem. -M
+  # refuses that, including when the drive goes away after the check.
+  if sudo nsenter -t 1 -m -- mountpoint -q "$1" 2>/dev/null; then
+    for pid in $(sudo nsenter -t 1 -m -- fuser -m -M "$1" 2>/dev/null); do
+      { read -r name <"/proc/${pid//[^0-9]/}/comm"; } 2>/dev/null || continue
+      name=${name//[^A-Za-z0-9._-]/}
+      if [ -n "$name" ] && [[ " ${MODE_HOLDERS[*]} " != *" $name "* ]]; then
+        MODE_HOLDERS+=("$name")
+      fi
+    done
+  fi
   echo "  $1 is in use by: ${MODE_HOLDERS[*]:-an unidentified process}"
   _mode_record_write running
 }

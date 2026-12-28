@@ -276,9 +276,16 @@ elif lsmod | grep -q '^g_mass_storage'; then
     sudo rmmod -f g_mass_storage 2>/dev/null || true
   fi
   sleep 1
+  # While the module is loaded the car can still write. Not grep -q: with
+  # pipefail an early exit can hide a match.
+  if lsmod | grep '^g_mass_storage' >/dev/null; then
+    echo "  ERROR: The USB gadget module is still loaded. Not mounting the drives." >&2
+    exit 1
+  fi
 fi
 
 # Verify all mounts are released (quick check - already unmounted above)
+mode_record_step unmount
 RO_MNT_DIR="/mnt/gadget"
 VERIFY_RO_TARGETS=("$RO_MNT_DIR/part1-ro" "$RO_MNT_DIR/part2-ro")
 if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
@@ -287,7 +294,24 @@ fi
 for mp in "${VERIFY_RO_TARGETS[@]}"; do
   if sudo nsenter --mount=/proc/1/ns/mnt mountpoint -q "$mp" 2>/dev/null; then
     echo "  Clearing remaining mount: $mp"
-    safe_unmount_dir "$mp" || true
+    safe_unmount_dir "$mp" || exit 1
+  fi
+done
+
+PART_RANGE=(1 2)
+if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
+  PART_RANGE+=(3)
+fi
+
+# A retry can find the drives still mounted for writing.
+for PART_NUM in "${PART_RANGE[@]}"; do
+  MP="$MNT_DIR/part${PART_NUM}"
+  if mountpoint -q "$MP" 2>/dev/null; then
+    echo "Unmounting existing mount at $MP"
+    if ! safe_unmount_dir "$MP"; then
+      echo "Error: could not clear existing mount at $MP" >&2
+      exit 1
+    fi
   fi
 done
 log_timing "Mounts released"
@@ -311,6 +335,20 @@ for img in "${LOOP_IMAGES[@]}"; do
 done
 # Brief pause for loop device cleanup to complete
 sleep 0.3
+
+# losetup -d succeeds on a busy loop and only detaches it later. A loop that is
+# still attached may belong to a writer, so a second mount could corrupt the drive.
+images_released() {
+  local img loops
+  for img in "${LOOP_IMAGES[@]}"; do
+    loops=$(sudo losetup -j "$img") || return 1
+    [ -z "$loops" ] || return 1
+  done
+}
+if ! wait_until images_released 5 "loop release"; then
+  echo "ERROR: A drive image is still in use. Not mounting the drives." >&2
+  exit 1
+fi
 log_timing "Loop devices cleaned up"
 
 # Prepare mount points
@@ -318,24 +356,6 @@ mode_record_step mount_rw
 echo "Preparing mount points..."
 sudo mkdir -p "$MNT_DIR/part1" "$MNT_DIR/part2"
 sudo chown "$TARGET_USER:$TARGET_USER" "$MNT_DIR/part1" "$MNT_DIR/part2"
-
-# Ensure previous mounts are cleared before setting up new loop devices
-# This prevents remounting while drives are still in use
-PART_RANGE=(1 2)
-if [ $MUSIC_ENABLED_BOOL -eq 1 ]; then
-  PART_RANGE+=(3)
-fi
-
-for PART_NUM in "${PART_RANGE[@]}"; do
-  MP="$MNT_DIR/part${PART_NUM}"
-  if mountpoint -q "$MP" 2>/dev/null; then
-    echo "Unmounting existing mount at $MP"
-    if ! safe_unmount_dir "$MP"; then
-      echo "Error: could not clear existing mount at $MP" >&2
-      exit 1
-    fi
-  fi
-done
 
 # Ensure all pending operations complete before setting up loop devices
 sync

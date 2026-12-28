@@ -214,18 +214,10 @@ unmount_with_retry() {
     sleep 1
   done
 
-  echo "  Unable to unmount $target cleanly; forcing lazy unmount..."
-  sudo nsenter --mount=/proc/1/ns/mnt -- umount -lf "$target" 2>/dev/null || sudo umount -lf "$target" 2>/dev/null || true
-  sleep 1
-
-  # Check again in host namespace
-  if sudo nsenter --mount=/proc/1/ns/mnt -- mountpoint -q "$target" 2>/dev/null || mountpoint -q "$target" 2>/dev/null; then
-    echo "  Error: $target still mounted after forced unmount." >&2
-    return 1
-  fi
-
-  echo "  Lazy unmount succeeded for $target"
-  return 0
+  # Never detach lazily: the holder would keep writing to an image that the next
+  # step hands to the car or mounts again.
+  echo "  Error: $target is still in use. Leaving it mounted." >&2
+  return 1
 }
 
 # Unmount drives if mounted (skip at boot — nothing is mounted)
@@ -261,7 +253,10 @@ fi
 for mp in "${RO_UNMOUNT_TARGETS[@]}"; do
   if mountpoint -q "$mp" 2>/dev/null || sudo nsenter --mount=/proc/1/ns/mnt -- mountpoint -q "$mp" 2>/dev/null; then
     echo "  Unmounting $mp..."
-    unmount_with_retry "$mp" || true
+    if ! unmount_with_retry "$mp"; then
+      echo "  Aborting gadget presentation to avoid corruption." >&2
+      exit 1
+    fi
   fi
 done
 
