@@ -5179,3 +5179,64 @@ def test_archive_and_watchdog_progress_during_wifi_flapping(
         assert health["last_successful_copy_at"]
         assert health["pending_count"] == health["dead_letter_count"] == 0
         assert health["checked_at"]
+
+
+@pytest.mark.parametrize('end', ['claim', 'drain', 'expiry'])
+def test_archive_progress_reserve_expires(end, db, archive_root, teslacam_root, make_clip, monkeypatch):
+    worker = archive_worker
+    monkeypatch.setattr(worker, '_state', worker._state.copy())
+    monkeypatch.setattr(worker, '_stop_event', threading.Event())
+    monkeypatch.setattr(worker, '_pause_event', threading.Event())
+    monkeypatch.setattr(worker, '_check_disk_space_guard', lambda *_: 'insufficient')
+    assert enqueue_for_archive(make_clip('SavedClips/large.mp4'), db_path=db)
+    row = claim_next_for_worker('test', db_path=db)
+
+    def dispatch():
+        return worker.process_one_claim(row, db, archive_root, teslacam_root,
+                                        chunk_size=4096, max_attempts=3)
+
+    assert dispatch() == 'pending'
+    assert worker.get_status(worker_only=True)['reserve']
+    if end == 'claim':
+        with patch.object(archive_queue, 'get_mount_pair', side_effect=archive_queue.MountClaimLost):
+            assert dispatch() == 'pending'
+    elif end == 'drain':
+        monkeypatch.setattr(worker, '_read_config_or_defaults', lambda: (4096, 3, 1, 0, 0, 1, 0, 1))
+        monkeypatch.setattr(worker, '_wait_with_wake', lambda _: worker._stop_event.set())
+        monkeypatch.setattr(archive_queue, 'claim_next_for_worker', lambda *a, **kw: None)
+        worker._drain_queue(db, archive_root, teslacam_root, 'test', worker._CopyState())
+        assert worker.get_status(worker_only=True)['last_drained_at'] is not None
+    else:
+        monkeypatch.setattr(time, 'monotonic', lambda now=time.monotonic(): now + 301)
+    assert not worker.get_status(worker_only=True)['reserve']
+
+
+def test_archive_progress_terminal_outcomes(monkeypatch):
+    monkeypatch.setattr(archive_worker, '_state', dict(archive_worker._state, processed=0))
+    for outcome in ('pending', 'error', 'retry', None):
+        archive_worker._record_idle(last_outcome=outcome)
+    assert archive_worker.get_status(worker_only=True)['processed'] == 0
+    for outcome in ('copied', 'preserved', 'reconciled', 'skipped_stationary', 'source_gone', 'dead_letter'):
+        archive_worker._record_idle(last_outcome=outcome)
+    assert archive_worker.get_status(worker_only=True)['processed'] == 6
+
+
+def test_archive_progress_batches_and_flushes_on_interruption(tmp_path, monkeypatch):
+    chunk = 256 * 1024
+    src = tmp_path / 'src.bin'
+    src.write_bytes(bytes(6 * chunk))
+    worker = archive_worker
+    monkeypatch.setattr(worker, '_state', dict(worker._state, bytes_written=0))
+    observed = []
+
+    def pause(_):
+        observed.append(worker._state['bytes_written'])
+        if len(observed) == 6:
+            raise InterruptedError
+
+    with patch.object(worker, '_state_lock', None), pytest.raises(InterruptedError):
+        worker._atomic_copy(str(src), str(tmp_path / 'dest.bin'), chunk,
+                            chunk_pause_always=True, chunk_pause_seconds=.1,
+                            now_fn=lambda: float(len(observed) >= 4), sleep_fn=pause)
+    assert observed == [0, 0, 0, 4 * chunk, 5 * chunk, 5 * chunk]
+    assert worker.get_status(worker_only=True)['bytes_written'] == 6 * chunk

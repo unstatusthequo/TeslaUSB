@@ -119,6 +119,7 @@ def start_worker(db_path: str, teslacam_root: str) -> bool:
                 _worker_id,
             )
             return False
+        queue_svc.refresh_pending(db_path)
         _db_path = db_path
         _teslacam_root = teslacam_root
         _worker_id = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
@@ -164,6 +165,7 @@ def stop_worker(timeout: float = _DEFAULT_STOP_TIMEOUT) -> bool:
     if exited:
         with _state_lock:
             if _worker_thread is thread:
+                queue_svc.refresh_pending(_db_path)
                 _worker_thread = None
         logger.info("Indexing worker stopped cleanly")
     else:

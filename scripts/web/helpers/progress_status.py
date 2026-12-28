@@ -9,8 +9,9 @@ from typing import Literal, get_args
 PATH = Path('/run/teslausb/progress.json')
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 COMPONENTS = ('web', 'archive', 'indexer')
-State = Literal['starting', 'idle', 'ok', 'paused', 'degraded', 'action_needed',
-                'recovering', 'recovered']
+State = Literal['action_needed', 'degraded', 'recovering', 'recovered',
+                'paused', 'starting', 'ok', 'idle']
+PRIORITY = get_args(State)
 REASONS = ('startup', 'empty', 'watching', 'usb_mode_change', 'source_unavailable',
            'load', 'disk', 'reserve', 'coordinator_busy', 'pause_flag', 'recovery',
            'recovery_blocked', 'worker_down', 'no_progress', 'all_handlers_busy',
@@ -28,7 +29,7 @@ def _stamp(value):
 
 
 def _component(row, name):
-    if (row['component'] != name or row['state'] not in get_args(State) or row['reason'] not in REASONS):
+    if (row['component'] != name or row['state'] not in PRIORITY or row['reason'] not in REASONS):
         raise ValueError
     incident = row['incident']
     if incident is not None:
@@ -62,22 +63,25 @@ def read():
         return None
 
 
+def _utc(stamp):
+    return stamp.replace('+00:00', 'Z')
+
+
 def health():
     data = read()
     if not data:
         return dict(severity='unknown', message='Progress unavailable')
     rows = data['components']
     if data['silent']:
-        severity, message = 'error', 'monitor silent since ' + data['written_at']
+        severity, message = 'error', 'monitor silent since ' + _utc(data['written_at'])
     elif data['monitor'] == 'stopping':
-        severity, message = 'unknown', 'monitor stopping at ' + data['written_at']
+        severity, message = 'unknown', 'monitor stopping at ' + _utc(data['written_at'])
     else:
-        priority = ['action_needed', 'degraded', 'recovering', 'recovered', 'paused', 'starting', 'ok', 'idle']
-        worst = min(rows, key=lambda row: priority.index(row['state']))
+        worst = min(rows, key=lambda row: PRIORITY.index(row['state']))
         severity = {'action_needed': 'error', 'degraded': 'warn'}.get(worst['state'], 'ok')
         message = f"{worst['component'].title()} {worst['state']} ({worst['reason']})".replace('_', ' ')
         data['details'] = ' · '.join(
-            f"{r['component'].title()} {r['state']} since {r['since'].replace('+00:00', 'Z')} ({r['reason']})"
+            f"{r['component'].title()} {r['state']} since {_utc(r['since'])} ({r['reason']})"
             for r in rows).replace('_', ' ')
     return dict(data, severity=severity, message=message)
 

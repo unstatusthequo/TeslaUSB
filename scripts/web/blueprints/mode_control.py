@@ -343,6 +343,10 @@ def adopt_running_switch():
     threading.Thread(target=watch, name="mode-switch", daemon=True).start()
 
 
+def switch_pending():
+    return bool(_pending or mode_switch.read()[0])
+
+
 def mode_state():
     """What the drives are really doing, and how the latest switch went."""
     running, record, last_failure = mode_switch.read()

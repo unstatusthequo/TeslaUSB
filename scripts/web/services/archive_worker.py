@@ -224,7 +224,7 @@ _state: Dict[str, Any] = {
     'files_done_session': 0,
     'bytes_written': 0,
     'processed': 0,
-    'reserve': False,
+    'reserve_until': 0.0,
     'last_drained_at': None,
     'last_disk_pause_at': None,
     'last_disk_pause_free_mb': None,
@@ -398,7 +398,7 @@ def start_worker(db_path: str, archive_root: str, *,
         _idle_event.set()
         _state['recovery'] = {'status': 'pending'}
         _state['source_unavailable'] = False
-        _state.update(files_done_session=0, bytes_written=0, processed=0, reserve=False)
+        _state.update(files_done_session=0, bytes_written=0, processed=0, reserve_until=0.0)
         _state['last_drained_at'] = None
         _state['last_error'] = None
         _state['last_outcome'] = None
@@ -552,7 +552,7 @@ def get_status(*, worker_only: bool = False) -> Dict[str, Any]:
             'worker_id': _worker_id,
             'bytes_written': _state['bytes_written'],
             'processed': _state['processed'],
-            'reserve': _state['reserve'],
+            'reserve': time.monotonic() < _state['reserve_until'],
             'recovery': _state.get('recovery'),
             'source_unavailable': _state.get('source_unavailable', False),
             'paused': _pause_event.is_set(),
@@ -1061,6 +1061,10 @@ def _atomic_copy(source_path: str, dest_path: str,
         written = resume.staged.size
     else:
         written = 0
+    # Only the archive worker writes this counter. Publish batches without
+    # waiting for a status reader, excluding bytes from earlier slices.
+    reported = written
+    reported_at = 0.0
     owned = resume is not None
     try:
         with open(source_path, 'rb', opener=_open_nofollow) as src, open(
@@ -1087,9 +1091,10 @@ def _atomic_copy(source_path: str, dest_path: str,
                     break
                 dst.write(chunk)
                 written += len(chunk)
-                with _state_lock:
-                    _state['bytes_written'] += len(chunk)
-                elapsed = now_fn() - started if budget > 0 else 0.0
+                elapsed = now_fn() - started
+                if written - reported >= 1024 * 1024 or elapsed - reported_at >= 1:
+                    _state['bytes_written'] += written - reported
+                    reported, reported_at = written, elapsed
                 pause = chunk_pause_always
                 if not pause and load_pause_threshold > 0:
                     try:
@@ -1181,6 +1186,9 @@ def _atomic_copy(source_path: str, dest_path: str,
         if owned and not (state and state.checkpoint and state.checkpoint.partial == partial):
             _remove_partial(partial)
         raise
+    finally:
+        if written > reported:
+            _state['bytes_written'] += written - reported
 
 
 def _write_dead_letter_sidecar(archive_root: str,
@@ -1212,6 +1220,7 @@ def _enqueue_indexed(dest_path: str, db_path: str) -> None:
     """Mirror the indexing job already committed with archive completion."""
     try:
         from services import indexing_queue_service as queue
+        queue.note_index_enqueue()
         queue._dual_write_pipeline_indexing(
             db_path, dest_path, queue.canonical_key(dest_path),
             queue.priority_for_path(dest_path), 'archive',
@@ -1695,7 +1704,8 @@ def _record_idle(*, last_outcome: Optional[str] = None,
         _state['active_file'] = None
         if last_outcome is not None:
             _state['last_outcome'] = last_outcome
-            if last_outcome != 'pending':
+            if last_outcome in ('copied', 'preserved', 'reconciled', 'source_gone',
+                                'skipped_stationary', 'dead_letter'):
                 _state['processed'] += 1
         if last_error is not None:
             _state['last_error'] = last_error
@@ -2309,6 +2319,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     Pure dispatch logic kept separate from the loop so tests can drive
     it directly without a thread or task_coordinator.
     """
+    _set_state(reserve_until=0.0)
     row_id = int(row['id'])
     job_path = row['source_path']
     comparison = None
@@ -2513,7 +2524,6 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     remaining = 0 if opaque or existing else st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
     disk_verdict = _check_disk_space_guard(archive_root, remaining)
-    _set_state(reserve=disk_verdict == 'insufficient')
     if pair and resume and disk_verdict != 'ok':
         try:
             _preserve_checkpoint(state, archive_root)
@@ -2521,6 +2531,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
             return pair.defer(state, error)
         resume = None
     if disk_verdict == 'insufficient':
+        _set_state(reserve_until=time.monotonic() + _DEFAULT_DISK_SPACE_PAUSE_SECONDS)
         if pair:
             return pair.defer(state, 'insufficient space for the copy')
         if resume:
@@ -3459,7 +3470,7 @@ def _drain_queue(db_path: str, archive_root: str, teslacam_root: Optional[str],
             _wait_with_wake(_BACKOFF_SLEEP_SECONDS)
         elif row is None:
             if not state.deferred:
-                _set_state(last_drained_at=time.time())
+                _set_state(last_drained_at=time.time(), reserve_until=0.0)
                 if time.monotonic() >= repair_at:
                     try:
                         archive_queue.repair_missing_batch(db_path)

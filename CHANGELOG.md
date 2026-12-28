@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- [#121](https://github.com/unstatusthequo/TeslaUSB/issues/121) adds [Service Progress](docs/operator/STALLS.md) to System Health and troubleshooting downloads. Check for stalled web requests, archiving or indexing from the Pi even when Settings is unavailable. The monitor takes no recovery action.
+- [#121](https://github.com/unstatusthequo/TeslaUSB/issues/121) adds [Service Progress](docs/operator/STALLS.md) to System Health and troubleshooting downloads. Check for stalled web requests, archiving or indexing from the Pi without sudo even when Settings is unavailable. The monitor takes no recovery action.
 
 - [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11) adds an [upgrade preview and offline rollback](docs/operator/UPGRADE.md). Preview settings and free space without changing the installation. Run setup separately while parked.
 

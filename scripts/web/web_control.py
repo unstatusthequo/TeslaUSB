@@ -126,16 +126,17 @@ def wildcard_redirect(path):
     abort(404)
 
 
+_WAITRESS_THREADS = 4
 _progress = None
 
 
 def _stop_web(signum, frame):
-    from services import archive_worker
-    from blueprints import mode_control
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if _progress is not None:
         _progress.stop.set()
         _progress.thread.join(timeout=1)
+    from services import archive_worker
+    from blueprints import mode_control
     mode_control.stop_mount_watch()
     if not archive_worker.stop_worker(timeout=7, shutdown=True):
         # Waitress catches SystemExit and would report a successful shutdown.
@@ -496,7 +497,7 @@ if __name__ == "__main__":
 
     try:
         from services import stall_monitor
-        ledger = stall_monitor.Ledger(app.wsgi_app)
+        ledger = stall_monitor.Ledger(app.wsgi_app, threads=_WAITRESS_THREADS)
         monitor = stall_monitor.Monitor(ledger)
         monitor.thread.start()
         _progress = monitor
@@ -510,7 +511,7 @@ if __name__ == "__main__":
         from waitress import serve
         print("Using Waitress production server")
         # 4 threads for Pi Zero 2 W — one extra for API polling while sync runs
-        serve(app, host="0.0.0.0", port=WEB_PORT, threads=4, channel_timeout=120,
+        serve(app, host="0.0.0.0", port=WEB_PORT, threads=_WAITRESS_THREADS, channel_timeout=120,
               send_bytes=4194304)  # 4MB send buffer for better video streaming
     except ImportError:
         print("Waitress not available, using Flask development server")

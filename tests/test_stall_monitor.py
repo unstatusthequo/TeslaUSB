@@ -43,7 +43,7 @@ def test_waitress_hangs(monkeypatch, count, warn, error):
     def dashboard():
         return 'available'
 
-    ledger = sm.Ledger(app.wsgi_app)
+    ledger = sm.Ledger(app.wsgi_app, threads=4)
     app.wsgi_app = ledger
     server = create_server(app, threads=4, sockets=[socket.socket()], _start=False)
     connections = []
@@ -99,7 +99,7 @@ def test_waitress_hangs(monkeypatch, count, warn, error):
 
 
 def test_stream_iteration_is_excluded():
-    ledger = sm.Ledger(lambda *_: iter([b'video']))
+    ledger = sm.Ledger(lambda *_: iter([b'video']), threads=4)
     stream = ledger({}, None)
     assert ledger.sample(1, None) == Sample(False, 1)
     assert next(stream) == b'video'
@@ -136,7 +136,7 @@ def test_idle(component):
 def test_slow_progress(component, interval):
     r = Record(component, WALL, -300)
     for t in range(0, 1801, 30):
-        r = step(r, t, progress=t // interval)
+        r = step(r, t, progress=t // interval, busy_for=t if component == 'archive' else None)
         assert r.state == 'ok'
     assert r.last_progress_at == WALL
 
@@ -160,7 +160,7 @@ def snapshots(monkeypatch, tmp_path):
     a = dict(worker_running=True, recovery={}, active_file=None, paused=False, reserve=False,
              bytes_written=0, processed=0, source_unavailable=False,
              load_pause=dict(is_paused_now=False), disk_pause=dict(is_paused_now=False))
-    i = dict(active_mono=None, pending=True, processed=0, paused=False)
+    i = dict(worker_running=True, active_mono=None, pending=True, processed=0, paused=False)
     state = tmp_path / 'state'
     monkeypatch.setattr(config, 'STATE_FILE', state)
     context = SimpleNamespace(a=a, i=i, mode=state, switching=False, task=dict(task=None))
@@ -189,7 +189,7 @@ def test_planned_holds(snapshots, kind):
         snapshots.a[kind + '_pause']['is_paused_now'] = True
     else:
         snapshots.a[kind] = True
-    ledger = sm.Ledger(None)
+    ledger = sm.Ledger(None, threads=4)
     r = Record('archive', WALL, -300)
     for t in range(0, 7201, 30):
         web, archive, index = sm._samples(ledger, t)
@@ -203,13 +203,14 @@ def test_planned_holds(snapshots, kind):
 def test_cached_signals(snapshots):
     snapshots.task.update(task='archive', started_mono=10)
     snapshots.a['bytes_written'] = 42
-    _, a, i = sm._samples(sm.Ledger(None), 191)
+    _, a, i = sm._samples(sm.Ledger(None, threads=4), 191)
     assert a.progress == 42 and i.hold == 'coordinator_busy'
-    assert classify(Record('archive', WALL, -300), a, 191, WALL).reason == 'stuck_in_operation'
+    prior = step(Record('archive', WALL, -300), 10, 42)
+    assert classify(prior, a, 191, WALL).reason == 'stuck_in_operation'
     snapshots.task.update(task='indexer')
     snapshots.a.update(worker_running=False)
     snapshots.i.update(processed=4, active_mono=10)
-    _, a, i = sm._samples(sm.Ledger(None), 311)
+    _, a, i = sm._samples(sm.Ledger(None, threads=4), 311)
     assert a.fault == 'worker_down'
     assert i.busy_for == 301 and i.progress == 4
 
@@ -220,7 +221,7 @@ def monitor(monkeypatch, tmp_path, snapshots):
     monkeypatch.setattr(status, 'BOOT', tmp_path / 'boot')
     status.BOOT.write_text('synthetic')
     monkeypatch.setattr(status, 'boottime', lambda: 100)
-    return sm.Monitor(sm.Ledger(None))
+    return sm.Monitor(sm.Ledger(None, threads=4))
 
 
 def test_atomic_write_and_failures(monitor, monkeypatch, caplog):
@@ -289,8 +290,11 @@ def test_readers(monitor, snapshots, monkeypatch):
 
 
 @pytest.mark.parametrize('isolated', [False, True])
-def test_cli_in_second_process(monitor, isolated):
-    monitor.tick()
+@pytest.mark.parametrize('exit_code', range(4))
+def test_cli_in_second_process(monitor, isolated, exit_code, snapshots):
+    if exit_code == 1:
+        snapshots.a['recovery'] = {'status': 'blocked'}
+    monitor.tick(stopping=exit_code == 3)
     prefix = []
     if isolated:
         if not shutil.which('unshare') or subprocess.run(['unshare', '-n', 'true']).returncode:
@@ -305,12 +309,15 @@ def fixture_open(self, *args, **kwargs):
     return original(Path(paths.get(str(self), self)), *args, **kwargs)
 Path.open = fixture_open
 time.CLOCK_BOOTTIME = 7
-time.clock_gettime = lambda clock: 281
+time.clock_gettime = lambda clock: int(sys.argv[4])
 runpy.run_path(sys.argv[1], run_name='__main__')
 """
-    result = subprocess.run(prefix + [sys.executable, '-c', code, status.__file__, status.PATH, status.BOOT],
+    result = subprocess.run(prefix + [sys.executable, '-c', code, status.__file__, status.PATH, status.BOOT,
+                                      '281' if exit_code == 2 else '100'],
                             capture_output=True, text=True, timeout=10)
-    assert result.returncode == 2 and 'monitor silent' in result.stdout, result.stderr
+    assert result.returncode == exit_code, result.stderr
+    assert ('Web', 'degraded', 'monitor silent', 'monitor stopping')[exit_code] in result.stdout
+    assert '+00:00' not in result.stdout and 'Z' in result.stdout
 
 
 def test_sigterm_marks_stopping(tmp_path):
@@ -324,7 +331,7 @@ status.PATH = Path(sys.argv[1])
 status.BOOT = status.PATH.with_name('boot')
 status.BOOT.write_text('fake')
 sm._samples = lambda *args: [sm.Sample(False, 0)] * 3
-m = web_control._progress = sm.Monitor(sm.Ledger(None))
+m = web_control._progress = sm.Monitor(sm.Ledger(None, threads=4))
 m.thread.start()
 signal.signal(signal.SIGTERM, web_control._stop_web)
 os.kill(os.getpid(), signal.SIGTERM)
@@ -335,34 +342,45 @@ os.kill(os.getpid(), signal.SIGTERM)
     assert json.loads(path.read_text())['monitor'] == 'stopping'
 
 
-def test_no_actions():
+def _check_actions(tree):
     banned = {'subprocess', 'kill', 'system', 'signal', 'partition_mount_service',
               'pause_worker', 'resume_worker', 'stop_worker', 'acquire_task',
+              'start_worker', 'release_task', 'popen', 'execv', 'execve', 'importlib',
               'systemctl', 'reboot', 'umount', 'losetup', 'sd_notify', 'WatchdogSec'}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.name for alias in node.names] + [getattr(node, 'module', '') or '']
+            for name in names:
+                assert not banned.intersection(name.split('.'))
+                assert name != 'mode_switch.start'
+            if isinstance(node, ast.ImportFrom) and (node.module or '').endswith('mode_switch'):
+                assert 'start' not in names
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in banned | {'start'}
+        if isinstance(node, ast.Name):
+            assert node.id not in banned
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert not any(cmd in node.value for cmd in banned | {'/dev/watchdog'})
+
+
+def test_no_actions():
     for module in (sm, status):
-        tree = ast.parse(Path(module.__file__).read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = [alias.name for alias in node.names] + [getattr(node, 'module', '') or '']
-                for name in names:
-                    assert not banned.intersection(name.split('.'))
-                    assert name != 'mode_switch.start'
-                if isinstance(node, ast.ImportFrom) and (node.module or '').endswith('mode_switch'):
-                    assert 'start' not in names
-            if isinstance(node, ast.Attribute):
-                assert node.attr not in banned | {'start'}
-            if isinstance(node, ast.Name):
-                assert node.id not in banned
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert '/dev/watchdog' not in node.value
-                assert node.value not in banned
+        _check_actions(ast.parse(Path(module.__file__).read_text()))
+
+
+@pytest.mark.parametrize('code', ['start_worker()', 'release_task()', 'os.popen(cmd)',
+                                  'os.execv(cmd, args)', 'os.execve(cmd, args, env)',
+                                  'import importlib', 'cmd = "sudo systemctl restart service"'])
+def test_ban_catches_actions(code):
+    with pytest.raises(AssertionError):
+        _check_actions(ast.parse(code))
 
 
 def test_recovery_requires_more_than_one_increment():
     r = Record('archive', WALL, -300)
     for t, count, expected in [(0, 0, 'ok'), (600, 0, 'degraded'), (630, 1, 'recovering'),
-                               (750, 1, 'recovering'), (780, 2, 'recovered'),
-                               (810, 3, 'recovered')]:
+                               (750, 1, 'recovering'), (1200, 2, 'recovering'),
+                               (1260, 3, 'recovering'), (1320, 4, 'recovered')]:
         r = step(r, t, count)
         assert r.state == expected
     assert r.incident == (WALL, WALL, 'no_progress')
@@ -383,3 +401,176 @@ assert(rowsBox.innerHTML.includes('white-space:normal;">Web &lt;blocked&gt; · A
 assert(rowsBox.innerHTML.includes('aria-label="error"'));
 """
     subprocess.run(['node', '-e', code], check=True, timeout=10)
+
+
+@pytest.mark.parametrize('kwargs,state', [({}, 'starting'), ({'hold': 'usb_mode_change'}, 'paused'),
+                                          ({'fault': 'worker_down'}, 'action_needed')])
+def test_reset_keeps_incident(kwargs, state):
+    r = step(Record('archive', WALL, -300), 0, 1)
+    r = step(r, 30, 2)
+    r = step(r, 630, 2)
+    reset = step(r, 660, **kwargs)
+    assert reset.state == state
+    assert reset.incident == (WALL, None, 'no_progress')
+    assert reset.last_progress_at == WALL
+    assert step(reset, 960, 1).state == 'recovering'
+
+
+def test_continuous_idle_and_recovery_window():
+    r = step(Record('archive', WALL, -300), 0)
+    r = step(r, 600)
+    for t, pending in [(630, True), (720, False), (750, True), (780, False), (899, False)]:
+        r = step(r, t, 1, pending)
+        assert r.state == 'recovering'
+    r = step(r, 900, 1, False)
+    assert r.state == 'recovered'
+    r = step(r, 930, 1, hold='load')
+    assert r.state == 'paused'
+    r = step(r, 960, 1, False)
+    assert r.state == 'recovered'
+    assert step(r, 4500, 1, False).state == 'idle'
+
+
+@pytest.mark.parametrize('component,threshold', [('archive', 180), ('web', 60), ('indexer', 300)])
+def test_busy_timer_excludes_switch(component, threshold):
+    r = Record(component, WALL, -300)
+    for t in (0, 7200):
+        r = step(r, t, hold='usb_mode_change', busy_for=t, saturated_for=t)
+        assert r.state == 'paused'
+    for delta, expected in [(0, 'ok'), (threshold-1, 'ok'), (threshold, 'degraded')]:
+        t = 7230 + delta
+        r = step(r, t, busy_for=t, saturated_for=t)
+        assert r.state == expected
+
+
+def test_completion_restarts_saturation_timer(monkeypatch):
+    ledger = sm.Ledger(lambda *_: [], threads=2)
+    ledger.active = {1: 0, 2: 10}
+    monkeypatch.setattr(sm, 'time', SimpleNamespace(monotonic=lambda: 50))
+    ledger({}, None)
+    assert ledger.sample(100, None).saturated_for == 50
+    assert ledger.sample(100, None).busy_for == 100
+
+
+def test_worker_priority(snapshots):
+    snapshots.a.update(reserve=True, paused=True)
+    snapshots.i.update(worker_running=False)
+    snapshots.task.update(task='archive', started_mono=0)
+    _, a, i = sm._samples(sm.Ledger(None, threads=4), 10)
+    assert a.fault == 'pause_flag' and not a.hold
+    assert classify(Record('indexer', WALL, 0), i, 10, WALL).state == 'action_needed'
+    assert i.fault == 'worker_down' and not i.hold
+    snapshots.a.update(worker_running=False)
+    snapshots.mode.write_text('edit')
+    _, a, i = sm._samples(sm.Ledger(None, threads=4), 20)
+    assert a.hold == i.hold == 'source_unavailable'
+    assert not a.fault and not i.fault
+
+
+def test_recovery_timeout():
+    r = step(Record('archive', WALL, 0), 100, hold='recovery')
+    assert step(r, 699, hold='recovery').state == 'starting'
+    assert step(r, 700, hold='recovery').state == 'degraded'
+    assert step(r, 1300, hold='recovery').state == 'action_needed'
+
+
+def test_real_worker_snapshots(monkeypatch, tmp_path):
+    import config
+    from services import mode_switch, archive_worker, indexing_worker
+    monkeypatch.setattr(config, 'STATE_FILE', tmp_path / 'state')
+    monkeypatch.setattr(mode_switch, 'read', lambda: (False, None, None))
+    _, a, i = sm._samples(sm.Ledger(None, threads=4), 300)
+    worker = archive_worker.get_status(worker_only=True)
+    assert a.progress == worker['bytes_written'] + worker['processed']
+    assert i.progress == indexing_worker.get_worker_status(worker_only=True)['processed']
+    assert set(sm.LIMITS) <= set(status.REASONS)
+    assert set(sm.NO_PROGRESS_LIMITS) == {'archive', 'indexer'}
+    assert status.PRIORITY[:2] == ('action_needed', 'degraded')
+    assert set(sm.ALARM) == set(status.PRIORITY[:2])
+
+
+def test_snapshot_permissions_and_initial_clocks(monitor, monkeypatch, tmp_path):
+    monkeypatch.setattr(status, 'PATH', tmp_path / 'run' / 'teslausb' / 'progress.json')
+    monitor.tick()
+    assert status.PATH.stat().st_mode & 0o777 == 0o644
+    assert status.PATH.parent.stat().st_mode & 0o777 == 0o755
+    for r in monitor.records:
+        assert r.changed == r.flat_since == r.fault_since == r.started
+
+
+def test_stopping_bypasses_readers_and_logging(monitor, monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr(sm, 'log', logger)
+    reader = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(sm, '_samples', reader)
+    monitor.stop.set()
+    monitor.run()
+    assert status.read()['monitor'] == 'stopping'
+    reader.assert_not_called()
+    assert not logger.mock_calls
+    status.BOOT.unlink()
+    monitor.tick(stopping=True)
+    assert not logger.mock_calls
+
+
+def test_partial_reader_failure_and_log_reset(monitor, snapshots, monkeypatch, caplog):
+    from services import archive_watchdog
+    reader = Mock(side_effect=OSError)
+    monkeypatch.setattr(archive_watchdog, 'get_health', reader)
+    snapshots.i['processed'] = 1
+    monitor.tick()
+    snapshots.i['processed'] = 2
+    monitor.tick()
+    assert status.read()['components'][2]['last_progress_at']
+    assert len(caplog.records) == 1
+    reader.side_effect = None
+    reader.return_value = {}
+    monitor.tick()
+    assert not monitor.errors
+    reader.side_effect = OSError
+    monitor.tick()
+    assert len(caplog.records) == 2
+
+
+@pytest.mark.parametrize('switch', [True, False])
+def test_gap_preserves_web_state(monitor, snapshots, switch):
+    monitor.tick()
+    snapshots.switching = switch
+    monitor.records[0] = step(Record('web', WALL, -300), 900, busy_for=900)
+    monitor.last_write = (-100, WALL)
+    monitor.tick()
+    web = monitor.records[0]
+    assert web.state == ('paused' if switch else 'recovering')
+    assert web.incident == (WALL, None, 'slow_handler')
+
+
+def test_stop_during_read_writes_only_stopping(monitor, monkeypatch):
+    writes = []
+
+    def sample(*args):
+        monitor.stop.set()
+        return [Sample(False, 0)] * 3
+
+    monkeypatch.setattr(sm, '_samples', sample)
+    monkeypatch.setattr(sm, '_write', lambda data: writes.append(data['monitor']))
+    monitor.run()
+    assert writes == ['stopping']
+
+
+def test_progress_directory_with_private_umask(monitor, monkeypatch, tmp_path):
+    monkeypatch.setattr(status, 'PATH', tmp_path / 'teslausb' / 'progress.json')
+    old = sm.os.umask(0o077)
+    try:
+        monitor.tick()
+    finally:
+        sm.os.umask(old)
+    assert status.PATH.parent.stat().st_mode & 0o777 == 0o755
+    assert status.PATH.stat().st_mode & 0o777 == 0o644
+
+
+def test_failed_reader_does_not_hide_other_alarms(monitor, snapshots):
+    monitor.tick()
+    snapshots.i.update(processed=None)
+    snapshots.a.update(worker_running=False)
+    monitor.tick()
+    assert status.read()['components'][1]['reason'] == 'worker_down'
