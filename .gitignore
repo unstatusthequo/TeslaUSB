@@ -36,6 +36,9 @@ cleanup_config.json
 archive_lost_dismissed.json
 present_usb_web.log
 edit_usb_web.log
+mode-switch.json*
+mode-switch.last-failure.json*
+.mode-switch.lock
 
 # Crypto material / secrets
 tesla_salt.bin
