@@ -5,10 +5,9 @@ set -euo pipefail
 # This script pulls the latest code from GitHub and runs setup
 # Supports both git-cloned installations and manual installations
 
-REPO_URL="https://github.com/mphacker/TeslaUSB"
-ARCHIVE_BASE_URL="https://github.com/mphacker/TeslaUSB/archive/refs/heads"
+ARCHIVE_BASE_URL="https://github.com/unstatusthequo/TeslaUSB/archive/refs/heads"
 # Auto-derive install directory from this script's location (run-in-place)
-INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 BRANCH="main"
 BACKUP_DIR=""
 POLICY="$INSTALL_DIR/scripts/web/services/network_policy.py"
@@ -20,6 +19,16 @@ python3 "$POLICY"
 # Cleanup function for error handling
 cleanup_on_error() {
     local exit_code=$?
+    trap '' HUP INT TERM
+    if [[ -n "$SAVED_CONFIG" ]]; then
+        if mv -f "$SAVED_CONFIG" "$INSTALL_DIR/config.yaml" && chmod "$CONFIG_MODE" "$INSTALL_DIR/config.yaml"; then
+            echo "Restored original config.yaml." >&2
+        else
+            echo "ERROR: Could not restore config.yaml. Private copy retained at $SAVED_CONFIG" >&2
+        fi
+    elif [[ -n "$snapshot" ]]; then
+        rm -f "$snapshot"
+    fi
     if [ $exit_code -ne 0 ] && [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
         echo ""
         echo "============================================"
@@ -42,13 +51,17 @@ cleanup_on_error() {
         rm -rf "$BACKUP_DIR"
         echo "Backup directory removed."
         echo ""
-        echo "System restored to previous state."
         exit $exit_code
     fi
 }
 
-# Set trap for error handling (only for non-git path)
+snapshot=""
+SAVED_CONFIG=""
+CONFIG_MODE=600
 trap cleanup_on_error EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "==================================="
 echo "TeslaUSB Upgrade Script"
@@ -63,6 +76,29 @@ else
     CURRENT_MODE="unknown"
 fi
 echo ""
+
+# Read the replacement and recovery steps before the upgrade replaces this script.
+{
+CONFIG="$INSTALL_DIR/config.yaml"
+if [[ ! -f "$CONFIG" || ! -s "$CONFIG" || -L "$CONFIG" ]]; then
+    echo "Cannot save config.yaml. Upgrade cancelled." >&2
+    exit 1
+fi
+TEMP_ROOT=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+if [[ "$TEMP_ROOT/" == "$INSTALL_DIR/"* ]]; then
+    echo "Choose a temporary directory outside the installation." >&2
+    exit 1
+fi
+CONFIG_MODE=$(stat -c %a "$CONFIG")
+snapshot=$(mktemp "$TEMP_ROOT/teslausb-config.XXXXXXXX")
+if ! cat "$CONFIG" > "$snapshot"; then
+    echo "Cannot save config.yaml. Upgrade cancelled." >&2
+    exit 1
+fi
+if (( EUID == 0 )); then
+    chown --reference="$CONFIG" "$snapshot"
+fi
+SAVED_CONFIG="$snapshot"
 
 # Check if this is a git repository
 if [ -d "$INSTALL_DIR/.git" ]; then
@@ -139,8 +175,11 @@ else
     fi
 fi
 
-# Disable error trap for git-based updates (they handle their own errors)
-trap - EXIT
+chmod "$CONFIG_MODE" "$CONFIG"
+if (( EUID == 0 )); then
+    chown --reference="$SAVED_CONFIG" "$CONFIG"
+fi
+python3 "$INSTALL_DIR/scripts/web/carry_settings.py" "$SAVED_CONFIG"
 
 # Ensure scripts are executable
 echo ""
@@ -154,6 +193,10 @@ echo "==================================="
 echo "Code updated successfully!"
 echo "==================================="
 echo ""
+
+trap '' HUP INT TERM
+rm -f "$SAVED_CONFIG"
+trap - EXIT HUP INT TERM
 
 # Ask user if they want to run setup
 read -p "Do you want to run setup_usb.sh now? [y/n]: " -n 1 -r
@@ -187,3 +230,4 @@ fi
 
 echo ""
 echo "Upgrade process finished!"
+}
