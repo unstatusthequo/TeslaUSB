@@ -1,6 +1,7 @@
 """Exercise the installed upgrade command against a file-only Git remote."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -8,6 +9,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+pytestmark = pytest.mark.skipif(not shutil.which('git'), reason='Real Git upgrade tests require git')
 
 
 @pytest.fixture
