@@ -13,6 +13,8 @@
     </div>
 </details>
 <style>
+    #first-played[hidden] { display: none; }
+    #first-results li { margin-bottom: .75rem; }
     #recording-status-section .section-content { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     #recording-observation { color: var(--text-secondary); margin-top: 4px; }
     #recording-status-section table { width: 100%; border-collapse: collapse; margin-top: 8px; text-align: left; }
@@ -144,5 +146,81 @@
     panel.addEventListener('toggle', syncPolling);
     document.addEventListener('visibilitychange', syncPolling);
     syncPolling();
+})();
+</script>
+
+<details class="settings-section" id="first-check" data-url="{{ url_for('api.first_check') }}">
+    <summary>First recording check</summary>
+    <div class="section-content" style="overflow-wrap:anywhere">
+        <p><strong>Before you connect the car</strong> · Confirm your cameras in Recording Status
+            and check the Pi clock and camera filename time zone in Advanced settings.
+            You can check archive and cloud status now.</p>
+        <p>While parked, connect the Pi’s USB data port (not PWR IN) to the car’s
+            Dashcam data port. Check the Dashcam icon. Wait a few minutes for a new clip,
+            then refresh and compare the time and cameras in Recording Status.</p>
+        <ol id="first-results"></ol>
+        <p id="first-message" role="status"></p>
+        <button type="button" class="btn btn-secondary" id="first-refresh">Refresh checks</button>
+        <button type="button" class="btn btn-primary" id="first-played" hidden>I played a recent clip</button>
+    </div>
+</details>
+<script>
+(() => {
+    const panel = document.getElementById('first-check');
+    const results = document.getElementById('first-results');
+    const message = document.getElementById('first-message');
+    const refresh = document.getElementById('first-refresh');
+    const played = document.getElementById('first-played');
+    const labels = {
+        drive_connected: 'USB connection', recent_clip: 'Recent clip',
+        playback_confirmed: 'Playback', local_copy: 'Local archive', backup_verified: 'Cloud backup'
+    };
+    let clip;
+    async function check(confirmPlayback = false) {
+        if (refresh.disabled) return;
+        refresh.disabled = true;
+        played.hidden = true;
+        message.textContent = 'Checking…';
+        results.replaceChildren();
+        try {
+            const url = panel.dataset.url;
+            if (confirmPlayback) {
+                const saved = await fetch(url, {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({clip})
+                });
+                if (saved.status === 409) {
+                    message.textContent = 'The recent clip changed or is unavailable. Refresh and check the filename before confirming.';
+                    return;
+                }
+                if (!saved.ok) throw new Error();
+            }
+            const response = await fetch(url, {cache: 'no-store'});
+            if (!response.ok) throw new Error();
+            clip = null;
+            for (const stage of await response.json()) {
+                const row = document.createElement('li');
+                const title = document.createElement('strong');
+                const age = stage.age_seconds;
+                const when = age === null ? 'age unknown' : age < 60 ? age + 's ago'
+                    : age < 3600 ? Math.floor(age / 60) + ' min ago'
+                    : age < 86400 ? Math.floor(age / 3600) + ' h ago' : Math.floor(age / 86400) + ' days ago';
+                title.textContent = labels[stage.name] + ' · ' + stage.state + ' · ' + when;
+                row.append(title, document.createElement('br'), stage.detail + ' ' + stage.next_step);
+                results.append(row);
+                if (stage.name === 'recent_clip' && stage.state === 'ok') clip = stage.detail;
+            }
+            played.hidden = !clip;
+            message.textContent = (confirmPlayback ? 'Playback saved. ' : '') +
+                'Ages shown at refresh. ' + (clip ? 'Confirm only after playing ' + clip + ' while parked.' : '');
+        } catch {
+            message.textContent = 'Could not verify the results. Refresh to check saved progress.';
+        } finally {
+            refresh.disabled = false;
+        }
+    }
+    panel.addEventListener('toggle', () => { if (panel.open) check(); });
+    refresh.addEventListener('click', () => check());
+    played.addEventListener('click', () => check(true));
 })();
 </script>

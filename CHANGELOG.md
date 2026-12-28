@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [#113](https://github.com/unstatusthequo/TeslaUSB/issues/113) adds [First recording check](readme.md#check-your-first-recording) in Settings. Check USB, recent cameras, playback, local copies and optional cloud verification without changing USB mode.
+
 - [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) keeps owner settings, file permissions and ownership on Git and direct-download upgrades. If the settings merge fails, the script restores the original `config.yaml` and stops.
 
 - [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#set-up-a-spare-card) through private passwords, fallback Wi-Fi, Music and drive sizing. Reruns keep existing images. Confirm settings before sizing. Declining the sizes keeps the saved settings.

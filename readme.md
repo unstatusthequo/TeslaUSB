@@ -543,6 +543,15 @@ Run these checks on the Pi after setup:
 4. Open the dashboard using the `.local` address or IP printed by setup on the same private network. On the Pi, run `sudo python3 scripts/web/incident.py setup` from `~/TeslaUSB`. Review recording, storage and network sharing in **Settings**.
 5. Connect the Zero 2 W's **USB** data port to a vehicle port that supports dashcam storage. This revision has no vehicle test. Verify a new recording, playback, and an archived copy before relying on the device.
 
+## Check your first recording
+
+1. Before connecting the car, open **Settings → Recording Status** and confirm the cameras your vehicle records. Check the Pi clock and **Advanced settings → Camera filename time zone**. Open **First recording check** to see the last local copy and optional cloud verification.
+2. While parked, use a data cable from **USB** on the Zero 2 W to the car’s Dashcam data port. **PWR IN** supplies power only. Check the Dashcam icon. A USB connection alone cannot prove recording.
+3. Wait a few minutes, then select **Refresh checks**. Look for a new timestamp and a closed clip from each expected camera in Recording Status. Play the named clip while parked and select **I played a recent clip**. If the filename changes, check the new clip before confirming.
+4. Find the same recording in the local archive. Check **Cloud** separately if configured. Copy and verification times cover the latest successful item, which may be a different recording. A size check can miss corruption.
+
+Reopen the check to resume without rerunning setup or switching USB mode. Ages reflect the last refresh. The Pi remembers the last playback confirmation, including its filename, even after newer clips arrive.
+
 ## Manage recordings and media
 
 - Open **Map** to browse events, trips, and clips. Available telemetry depends on the recording.

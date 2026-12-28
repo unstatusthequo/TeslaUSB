@@ -2,13 +2,37 @@
 
 import json
 import os
-from flask import Blueprint, Response, jsonify
+from flask import Blueprint, Response, abort, jsonify, request
 
 from services.partition_mount_service import check_operation_in_progress
 from services.partition_service import get_mount_path
 from config import CHIMES_FOLDER
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
+
+
+@api_bp.route('/first-check', methods=['GET', 'POST'])
+def first_check():
+    from services import first_check as checks
+
+    if request.method == 'POST':
+        if request.headers.get('Origin') != request.host_url[:-1]:
+            abort(403)
+        body = request.get_json()
+        if not isinstance(body, dict) or not isinstance(body.get('clip'), str):
+            abort(400)
+        recent = next(stage for stage in checks.snapshot() if stage['name'] == 'recent_clip')
+        if recent['state'] != 'ok' or body['clip'] != recent['detail']:
+            abort(409)
+        try:
+            checks.confirm(body['clip'])
+        except OSError:
+            abort(503)
+        return '', 204
+
+    response = jsonify(checks.snapshot())
+    response.cache_control.no_store = True
+    return response
 
 
 @api_bp.get("/recording/status")

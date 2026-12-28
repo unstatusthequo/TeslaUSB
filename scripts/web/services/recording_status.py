@@ -146,6 +146,7 @@ class RecordingMonitor:
         self.advanced = False
         self.unchanged_since = None
         self.rows = []
+        self.latest_closed = self.newest = None
         self._apply_layout()
 
     def _apply_layout(self):
@@ -209,6 +210,13 @@ class RecordingMonitor:
         self.pace = None
         if state == 'active' and all(row['state'] == 'current' for row in rows):
             self.pace = _recording_pace(expected, closed, now)
+        # Retained camera rows may refer to previous scans. Only offer a
+        # playback candidate from this scan and check newer writes for drift.
+        self.newest = max((clip for clips in expected.values() for clip in clips.values()),
+                          key=lambda clip: clip.modified, default=None)
+        self.latest_closed = max(
+            (clips[stamp] for camera, clips in expected.items() for stamp in closed[camera]),
+            key=lambda clip: clip.modified, default=None)
         self.expected = angles
         self.rows = rows
         self.observed_at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
@@ -237,7 +245,7 @@ class RecordingMonitor:
         finally:
             self.lock.release()
 
-    def snapshot(self):
+    def snapshot(self, *, include_clip=False):
         mount = Path(config.RO_MNT_DIR) / 'part1-ro'
         if not self.lock.acquire(blocking=False):
             return None
@@ -258,10 +266,13 @@ class RecordingMonitor:
             if self.state in ('sleeping', 'inaccessible'):
                 self.attempt = self.tip = None
                 rows = [dict(row, state='unknown', gap_at=None) for row in rows]
-            return dict(state=self.state, observed_at=self.observed_at,
-                        observation_age_seconds=age, angles=rows,
-                        pace=self.pace if self.state == 'active' else None,
-                        layout_conflict=self.layout.conflict)
+            sample = dict(state=self.state, observed_at=self.observed_at,
+                          observation_age_seconds=age, angles=rows,
+                          pace=self.pace if self.state == 'active' else None,
+                          layout_conflict=self.layout.conflict)
+            if include_clip and self.state in ('active', 'waiting', 'stale'):
+                sample.update(clip=self.latest_closed, newest=self.newest)
+            return sample
         finally:
             self.lock.release()
 
