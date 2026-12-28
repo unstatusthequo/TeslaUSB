@@ -87,6 +87,8 @@ Make a verified backup of the whole card first. An older `upgrade.sh` can overwr
 bash ~/TeslaUSB/upgrade.sh
 ```
 
+The upgrade shows a plan, asks before it writes and keeps a rollback point. Then run `sudo ./setup_usb.sh` while parked. See [Upgrade and roll back](docs/operator/UPGRADE.md).
+
 ## Documentation
 
 - [Check recording and storage health](docs/operator/RECORDING_AND_STORAGE.md)

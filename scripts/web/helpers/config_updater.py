@@ -18,15 +18,19 @@ config_update_lock = threading.Lock()
 
 
 @contextmanager
-def config_transaction(path):
+def config_transaction(path, lock_fd=None):
     # The YAML inode changes on publication. Its directory is the USB mode lock.
     path = Path(path)
     lock = path.with_name(f'.{path.name}.lock')
     with config_update_lock:
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        # An upgrade passes its open file description across exec to keep the
+        # same flock through code replacement, settings publication and recovery.
+        fd = (os.dup(lock_fd) if lock_fd is not None else
+              os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not os.path.samestat(info, lock.lstat())):
                 raise OSError('Unsafe configuration lock')
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -64,7 +68,9 @@ def _publish(path, raw, expected, owner=None):
             if _validated(Path(temp.name).read_bytes()) != expected:
                 raise ValueError("Incomplete settings file")
             if owner:
-                os.fchown(temp.fileno(), owner.st_uid, owner.st_gid)
+                staged = os.fstat(temp.fileno())
+                if (staged.st_uid, staged.st_gid) != (owner.st_uid, owner.st_gid):
+                    os.fchown(temp.fileno(), owner.st_uid, owner.st_gid)
                 os.fchmod(temp.fileno(), stat.S_IMODE(owner.st_mode) & 0o666)
             os.fsync(temp.fileno())
             os.replace(temp.name, path)
@@ -88,9 +94,9 @@ def publish_config(path, cfg):
     _publish(path, raw, cfg, path.stat())
 
 
-def update_config_yaml(updates: dict | Callable[[dict], dict]) -> None:
+def update_config_yaml(updates: dict | Callable[[dict], dict], *, lock_fd=None) -> None:
     """Apply dotted keys or compute a patch while holding the writer lock."""
-    with config_transaction(CONFIG_YAML):
+    with config_transaction(CONFIG_YAML, lock_fd):
         cfg = _validated(Path(CONFIG_YAML).read_bytes())
         if callable(updates):
             updates = updates(cfg)
