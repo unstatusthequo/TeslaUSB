@@ -193,6 +193,10 @@ def record_archive_index(conn, file_path):
     _insert_index_job(conn, key, file_path, priority_for_path(file_path), time.time(), 0, 'archive')
 
 
+# In-process hint for observation only. A successful empty claim clears it.
+work_pending = False
+
+
 def _insert_index_job(conn, key, file_path, priority, now, next_at, source):
     conn.execute(
         """
@@ -215,6 +219,8 @@ def _insert_index_job(conn, key, file_path, priority, now, next_at, source):
         """,
         (key, file_path, priority, now, next_at, source),
     )
+    global work_pending
+    work_pending = True
 
 
 def enqueue_for_indexing(db_path: str, file_path: str, *,
@@ -334,6 +340,8 @@ def enqueue_many_for_indexing(db_path: str,
                 """,
                 rows,
             )
+            global work_pending
+            work_pending = True
         _dual_write_pipeline_indexing_many(db_path, rows)
         return len(rows)
     except sqlite3.Error as e:
@@ -525,6 +533,8 @@ def claim_next_queue_item(db_path: str,
                 """,
                 (now, _PARSE_ERROR_MAX_ATTEMPTS),
             ).fetchone()
+            global work_pending
+            work_pending = row is not None
             if row is None:
                 conn.execute("COMMIT")
                 return None

@@ -44,7 +44,7 @@ def test_build_health_returns_all_subsystems():
     from blueprints.system_health import _build_health
     payload = _build_health()
     for key in ('indexer', 'archive', 'cloud',
-                'disk', 'wifi', 'overall', 'generated_at'):
+                'disk', 'wifi', 'progress', 'overall', 'generated_at'):
         assert key in payload, f"missing key: {key}"
     # Each block must declare a severity.
     for key in ('indexer', 'archive', 'cloud',

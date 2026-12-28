@@ -126,10 +126,16 @@ def wildcard_redirect(path):
     abort(404)
 
 
+_progress = None
+
+
 def _stop_web(signum, frame):
     from services import archive_worker
     from blueprints import mode_control
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if _progress is not None:
+        _progress.stop.set()
+        _progress.thread.join(timeout=1)
     mode_control.stop_mount_watch()
     if not archive_worker.stop_worker(timeout=7, shutdown=True):
         # Waitress catches SystemExit and would report a successful shutdown.
@@ -488,6 +494,15 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"Warning: incident collection unavailable: {exc}")
 
+    try:
+        from services import stall_monitor
+        ledger = stall_monitor.Ledger(app.wsgi_app)
+        monitor = stall_monitor.Monitor(ledger)
+        monitor.thread.start()
+        _progress = monitor
+        app.wsgi_app = ledger
+    except Exception:
+        logging.exception("Service progress unavailable")
     signal.signal(signal.SIGTERM, _stop_web)
 
     # Try to use Waitress if available, otherwise fall back to Flask dev server

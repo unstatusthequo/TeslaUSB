@@ -222,6 +222,9 @@ _state: Dict[str, Any] = {
     'last_outcome': None,
     'last_error': None,
     'files_done_session': 0,
+    'bytes_written': 0,
+    'processed': 0,
+    'reserve': False,
     'last_drained_at': None,
     'last_disk_pause_at': None,
     'last_disk_pause_free_mb': None,
@@ -395,7 +398,7 @@ def start_worker(db_path: str, archive_root: str, *,
         _idle_event.set()
         _state['recovery'] = {'status': 'pending'}
         _state['source_unavailable'] = False
-        _state['files_done_session'] = 0
+        _state.update(files_done_session=0, bytes_written=0, processed=0, reserve=False)
         _state['last_drained_at'] = None
         _state['last_error'] = None
         _state['last_outcome'] = None
@@ -547,6 +550,9 @@ def get_status(*, worker_only: bool = False) -> Dict[str, Any]:
                 _worker_thread is not None and _worker_thread.is_alive()
             ),
             'worker_id': _worker_id,
+            'bytes_written': _state['bytes_written'],
+            'processed': _state['processed'],
+            'reserve': _state['reserve'],
             'recovery': _state.get('recovery'),
             'source_unavailable': _state.get('source_unavailable', False),
             'paused': _pause_event.is_set(),
@@ -1081,6 +1087,8 @@ def _atomic_copy(source_path: str, dest_path: str,
                     break
                 dst.write(chunk)
                 written += len(chunk)
+                with _state_lock:
+                    _state['bytes_written'] += len(chunk)
                 elapsed = now_fn() - started if budget > 0 else 0.0
                 pause = chunk_pause_always
                 if not pause and load_pause_threshold > 0:
@@ -1687,6 +1695,8 @@ def _record_idle(*, last_outcome: Optional[str] = None,
         _state['active_file'] = None
         if last_outcome is not None:
             _state['last_outcome'] = last_outcome
+            if last_outcome != 'pending':
+                _state['processed'] += 1
         if last_error is not None:
             _state['last_error'] = last_error
     _idle_event.set()
@@ -2503,6 +2513,7 @@ def process_one_claim(row: Dict[str, Any], db_path: str,
     remaining = 0 if opaque or existing else st.st_size - (resume.staged.size if resume else 0)
     global _disk_space_pause_until
     disk_verdict = _check_disk_space_guard(archive_root, remaining)
+    _set_state(reserve=disk_verdict == 'insufficient')
     if pair and resume and disk_verdict != 'ok':
         try:
             _preserve_checkpoint(state, archive_root)

@@ -454,12 +454,15 @@ class TestStatus:
                     time.sleep(0.05)
                 st = indexing_worker.get_worker_status()
                 assert st['worker_running'] is True
+                cached = indexing_worker.get_worker_status(worker_only=True)
+                assert cached['pending'] and cached['active_mono'] <= time.monotonic()
                 assert st['active_file'] == '/x/foo-front.mp4'
                 assert st['source'] == 'manual'  # default for enqueue_for_indexing
                 assert 'queue_depth' in st
             finally:
                 gate.set()
                 indexing_worker.stop_worker(timeout=5.0)
+            assert indexing_worker.get_worker_status(worker_only=True)['processed'] == 1
 
 
 class TestApplyLowPriority:

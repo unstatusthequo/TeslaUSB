@@ -92,6 +92,8 @@ _state: Dict[str, Any] = {
     'active_claimed_at': None,
     'source': None,             # 'watcher' / 'archive' / 'manual' / 'catchup'
     'files_done_session': 0,
+    'processed': 0,
+    'active_mono': None,
     'last_drained_at': None,
     'last_error': None,
     'last_outcome': None,
@@ -124,7 +126,7 @@ def start_worker(db_path: str, teslacam_root: str) -> bool:
         # Keep a pause set before the start: a mode switch may be moving the
         # drives. Every pause is cleared by resume_worker or stop_worker.
         _idle_event.set()
-        _state['files_done_session'] = 0
+        _state.update(files_done_session=0, processed=0, active_mono=None)
         _state['last_drained_at'] = None
         _state['last_error'] = None
         _state['last_outcome'] = None
@@ -252,12 +254,13 @@ def _is_running() -> bool:
     return t is not None and t.is_alive()
 
 
-def get_worker_status() -> Dict[str, Any]:
+def get_worker_status(*, worker_only: bool = False) -> Dict[str, Any]:
     """Snapshot for the /api/index/status endpoint and the UI banner.
 
     Combines in-memory worker state with a fresh
     :func:`indexing_queue_service.get_queue_status` snapshot so callers
-    get everything in one round-trip.
+    get everything in one round-trip. worker_only skips SQLite and reports
+    the last in-process queue activity instead.
     """
     with _state_lock:
         snap = {
@@ -265,6 +268,8 @@ def get_worker_status() -> Dict[str, Any]:
                 _worker_thread is not None and _worker_thread.is_alive()
             ),
             'worker_id': _worker_id,
+            'processed': _state['processed'],
+            'active_mono': _state['active_mono'],
             'paused': _pause_event.is_set(),
             'idle': _idle_event.is_set(),
             'active_file': _state['active_file'],
@@ -275,6 +280,9 @@ def get_worker_status() -> Dict[str, Any]:
             'last_outcome': _state['last_outcome'],
         }
         db_path = _db_path
+    if worker_only:
+        snap['pending'] = bool(db_path and queue_svc.work_pending)
+        return snap
     if db_path:
         try:
             snap.update(queue_svc.get_queue_status(db_path))
@@ -463,6 +471,7 @@ def _record_active(file_path: str, source: Optional[str],
                    claimed_at: Optional[float]) -> None:
     with _state_lock:
         _state['active_file'] = file_path
+        _state['active_mono'] = time.monotonic()
         _state['source'] = source
         _state['active_canonical_key'] = canonical_key_value
         _state['active_claimed_at'] = claimed_at
@@ -473,6 +482,7 @@ def _record_idle(last_outcome: Optional[mapping_service.IndexOutcome] = None,
                  last_error: Optional[str] = None) -> None:
     with _state_lock:
         _state['active_file'] = None
+        _state['active_mono'] = None
         _state['source'] = None
         _state['active_canonical_key'] = None
         _state['active_claimed_at'] = None
@@ -599,6 +609,8 @@ def _run_worker_loop(db_path: str, teslacam_root: str, worker_id: str) -> None:
 
             if row is not None:
                 _process_one(row, db_path, teslacam_root)
+                with _state_lock:
+                    _state['processed'] += 1
             elif not claim_failed:
                 # Queue genuinely empty — record drain timestamp so the
                 # status API can show "last drained N seconds ago".

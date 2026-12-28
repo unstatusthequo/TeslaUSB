@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, Tuple
 
 from flask import Blueprint, jsonify, request
 
+from helpers import progress_status
 from config import (
     CLOUD_ARCHIVE_ENABLED,
     GADGET_DIR,
@@ -646,6 +647,7 @@ _BLOCKS: Tuple[Tuple[str, Callable[[], Dict[str, Any]]], ...] = (
     ('cloud', _cloud_block),
     ('disk', _disk_block),
     ('wifi', _wifi_block),
+    ('progress', progress_status.health),
 )
 
 

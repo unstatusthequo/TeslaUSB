@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _current_task: str | None = None
 _task_started: float = 0.0
+_started_mono = 0.0
 
 # Number of callers currently waiting inside ``acquire_task`` with
 # ``wait_seconds>0``. Used by the fairness short-circuit so cyclic
@@ -208,7 +209,7 @@ def acquire_task(task_name: str, wait_seconds: float = 0.0,
     Stale locks (held longer than ``_MAX_TASK_AGE_SECONDS``) are
     cleared automatically.
     """
-    global _current_task, _task_started, _waiter_count
+    global _current_task, _task_started, _waiter_count, _started_mono
 
     deadline = time.monotonic() + max(0.0, wait_seconds)
     am_waiting = False
@@ -237,6 +238,7 @@ def acquire_task(task_name: str, wait_seconds: float = 0.0,
                 if _current_task is None:
                     _current_task = task_name
                     _task_started = time.time()
+                    _started_mono = time.monotonic()
                     if am_waiting:
                         _waiter_count = max(0, _waiter_count - 1)
                         am_waiting = False
@@ -365,6 +367,7 @@ def current_task_info() -> dict:
             'busy': True,
             'task': _current_task,
             'elapsed': round(time.time() - _task_started, 1),
+            'started_mono': _started_mono,
             'waiters': _waiter_count,
         }
 

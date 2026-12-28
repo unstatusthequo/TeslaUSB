@@ -258,6 +258,8 @@ class TestArchiveWorkerLifecycle:
             status = archive_worker.get_status()
             assert status['worker_running'] is True
             assert status['copied_count'] >= 1
+            assert status['bytes_written'] == os.path.getsize(clip)
+            assert status['processed'] >= 1
         finally:
             archive_worker.stop_worker(timeout=5)
 
@@ -2648,12 +2650,16 @@ def test_final_chunk_can_yield_before_validation(tmp_path):
     src.write_bytes(_build_minimal_mp4())
     dest = tmp_path / "dest.mp4"
     state = archive_worker._CopyState()
+    before = archive_worker.get_status(worker_only=True)
     with pytest.raises(archive_worker._CopyTimeBudgetExceeded):
         archive_worker._atomic_copy(
             str(src), str(dest), 128, state=state, row_id=1,
             time_budget_seconds=1, chunk_pause_seconds=1, chunk_pause_always=True,
             now_fn=lambda: 0, sleep_fn=lambda _: pytest.fail("slept through deadline"),
         )
+    after = archive_worker.get_status(worker_only=True)
+    assert after['bytes_written'] - before['bytes_written'] == src.stat().st_size
+    assert after['files_done_session'] == before['files_done_session']
     assert state.pause_due == 1
     assert not dest.exists()
     saved = state.resume(1, str(src), str(dest), src.stat())

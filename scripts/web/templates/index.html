@@ -2264,6 +2264,7 @@ if (document.getElementById('fsck-status-container')) {
     var SUBSYSTEMS = [
         { key: 'indexer',         label: 'Video Indexer' },
         { key: 'archive',         label: 'Local Archive' },
+        { key: 'progress',        label: 'Service Progress' },
         { key: 'session',         label: 'Previous Session' },
         { key: 'cloud',           label: 'Cloud Sync' },
         { key: 'disk',            label: 'SD Card' },
@@ -2299,13 +2300,13 @@ if (document.getElementById('fsck-status-container')) {
             var sub = SUBSYSTEMS[i];
             var block = payload[sub.key] || {};
             var sev = block.severity || 'unknown';
-            var msg = escapeText(block.message || '\u2014');
+            var msg = escapeText((sub.key === 'progress' && block.details) || block.message || '\u2014');
             html += '<div>' + dotMarkup(sev) + '</div>';
             html += '<div style="color:var(--text-primary)">' +
                     escapeText(sub.label) + '</div>';
             html += '<div style="color:var(--text-secondary); ' +
                     'overflow:hidden; text-overflow:ellipsis; ' +
-                    (sub.key === 'session' ? 'white-space:normal;">' : 'white-space:nowrap;">') +
+                    (sub.key === 'session' || sub.key === 'progress' ? 'white-space:normal;">' : 'white-space:nowrap;">') +
                     msg + '</div>';
         }
         rowsBox.innerHTML = html;
