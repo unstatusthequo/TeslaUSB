@@ -1,6 +1,6 @@
 # Keep a signed incident outside the Pi
 
-This optional command runs on a trusted Mac or Linux computer. It handles one [signed export](../readme.md#export-and-check-a-portable-incident) at a time. It never joins the Pi's upload queue, changes cleanup eligibility or releases local originals.
+This optional command runs on a trusted Mac or Linux computer. It handles one [signed export](operator/INCIDENTS.md#export-and-check-a-portable-incident) at a time. It never joins the Pi's upload queue, changes cleanup eligibility or releases local originals.
 
 | Result | What you have checked |
 | --- | --- |

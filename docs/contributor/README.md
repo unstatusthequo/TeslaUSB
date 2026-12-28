@@ -88,6 +88,8 @@ this table is also a map of where each topic **will** be documented.
 | Lock chimes                    | `subsystems/LOCK_CHIMES.md` *(Wave 8)*                               |
 | Light shows and wraps          | `subsystems/LIGHT_SHOWS_AND_WRAPS.md` *(Wave 8)*                     |
 | Telemetry / SEI parsing        | `subsystems/TELEMETRY_AND_SEI.md` *(Wave 3)*                         |
+| Local status, position, trip search and incident record format | [`LOCAL_INTERFACES.md`](LOCAL_INTERFACES.md) |
+| Power-loss and recovery tests  | [`POWER_RECOVERY.md`](POWER_RECOVERY.md)                             |
 
 ---
 

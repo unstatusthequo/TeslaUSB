@@ -4,7 +4,7 @@
 
 TeslaUSB turns a Raspberry Pi into two USB drives. The car writes dashcam and Sentry footage to **TeslaCam** and reads lock chimes and light shows from **Lightshow**. You can browse recordings over Wi-Fi while the Pi is connected.
 
-This unofficial community fork builds on Michael Hacker's work as `mphacker`. Thanks to Michael, Joost Buskermolen, Richard Lutkus, and the other TeslaUSB contributors. This fork is independent of Tesla and has no official successor status.
+This independent community fork builds on Michael Hacker's (`mphacker`) original TeslaUSB project. Thanks to Joost Buskermolen, Richard Lutkus and the other TeslaUSB contributors. The project is independent of Tesla and has no official successor status. See [credits and history](../../readme.md#credits-and-history).
 
 ## Before you install
 
@@ -45,7 +45,7 @@ Edit these tracked files locally before setup. Keep passwords out of commits.
 
 **Setup writes to disk and changes the OS.** It creates and formats missing `usb_cam.img` and `usb_lightshow.img` files in the checkout. Each uses FAT32 through 32 GiB and exFAT above that. Setup can mount existing images for writing and move chimes. Changing the sizes does not resize existing images.
 
-Setup can disable the graphical desktop. It changes boot settings, passwordless sudo rules, Samba, networking and [legacy watchdog settings](../../readme.md#check-the-hardware-watchdog). It adds a persistent 1 GiB swap file at `/var/swap/fsck.swap` to `/etc/fstab`. Run the installer with Bash because the checkout lacks its execute bit.
+Setup can disable the graphical desktop. It changes boot settings, passwordless sudo rules, Samba, networking and [legacy watchdog settings](MAINTENANCE.md#check-the-hardware-watchdog). It adds a persistent 1 GiB swap file at `/var/swap/fsck.swap` to `/etc/fstab`. Run the installer with Bash because the checkout lacks its execute bit.
 
 ```bash
 cd /home/pi/TeslaUSB

@@ -30,7 +30,7 @@ Each source skips its first successful scan except for open incidents, incident 
 
 - `sentry` means a folder appeared on the drive or in the local archive queue. Check the video for completeness. Both sources skip initial history. If the first mounted scan breaks, a retry uses the original start time to identify arrivals during the gap. If the drive was absent or the archive starts late, that source skips its own history. Only entries dated more than 14 hours before queue creation also silence the active source. Clock errors, local drive times and recent enqueue dates can misclassify events.
 - `incident` reports `received`, `collecting`, `protected`, `partial` or `failed` once per request number and window start. A window can start before the tap. Check final status separately.
-- `recording` groups confirmed [camera gaps](../../readme.md#check-the-cameras) by clip timestamp.
+- `recording` groups confirmed [camera gaps](RECORDING_AND_STORAGE.md#check-the-cameras) by clip timestamp.
 - `archive` and `cloud` report `dead_letter` copies as `failed` per destination and folder or flat filename, separately from detections.
 
 Each pass attempts up to eight sends. Deferral, retry or a wait of at least one minute sets `delayed`. Timing starts at observation or an earlier archive enqueue. Bad clocks affect delays and quiet hours. Retries back off from 30 seconds to one hour. Longer waits after clock rollback become due next pass. HTTP 401 or 403 stops delivery.
@@ -52,7 +52,7 @@ token = owner.share(key, position=event_coordinates, private_zones=zones,
 queue.deliver(owner)
 ```
 
-Supply latitude and longitude and all [private zones](../../readme.md#read-the-last-recorded-position) as latitude, longitude and radius in meters. Include a margin for error. Missing, invalid, zero-pair or hidden positions block links. Only the event position is checked. Approve media, strip metadata and exclude footage crossing private zones. Opt in separately with `thumbnail`, `footage` or `location=True`.
+Supply latitude and longitude and all [private zones](../contributor/LOCAL_INTERFACES.md#read-the-last-recorded-position) as latitude, longitude and radius in meters. Include a margin for error. Missing, invalid, zero-pair or hidden positions block links. Only the event position is checked. Approve media, strip metadata and exclude footage crossing private zones. Opt in separately with `thumbnail`, `footage` or `location=True`.
 
 Give the token privately to the intended client. Keep it out of alerts, URLs and logs. Use `owner.resolve(link, token)` over a protected channel without caching. Never expose the owner object. The dashboard serves no links.
 

@@ -429,7 +429,7 @@ These shaped the architecture and are worth knowing:
    a chime change without a USB re-enumeration. After replacing
    `LockChime.wav`, the gadget is unbound and rebound to force a
    re-scan.
-5. **Watchdog reset during heavy load.** [Check the owner and timeout](../readme.md#check-the-hardware-watchdog).
+5. **Watchdog reset during heavy load.** [Check the owner and timeout](operator/MAINTENANCE.md#check-the-hardware-watchdog).
    The legacy priority drop-in only affects the daemon. A daemon that
    cannot open the device can still request a reboot on excessive load
    while that process is running. If the daemon owns the device,
