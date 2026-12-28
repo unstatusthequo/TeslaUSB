@@ -3,7 +3,7 @@
 <div class="container">
     <div id="loadingOverlay" class="loading-overlay">
         <div class="spinner"></div>
-        <div class="loading-text">Switching modes, please wait...</div>
+        <div class="loading-text" id="modeSwitchText">Switching modes, please wait...</div>
     </div>
 
     <div id="apLoadingOverlay" class="loading-overlay">
@@ -12,7 +12,19 @@
     </div>
 
     <!-- Device Status Card -->
-    {% if mode_token == 'present' %}
+    {% set card = card_mode|default(mode_token) %}
+    {% if card == 'switching' %}
+    <div class="device-status-card device-status-unknown">
+        <div class="device-status-header">
+            <span class="status-dot status-unknown"></span>
+            <div class="device-status-info">
+                <strong>Switching to {{ switch_name }}</strong>
+                <p>{% if switch_step %}Now {{ switch_step }}.{% else %}Preparing.{% endif %}</p>
+                <p>Last completed mode: {{ mode_label }}.</p>
+            </div>
+        </div>
+    </div>
+    {% elif card == 'present' %}
     <div class="device-status-card device-status-present">
         <div class="device-status-header">
             <span class="status-dot status-present"></span>
@@ -21,10 +33,10 @@
                 <p>USB drive is active and accessible by your vehicle.</p>
             </div>
         </div>
-        <button type="button" class="edit-btn" id="modeActionBtn">Enable Network Sharing</button>
+        <button type="button" class="edit-btn" id="modeActionBtn" data-switch-target="edit">Enable Network Sharing</button>
         <p class="device-status-hint">Access USB drive files from your computer via network. Tesla USB will be temporarily disconnected.</p>
     </div>
-    {% elif mode_token == 'edit' %}
+    {% elif card == 'edit' %}
     <div class="device-status-card device-status-edit">
         <div class="device-status-header">
             <span class="status-dot status-edit"></span>
@@ -43,7 +55,30 @@
             </ul>
         </div>
         {% endif %}
-        <button type="button" class="present-btn" id="modeActionBtn">Reconnect to Tesla</button>
+        <button type="button" class="present-btn" id="modeActionBtn" data-switch-target="present">Reconnect to Tesla</button>
+    </div>
+    {% elif card == 'mixed' %}
+    <div class="device-status-card device-status-unknown">
+        <div class="device-status-header">
+            <span class="status-dot status-unknown"></span>
+            <div class="device-status-info">
+                <strong>Drives need attention</strong>
+                <p>The Pi is not fully in either mode. Last completed mode: {{ mode_label }}.</p>
+            </div>
+        </div>
+        <div class="device-status-shares">
+            <ul>
+                {% for problem in disagreements %}
+                <li>{{ problem }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+        <button type="button" class="{{ 'edit' if retry_target == 'edit' else 'present' }}-btn" data-switch-target="{{ retry_target }}">
+            {{ 'Enable Network Sharing' if retry_target == 'edit' else 'Reconnect to Tesla' }}
+        </button>
+        <button type="button" class="{{ 'present' if retry_target == 'edit' else 'edit' }}-btn" data-switch-target="{{ 'present' if retry_target == 'edit' else 'edit' }}">
+            {{ 'Reconnect to Tesla' if retry_target == 'edit' else 'Enable Network Sharing' }}
+        </button>
     </div>
     {% else %}
     <div class="device-status-card device-status-unknown">
@@ -60,9 +95,12 @@
             </div>
         </div>
         {% if mode_token == 'blocked' %}
-        <button type="button" class="present-btn" id="modeActionBtn">Retry USB connection</button>
+        <button type="button" class="present-btn" id="modeActionBtn" data-switch-target="present">Retry USB connection</button>
         {% endif %}
     </div>
+    {% endif %}
+    {% if switch_notice %}
+    <p class="device-status-hint" role="alert">{{ switch_notice }}</p>
     {% endif %}
 
     <!-- Files-Lost banner (Phase 4.3 — issue #101).
@@ -1221,43 +1259,49 @@ function confirmWifiUpdate() {
     return confirm(message);
 }
 
-// Mode switching
-const modeActionBtn = document.getElementById('modeActionBtn');
+// Mode switching. The switch runs on the Pi whether or not this page hears back,
+// so every outcome, lost responses included, is read from the Pi before the page
+// offers another switch.
 const loadingOverlay = document.getElementById('loadingOverlay');
+const modeSwitchText = document.getElementById('modeSwitchText');
 
-if (modeActionBtn) {
-    modeActionBtn.addEventListener('click', function() {
-        if (modeActionBtn.disabled) return;
+function pollModeSwitch(delay) {
+    fetch('{{ url_for("mode_control.mode_status") }}', { cache: 'no-store' })
+        .then(response => {
+            if (!response.ok) throw new Error(response.status);
+            return response.json();
+        })
+        .then(state => {
+            if (!state.switching) {
+                window.location.reload();
+                return;
+            }
+            const step = state.switch && state.switch.outcome === 'running' ? state.switch.step_label : 'preparing';
+            modeSwitchText.textContent = 'Switching modes: ' + step + '...';
+            setTimeout(() => pollModeSwitch(2000), 2000);
+        })
+        .catch(() => {
+            modeSwitchText.textContent = 'The dashboard is not responding. A switch may still be running. This page will reconnect.';
+            setTimeout(() => pollModeSwitch(Math.min(delay * 2, 15000)), delay);
+        });
+}
 
-        modeActionBtn.disabled = true;
+document.querySelectorAll('[data-switch-target]').forEach(button => {
+    button.addEventListener('click', () => {
+        document.querySelectorAll('[data-switch-target]').forEach(other => { other.disabled = true; });
         loadingOverlay.style.display = 'flex';
-
-        // present → edit (enable network sharing), edit → present (reconnect)
-        const currentMode = '{{ mode_token }}';
-        const actionUrl = currentMode === 'present'
+        const actionUrl = button.dataset.switchTarget === 'edit'
             ? '{{ url_for("mode_control.edit_usb") }}'
             : '{{ url_for("mode_control.present_usb") }}';
-
-        fetch(actionUrl, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-            },
-        })
-        .then(response => {
-            if (response.redirected) {
-                window.location.href = response.url;
-            } else {
-                window.location.reload();
-            }
-        })
-        .catch(error => {
-            console.error('Error switching modes:', error);
-            modeActionBtn.disabled = false;
-            loadingOverlay.style.display = 'none';
-            alert('Error switching modes. Please try again.');
-        });
+        fetch(actionUrl, { method: 'POST' })
+            .catch(error => console.error('Mode switch response lost:', error))
+            .then(() => pollModeSwitch(2000));
     });
+});
+
+if ({{ (card_mode|default('') == 'switching')|tojson }}) {
+    loadingOverlay.style.display = 'flex';
+    pollModeSwitch(2000);
 }
 
 // AP form elements

@@ -1,6 +1,5 @@
 """Blueprint for mode control routes (present/edit mode switching)."""
 
-from functools import wraps
 import os
 import subprocess
 import threading
@@ -10,8 +9,9 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from config import GADGET_DIR
 from utils import get_base_context
-from services import network_policy
-from services.mode_service import mode_display
+from services import mode_switch, network_policy
+from services.mode_service import classify, mode_display, observe
+from services.partition_mount_service import check_operation_in_progress
 from services.ap_service import ap_status, ap_force, get_ap_config, update_ap_config
 from services.wifi_service import get_current_wifi_connection, update_wifi_credentials, get_available_networks, get_wifi_status, clear_wifi_status, get_saved_networks, forget_network, reorder_networks, connect_to_network
 
@@ -27,10 +27,19 @@ _PAUSE_TIMEOUT_SECONDS = 30.0
 _mode_lock = threading.Lock()
 _waiting_for_mount = threading.Event()
 _stopping = threading.Event()
+# The switch this process is running or watching, and why its last request
+# never reached the script. The script's own record is in services.mode_switch.
+_switch_guard = threading.Lock()
+_pending = None
+_refused = None
+
+_MODE_NAMES = {'present': 'Tesla USB', 'edit': 'Network Sharing'}
 
 
 def startup_teslacam_path():
     from services.video_service import get_teslacam_path
+    if mode_switch.read()[0]:
+        return None  # A switch is moving the mounts.
     try:
         return get_teslacam_path()
     except (OSError, UnicodeError):
@@ -59,20 +68,6 @@ def watch_for_mount(on_attached):
                 return
 
     threading.Thread(target=wait, name="teslacam-mount", daemon=True).start()
-
-
-def _mode_switch(view):
-    """Exclude startup and other requests across pause, unmount and resume."""
-    @wraps(view)
-    def switch(*args, **kwargs):
-        if not _mode_lock.acquire(blocking=False):
-            flash("USB mode is busy. Please try again shortly.", "warning")
-            return redirect(url_for("mode_control.index"))
-        try:
-            return view(*args, **kwargs)
-        finally:
-            _mode_lock.release()
-    return switch
 
 
 def _pause_worker_for_mode_switch() -> bool:
@@ -260,6 +255,125 @@ def attach_watcher(teslacam):
     return False
 
 
+def _request_switch(target):
+    """Start a switch unless one is already running."""
+    global _pending, _refused
+    with _switch_guard:
+        running, before, _ = mode_switch.read()
+        if _pending or running:
+            return False
+        _pending, _refused = target, None
+    threading.Thread(target=_run_switch, args=(target, before),
+                     name="mode-switch", daemon=True).start()
+    return True
+
+
+def _run_switch(target, before):
+    """Pause the workers, run the switch unit, then resume them."""
+    global _pending, _refused
+    not_started = (
+        f"The switch to {_MODE_NAMES[target]} did not start. Another USB operation may be "
+        "running. If it keeps failing, run sudo journalctl -u "
+        f"{mode_switch.UNIT.format(target)}. After an upgrade, run setup_usb.sh."
+    )
+    try:
+        with _mode_lock:
+            # Unmounting while a clip is being parsed or copied would fail or
+            # corrupt it, so a worker that will not pause refuses the switch.
+            if not _pause_worker_for_mode_switch():
+                _refused = ("Cannot switch modes while clips are being indexed or archived. "
+                            "Wait a few seconds, then retry.")
+                return
+            try:
+                if mode_switch.start(target):
+                    _restart_watcher_after_mode_switch()
+                else:
+                    # A script that ran explains itself in its record.
+                    after = mode_switch.read()[1]
+                    if not after or (before and after['attempt'] == before['attempt']):
+                        _refused = not_started
+            finally:
+                _resume_worker_after_mode_switch()
+    except Exception:  # noqa: BLE001
+        logger.exception("Mode switch to %s failed", target)
+        _refused = not_started
+    finally:
+        _pending = None
+
+
+def adopt_running_switch():
+    """After a dashboard restart, hold the workers off a switch still running."""
+    global _pending
+    running, record, _ = mode_switch.read()
+    if not running:
+        return
+    _pending = record['target'] if record else 'present'
+
+    def watch():
+        global _pending
+        try:
+            with _mode_lock:
+                _pause_worker_for_mode_switch()
+                try:
+                    mode_switch.wait()
+                finally:
+                    _resume_worker_after_mode_switch()
+        finally:
+            _pending = None
+
+    threading.Thread(target=watch, name="mode-switch", daemon=True).start()
+
+
+def mode_state():
+    """What the drives are really doing, and how the latest switch went."""
+    running, record, last_failure = mode_switch.read()
+    switching = _pending
+    if running and not switching:
+        switching = record['target'] if record else 'present'
+    verified, disagreements = classify(observe())
+    return {
+        "verified_mode": verified,
+        "disagreements": disagreements,
+        "switching": switching,
+        "switch": record,
+        "last_failure": last_failure,
+        "refused": _refused,
+        "file_operation": check_operation_in_progress()['in_progress'],
+    }
+
+
+def _status_card(state, token):
+    """Pick the Settings device card and the note shown under it."""
+    if state['switching']:
+        card = 'switching'
+    elif state['verified_mode'] != 'mixed':
+        card = state['verified_mode']
+    elif state['file_operation'] or token == 'blocked':
+        card = token  # A quick edit or a refused connection explains itself.
+    else:
+        card = 'mixed'
+
+    record = state['switch']
+    notice = None
+    if not state['switching']:
+        notice = state['refused']
+        if not notice and record and record['error']:
+            what = 'was interrupted' if record['outcome'] == 'interrupted' else 'failed'
+            notice = (f"The last switch to {_MODE_NAMES[record['target']]} {what} while "
+                      f"{record['step_label']}. {record['error']}")
+    step = ''
+    if state['switching'] and record and record['outcome'] == 'running':
+        step = record['step_label']
+    return {
+        'card_mode': card,
+        'switch_notice': notice,
+        'switch_step': step,
+        'switch_name': _MODE_NAMES.get(state['switching']),
+        'retry_target': record['target'] if record and record['error'] else 'present',
+        'disagreements': state['disagreements'],
+    }
+
+
 def _trigger_cloud_sync_after_mode_switch():
     """Wake the continuous cloud archive worker after a mode switch.
 
@@ -415,6 +529,7 @@ def index():
         'index.html',
         page='settings',
         **ctx,
+        **_status_card(mode_state(), ctx['mode_token']),
         ap_status=ap,
         ap_config=ap_config,
         wifi_status=wifi_status,
@@ -427,113 +542,28 @@ def index():
         cfg_network=_get_network_config(),
     )
 
+def _switch_response(target):
+    """202 when a switch starts, 409 when one is already running."""
+    started = _request_switch(target)
+    return jsonify(mode_state()), 202 if started else 409
+
+
 @mode_control_bp.route("/present_usb", methods=["POST"])
-@_mode_switch
 def present_usb():
     """Switch to USB gadget presentation mode."""
-    script_path = os.path.join(GADGET_DIR, "scripts", "present_usb.sh")
-    log_path = os.path.join(GADGET_DIR, "present_usb_web.log")
-
-    # Pause the indexing worker so we don't try to unmount a partition
-    # while a clip is being parsed. If the worker is mid-file longer
-    # than the timeout, refuse the switch — it's safer than busy
-    # unmounts.
-    if not _pause_worker_for_mode_switch():
-        flash(
-            "Cannot switch modes - video indexing is in progress. "
-            "Please wait a few seconds and try again.",
-            "warning",
-        )
-        return redirect(url_for("mode_control.index"))
-
-    try:
-        with open(log_path, "w") as log:
-            result = subprocess.run(
-                ["sudo", "-n", "bash", script_path],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                cwd=GADGET_DIR,
-                timeout=120,
-            )
-
-        # Check for lock-related errors in the log
-        try:
-            with open(log_path, "r") as log:
-                log_content = log.read()
-                if "file operation still in progress" in log_content.lower():
-                    flash("Cannot switch modes - file operation in progress. Please wait for uploads/downloads to complete.", "warning")
-                    return redirect(url_for("mode_control.index"))
-        except Exception:
-            pass  # If we can't read the log, continue with normal error handling
-
-        if result.returncode == 0:
-            flash("Successfully switched to Present Mode", "success")
-            # Re-attach the watcher to the freshly-mounted RO partition,
-            # then resume the worker. The catch-up scan inside resume
-            # picks up any clips that landed during the switch.
-            _restart_watcher_after_mode_switch()
-        else:
-            flash(f"USB presentation failed. Check {log_path} for details.", "error")
-
-    except subprocess.TimeoutExpired:
-        flash("Error: Script timed out after 120 seconds", "error")
-    except Exception as e:
-        flash(f"Error: {str(e)}", "error")
-    finally:
-        _resume_worker_after_mode_switch()
-
-    return redirect(url_for("mode_control.index"))
+    return _switch_response('present')
 
 
 @mode_control_bp.route("/edit_usb", methods=["POST"])
-@_mode_switch
 def edit_usb():
     """Switch to edit mode with local mounts and Samba."""
-    script_path = os.path.join(GADGET_DIR, "scripts", "edit_usb.sh")
-    log_path = os.path.join(GADGET_DIR, "edit_usb_web.log")
+    return _switch_response('edit')
 
-    if not _pause_worker_for_mode_switch():
-        flash(
-            "Cannot switch modes - video indexing is in progress. "
-            "Please wait a few seconds and try again.",
-            "warning",
-        )
-        return redirect(url_for("mode_control.index"))
 
-    try:
-        with open(log_path, "w") as log:
-            result = subprocess.run(
-                ["sudo", "-n", "bash", script_path],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                cwd=GADGET_DIR,
-                timeout=120,  # Increased to 120s - unmount retries and gadget removal can take time
-            )
-
-        # Check for lock-related errors in the log
-        try:
-            with open(log_path, "r") as log:
-                log_content = log.read()
-                if "file operation still in progress" in log_content.lower():
-                    flash("Cannot switch modes - file operation in progress. Please wait for uploads/downloads to complete.", "warning")
-                    return redirect(url_for("mode_control.index"))
-        except Exception:
-            pass  # If we can't read the log, continue with normal error handling
-
-        if result.returncode == 0:
-            flash("Successfully switched to Edit Mode", "success")
-            _restart_watcher_after_mode_switch()
-        else:
-            flash(f"Edit mode switch completed with warnings. Check {log_path} for details.", "info")
-
-    except subprocess.TimeoutExpired:
-        flash("Error: Script timed out after 120 seconds", "error")
-    except Exception as e:
-        flash(f"Error: {str(e)}", "error")
-    finally:
-        _resume_worker_after_mode_switch()
-
-    return redirect(url_for("mode_control.index"))
+@mode_control_bp.route("/mode_status")
+def mode_status():
+    """Light enough to poll during a switch."""
+    return jsonify(mode_state())
 
 
 @mode_control_bp.route("/status")
@@ -549,6 +579,7 @@ def status():
         "mode_class": ctx['mode_class'],
         "share_paths": ctx['share_paths'],
         "ap": ap,
+        **mode_state(),
     }
 
 

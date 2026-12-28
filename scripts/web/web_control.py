@@ -400,6 +400,9 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"Warning: Failed to start archive queue worker: {e}")
 
+    # A switch runs in its own unit and can outlive a dashboard restart.
+    mode_control.adopt_running_switch()
+
     # Wave 4 PR-F4 (issue #184): the standalone Live Event Sync
     # worker has been deleted. Live-event uploads are now first-class
     # ``pipeline_queue`` rows enqueued by the file_watcher's

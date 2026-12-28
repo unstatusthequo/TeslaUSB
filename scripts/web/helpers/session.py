@@ -14,7 +14,8 @@ RECORD = Path('/var/lib/teslausb/session.json')
 UDC = Path('/sys/kernel/config/usb_gadget/teslausb/UDC')
 SYNCED = Path('/run/systemd/timesync/synchronized')
 WRITERS = ('present_usb_on_boot.service', 'gadget_web.service',
-           'teslausb-deferred-tasks.service', 'chime_scheduler.service', 'smbd.service')
+           'teslausb-deferred-tasks.service', 'chime_scheduler.service', 'smbd.service',
+           'teslausb-mode@present.service', 'teslausb-mode@edit.service')
 REASONS = {
     'unknown': 'No valid session record',
     'orderly': 'TeslaUSB services completed shutdown',

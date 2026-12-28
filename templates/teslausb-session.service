@@ -1,7 +1,7 @@
 [Unit]
 Description=Track TeslaUSB session shutdown
 After=local-fs.target
-Before=present_usb_on_boot.service gadget_web.service teslausb-deferred-tasks.service chime_scheduler.service smbd.service
+Before=present_usb_on_boot.service gadget_web.service teslausb-deferred-tasks.service chime_scheduler.service smbd.service teslausb-mode@present.service teslausb-mode@edit.service
 
 [Service]
 Type=oneshot
