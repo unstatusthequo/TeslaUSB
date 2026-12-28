@@ -29,25 +29,29 @@ class Link:
     budget: int = 0
 
 
-def profiles():
+def profiles(path=None, *, strict=False):
+    if path is None:
+        path = POLICY
     try:
-        entries = json.loads(POLICY.read_text())
+        entries = json.loads(path.read_text())
         if not isinstance(entries, list):
-            return {}
+            raise ValueError("Invalid network policy")
         result = {}
         for entry in entries:
             if not isinstance(entry, dict) or set(entry) - {"uuid", "metered", "upload_bytes"}:
-                return {}
+                raise ValueError("Invalid network policy")
             uid = entry["uuid"]
             metered = entry["metered"]
             limit = entry.get("upload_bytes", 0)
             if (not isinstance(uid, str) or str(UUID(uid)) != uid or uid in result
                     or type(metered) is not bool or type(limit) is not int
                     or not 0 <= limit < 2**63 or (not metered and limit)):
-                return {}
+                raise ValueError("Invalid network policy")
             result[uid] = Link("metered" if metered else "unmetered", uid, limit)
         return result
     except (OSError, ValueError, KeyError, RecursionError):
+        if strict:
+            raise
         return {}
 
 
@@ -326,6 +330,28 @@ def download(cmd):
     return 1 if interrupted else proc.returncode
 
 
+def pause_message():
+    try:
+        link = current()
+        if link.kind == "offline":
+            reason = "Offline. Connect wlan0 to secured home Wi-Fi."
+        elif link.kind == "restricted":
+            reason = "Restricted. Check for an unknown network, insecure profile or another default route."
+        elif link.kind == "metered":
+            if not link.budget:
+                reason = "Metered uploads have no approval."
+            elif _remaining(link) <= 0:
+                reason = "Metered upload budget spent. Increase the total to resume uploads."
+            else:
+                reason = "Metered approval covers queued uploads only."
+        else:
+            reason = "Transfer interrupted."
+    except (Paused, OSError, subprocess.SubprocessError, sqlite3.Error):
+        reason = "Transfer interrupted."
+    return (f"Transfer paused. {reason} Run sudo python3 scripts/web/services/trusted_wifi.py "
+            "from the checkout to review trust and limits. Retry downloads on trusted unmetered Wi-Fi.")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["reconnect"]:
@@ -334,4 +360,4 @@ if __name__ == "__main__":
             sys.exit(download(sys.argv[2:]))
         require_unmetered()
     except (Paused, OSError, subprocess.SubprocessError):
-        sys.exit("Transfer paused. Check trusted unmetered Wi-Fi in /etc/teslausb/networks.json.")
+        sys.exit(pause_message())

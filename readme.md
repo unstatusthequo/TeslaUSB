@@ -487,7 +487,7 @@ Protected files use the `.clip` extension and keep their original bytes. Copy th
 
 ## Use a phone hotspot
 
-Configure [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md) **before running setup or upgrades**. List home first and mark your phone as metered. After changing a password in Settings, verify the new profile UUID before updating the trusted list. Give saved profiles distinct names before using Connect or Forget. Confirm the replacement connection before forgetting the old profile. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Setup exits before it changes the system. Recording, local archiving and lightweight status stay available.
+Run `sudo python3 scripts/web/services/trusted_wifi.py` to choose [trusted Wi-Fi profiles](docs/operator/HOTSPOT.md). Interactive setup and upgrade offer the same guide when downloads are blocked. List home first and mark your phone as metered. After a password change, use the guide to confirm the connected replacement and keep spent allowances. Give saved profiles distinct names before using Connect or Forget. Confirm the replacement connection before forgetting the old profile. Without a trusted profile, TeslaUSB pauses cloud uploads and package downloads. Setup requires trusted unmetered Wi-Fi before downloading packages. Recording, local archiving and lightweight status stay available.
 
 ## Set up a spare card
 
@@ -508,7 +508,7 @@ The web service runs as root and listens over HTTP on all interfaces. Samba pass
 Complete the network steps before you download anything:
 
 1. Sign in as `pi` while the Pi is on your private home Wi-Fi.
-2. Follow [Set the order](docs/operator/HOTSPOT.md#set-the-order) to create `/etc/teslausb/networks.json`. List home Wi-Fi first and mark it unmetered. Setup downloads packages only on a trusted unmetered connection.
+2. For the older revision pinned below, use the manual fallback under [Set the order](docs/operator/HOTSPOT.md#set-the-order) to create `/etc/teslausb/networks.json`. List home Wi-Fi first and mark it unmetered. Setup downloads packages only on a trusted unmetered connection.
 
 Install Git with `sudo apt install git` if needed. Download the tested revision into a fresh checkout. Keep this guide open, because the README in that checkout is older than these instructions.
 

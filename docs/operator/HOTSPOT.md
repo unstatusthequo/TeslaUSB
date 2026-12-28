@@ -5,8 +5,12 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
 ## Set the order
 
 1. Save the home and hotspot connections in NetworkManager on the Pi. Use Raspberry Pi Imager or the local network settings. Keep passwords in NetworkManager. Settings uses the system D-Bus to save WPA credentials. Setup installs python3-dbus. A failed change can restore a secured connection or start the fallback access point. It will not reconnect an open network.
-2. Run `nmcli -f NAME,UUID,TYPE,DEVICE connection show` locally. Find the active profile by looking for `wlan0` in the DEVICE column. Check the saved profiles and disable automatic connection to any networks you do not trust. TeslaUSB does not change NetworkManager's system-wide autoconnect settings.
-3. Create `/etc/teslausb` as root if needed. Use `sudoedit /etc/teslausb/networks.json`. Replace the two example UUIDs below with your saved connection UUIDs. Only root should have write access.
+2. From your TeslaUSB checkout, run `sudo python3 scripts/web/services/trusted_wifi.py`. Interactive setup and upgrade also open this guide if the download check fails. Check **connected now on wlan0**. If names repeat, compare the last use time and autoconnect priority. Choose the saved profile by its number.
+3. Enter `home` for private unmetered Wi-Fi or `metered` for a hotspot. Leave the upload limit at zero unless you want to approve queued uploads. Put home first. Check the proposed order and type `yes` to save. Rerun the command for each additional change, including removal. Removing trust leaves the saved connection in NetworkManager. Disable autoconnect there for networks you do not trust.
+
+After a password change in Settings, connect to the new secured profile. Keep the old profile saved. Run the guide and select the connected profile. If the Wi-Fi name matches, choose the old entry from the replacement list. Confirm the transfer and the proposed order. This keeps the priority and limit and carries forward spent bytes. If either profile already has usage, the larger spent count applies. A connection change cancels the save. Check the connection before retrying.
+
+**Manual fallback for older checkouts.** Run `nmcli -f NAME,UUID,TYPE,DEVICE connection show` and check which secured profile uses `wlan0`. Run `sudo install -d -m 0755 /etc/teslausb` and `sudoedit /etc/teslausb/networks.json`. Substitute your profile UUIDs below. Keep the file root-owned and writable only by root. Manual UUID changes do not carry over spent bytes.
 
 ```json
 [
@@ -14,8 +18,6 @@ Use a private, password-protected network. Anyone who can reach the Pi's HTTP ad
   {"uuid": "22222222-2222-4222-8222-222222222222", "metered": true}
 ]
 ```
-
-When you submit a password in Settings, TeslaUSB creates a new profile with a new UUID, even if the network name matches a saved profile. The old credentials and policy entry stay in place. After a successful change, check the active UUID and replace the old entry in `networks.json` if you want to trust the new profile. A new UUID has its own upload allowance. Account for any data already used before setting that limit.
 
 To forget the active profile, first connect to another secured network. TeslaUSB keeps the saved profile if it cannot confirm a different secured connection. If the replacement disconnects during the switch, TeslaUSB tries to restore the previous secured profile before requesting the fallback access point. If multiple profiles have the same connection name, give them distinct names in NetworkManager before using Connect or Forget. Connect checks and activates the selected UUID. It reports success only when that secured profile is active on `wlan0` with an IPv4 address.
 
@@ -27,7 +29,7 @@ Missing or invalid policies, duplicate UUIDs, open networks, unidentified links 
 
 ## Limit metered uploads
 
-By default the phone allows status and no bulk transfers. To allow queued cloud copies, add `"upload_bytes": 104857600` to the metered entry for a cumulative 100 MiB payload allowance. The limit applies to that UUID across reconnects and reboots. Increase the total to grant more. Remove the field to pause. There is no automatic monthly reset.
+By default the phone allows status and no bulk transfers. To allow queued cloud copies, enter `104857600` in the guide and explicitly approve uploads for a cumulative 100 MiB payload allowance. The limit applies to that UUID across reconnects and reboots. Increase the total to grant more. Enter zero to pause. There is no automatic monthly reset.
 
 TeslaUSB reserves the entire selected file group in `/var/lib/teslausb/metered.sqlite` before starting each copy. Failed or interrupted attempts spend their reservation. A group that does not fit stays pending. Keep the database with the installation. Losing or rolling back the database can restore spent allowance.
 
@@ -37,4 +39,4 @@ The allowance counts file payloads. Protocol overhead, metadata checks, status, 
 
 On your private network, read `/settings/api/wifi/policy` on the Pi. It returns the link class, whether unrestricted transfers are allowed, remaining upload bytes and cached recording health. A null recording value means there is no fresh sample. This check does not scan footage, disclose network names or include location. It does not add a remote access service.
 
-When home Wi-Fi returns, queued cloud work resumes on the next wake or periodic check. Manual transfers must be restarted. If work stays paused, confirm the saved UUIDs and default routes, then check the remaining allowance. The USB gadget, local archive and watchdog operate independently of Wi-Fi.
+When home Wi-Fi returns, queued cloud work resumes on the next wake or periodic check. Manual transfers must be restarted. If work stays paused, run the guide to check the connected profile and limit. Check that all default routes use wlan0. The USB gadget, local archive and watchdog operate independently of Wi-Fi.
