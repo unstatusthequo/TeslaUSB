@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [#116](https://github.com/unstatusthequo/TeslaUSB/issues/116) adds a local troubleshooting report. Preview and save redacted recording, storage and backup diagnostics in Settings without SSH.
+
 ### Hardware watchdog
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.

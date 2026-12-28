@@ -31,6 +31,18 @@ def storage_health():
     return response
 
 
+@api_bp.get("/storage/troubleshooting")
+def troubleshooting():
+    from services.troubleshooting import snapshot
+
+    report = snapshot()
+    response = jsonify(report)
+    if report is None:
+        response.status_code = 503
+    response.cache_control.no_store = True
+    return response
+
+
 @api_bp.get("/storage/forecast")
 def storage_forecast():
     from services.storage_forecast import snapshot

@@ -151,6 +151,10 @@ After replacing a card, wait for a new monitor sample and refresh. Previous imag
 
 The panel reads existing observations and files. It never starts a filesystem check, switches USB modes or repairs an image. Keep the original intact and use exclusive offline access for recovery.
 
+## Download a troubleshooting report
+
+To diagnose missing recordings or stalled backups without SSH, open **Settings** > **Troubleshooting report** and choose **Preview report**. Check the JSON before choosing **Save report**. Your browser saves the displayed snapshot locally. Nothing is uploaded. The report omits logs, settings, network names, paths, filenames, locations and footage. A null or unavailable field means the Pi could not confirm a value. Stale observations describe earlier conditions. Clock sync describes the Pi’s system clock.
+
 ## Check storage and catch-up time
 
 Open **Settings** > **Storage forecast**. Choose **Refresh** for another snapshot. **Download redacted JSON** saves the displayed sample in your browser. It includes aggregate sizes, rates, durations, counts and status codes. It excludes filenames, clip times, coordinates, media, credentials, logs and error messages. TeslaUSB sends nothing to a support service.
