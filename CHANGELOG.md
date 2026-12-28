@@ -8,6 +8,10 @@
 
 - Preview and confirm the camera filename time zone offline in Advanced settings. New requests use it immediately. Incident requests warn when the clock repeats an hour. [#110](https://github.com/unstatusthequo/TeslaUSB/issues/110)
 
+### Camera layout
+
+- [#111](https://github.com/unstatusthequo/TeslaUSB/issues/111) lets you confirm your cameras once under Settings, without editing YAML. Recording Status and new incident requests both use that list. Until you confirm, older camera settings still apply to both, and disagreements are shown without dropping a camera. Earlier incident records do not change.
+
 ### Hardware watchdog
 
 - [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) requires systemd to own `/dev/watchdog0` and request one minute. Setup checks that the hardware reports a timeout of at most 60 seconds. A shorter kernel limit is acceptable. If ownership or the timeout cannot be verified, setup still attempts USB presentation and exits with status 1. If setup stages a new setting, reboot and [verify ownership](readme.md#check-the-hardware-watchdog) before rerunning setup.

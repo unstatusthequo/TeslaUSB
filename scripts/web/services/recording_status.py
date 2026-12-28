@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import config
+from services import camera_layout
 from services.archive_worker import _verify_destination_complete
 from utils import parse_session_from_filename
 
@@ -138,16 +139,16 @@ class RecordingMonitor:
         self.source_checked = None
         self.observed = None
         self.observed_at = None
-        count = config.config['web'].get('recording_cameras')
-        self.fixed_count = int(count) if str(count) in ('4', '6') else None
-        self.count = self.fixed_count or 4
+        self.layout = camera_layout.current()
+        self.expected = self.layout.angles
+        self.seen = set()
         self.state = 'inaccessible'
         self.pace = None
         self.tip = None
         self.advanced = False
         self.unchanged_since = None
         self.rows = [dict(camera=camera, last_closed_clip=None, state='unknown', gap_at=None)
-                     for camera in config.CAMERA_ANGLES[:self.count]]
+                     for camera in self.expected]
 
     def _progress(self, files, started):
         tip = max((stamp for clips in files.values() for stamp in clips), default='')
@@ -162,10 +163,12 @@ class RecordingMonitor:
     def _observe(self, mount, started):
         now = time.time()
         files = _scan(mount)
-        count = self.count
-        if not self.fixed_count and any(files[camera] for camera in config.CAMERA_ANGLES[4:]):
-            count = 6
-        expected = {camera: files[camera] for camera in config.CAMERA_ANGLES[:count]}
+        seen = {camera for camera, clips in files.items() if clips}
+        self.seen |= seen
+        angles = self.expected
+        if self.layout.add_pillars and seen & camera_layout.PILLARS:
+            angles = camera_layout.ordered({*angles, *camera_layout.PILLARS})
+        expected = {camera: files[camera] for camera in angles}
         closed = {camera: set() for camera in expected}
         unverified = {camera: set() for camera in expected}
         for camera, clips in expected.items():
@@ -189,7 +192,7 @@ class RecordingMonitor:
         self.pace = None
         if state == 'active' and all(row['state'] == 'current' for row in rows):
             self.pace = _recording_pace(expected, closed, now)
-        self.count = count
+        self.expected = angles
         self.rows = rows
         self.observed_at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
         self.observed = started
@@ -240,7 +243,8 @@ class RecordingMonitor:
                 rows = [dict(row, state='unknown', gap_at=None) for row in rows]
             return dict(state=self.state, observed_at=self.observed_at,
                         observation_age_seconds=age, angles=rows,
-                        pace=self.pace if self.state == 'active' else None)
+                        pace=self.pace if self.state == 'active' else None,
+                        layout_conflict=self.layout.conflict)
         finally:
             self.lock.release()
 

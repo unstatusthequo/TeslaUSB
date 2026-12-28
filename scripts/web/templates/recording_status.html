@@ -4,6 +4,8 @@
     <div class="section-content">
         <strong id="recording-state" role="status">Checking cameras…</strong>
         <div id="recording-observation"></div>
+        <p id="recording-layout-conflict" role="alert" hidden>Your older camera settings disagree.</p>
+        <p><a href="{{ url_for('camera_layout.index') }}">Confirm or change your cameras</a></p>
         <table aria-label="Camera recording status" hidden>
             <thead><tr><th scope="col">Camera</th><th scope="col">Last closed clip (camera time)</th></tr></thead>
             <tbody id="recording-angles"></tbody>
@@ -116,6 +118,7 @@
             }
             sample = data;
             requestedAt = started;
+            document.getElementById('recording-layout-conflict').hidden = !data.layout_conflict;
             render(data.state);
             updateAge();
         } catch {
