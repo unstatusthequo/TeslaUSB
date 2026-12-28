@@ -601,7 +601,7 @@ The command requires exclusive access to the source and repairs a private copy. 
 See the [power recovery test matrix](docs/contributor/POWER_RECOVERY.md) for synthetic checks and a separate, opt-in spare-card procedure.
 
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
-2. Avoid [upgrade.sh](upgrade.sh) on this branch. It can discard local changes with `git reset --hard origin/main`. Its download fallback points to the original repository.
+2. [upgrade.sh](upgrade.sh) preserves matching settings from `config.yaml` and lists skipped keys by name. If you have an older `upgrade.sh`, back up `config.yaml` and update the script before running it. Older scripts can overwrite your settings. Back up other local edits before upgrading because the script can overwrite them.
 3. On a spare card, install the revision that [Set up a spare card](#set-up-a-spare-card) names. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](cleanup.sh) removes state and cannot restore an installation.
 
