@@ -261,7 +261,7 @@ incident:
   before_seconds: 120
   after_seconds: 60
   timezone: UTC
-  expected_cameras: [front, back, left_repeater, right_repeater]
+  # Confirm your cameras under Settings > Recording Status.
 
 # ============================================================================
 # Archive Queue Configuration (issue #76)

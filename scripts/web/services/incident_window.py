@@ -15,7 +15,8 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import config
-from services import archive_versions as files, file_safety, incident_evidence, incident_vault as vault
+from services import archive_versions as files, camera_layout, file_safety, incident_evidence
+from services import incident_vault as vault
 from services.archive_queue import recording_mounts
 
 _WAKE = threading.Event()
@@ -147,9 +148,10 @@ def preserve():
         ZoneInfo(zone)
     except ZoneInfoNotFoundError as exc:
         raise ValueError('unknown camera timezone') from exc
-    angles = settings.get('expected_cameras', list(config.CAMERA_ANGLES[:4]))
-    if not isinstance(angles, list) or not angles or not set(angles) <= set(config.CAMERA_ANGLES):
+    layout = camera_layout.current()
+    if layout.invalid:
         raise ValueError('invalid expected cameras')
+    angles = layout.angles
     start, end = now - before, now + after
     with _database(create=True) as db, db:
         db.execute('BEGIN IMMEDIATE')

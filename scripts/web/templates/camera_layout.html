@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+
+{% block title %}Camera Layout - Tesla USB Gadget Control{% endblock %}
+
+{% block content %}
+<div class="settings-container" style="max-width:900px; margin:0 auto; padding:16px;">
+    <p><a href="{{ url_for('mode_control.index') }}" style="color:var(--text-secondary);">&larr; Back to Settings</a></p>
+    <h2>Camera Layout</h2>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <p role="status"><strong>{{ message }}</strong></p>
+        {% endfor %}
+    {% endwith %}
+
+    <p>Recording Status and new incident requests both check the cameras you confirm here.
+       Earlier incident records do not change.</p>
+
+    {% if layout.invalid %}
+        <p role="alert">The saved camera setting is not valid. Select your cameras and save to replace it.</p>
+    {% elif layout.conflict %}
+        <div role="alert">
+            <p><strong>Your older camera settings disagree.</strong> Both checks expect every camera
+               in either setting until you confirm a layout.</p>
+            <ul>
+                {% for name, value in legacy.items() %}<li><code>{{ name }}</code>: {{ value }}</li>{% endfor %}
+            </ul>
+        </div>
+    {% elif not layout.confirmed %}
+        <p>You have not confirmed a layout yet. Until you do, an incident request may not report a missing pillar
+           camera that Recording Status reports.</p>
+    {% endif %}
+
+    <dl>
+        <dt>Observed in recent clips</dt>
+        <dd>{{ observed }}</dd>
+        <dt>{{ 'Confirmed' if layout.confirmed else 'Expected for now' }}</dt>
+        <dd>{{ expected }}</dd>
+        {% if missing and missing != 'None' %}
+        <dt>Expected but not observed</dt>
+        <dd>{{ missing }}</dd>
+        {% endif %}
+        {% if unexpected != 'None' %}
+        <dt>Observed but not expected</dt>
+        <dd>{{ unexpected }}. TeslaUSB still collects these clips.</dd>
+        {% endif %}
+    </dl>
+
+    {% if layout.confirmed %}
+        <p>Your confirmed cameras are selected below.</p>
+    {% elif suggested == 6 %}
+        <p>Suggested: six cameras, because a pillar camera recorded. All six are selected below.</p>
+    {% elif suggested == 4 %}
+        <p>Suggested: four cameras, because front, back and both repeaters recorded and no pillar clip was seen.
+           If your vehicle has pillar cameras, select them.</p>
+    {% else %}
+        <p>Recent clips do not show enough to suggest a layout. Select the cameras your vehicle has.</p>
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('camera_layout.save') }}">
+        <fieldset>
+            <legend>Cameras your vehicle records</legend>
+            {% for camera, label in cameras %}
+            <label style="display:flex; gap:8px; align-items:center; min-height:44px;">
+                <input type="checkbox" name="camera" value="{{ camera }}" {{ 'checked' if camera in checked }}>
+                {{ label }}
+            </label>
+            {% endfor %}
+        </fieldset>
+        <button type="submit" style="min-height:44px; padding:10px 24px; margin-top:12px;">Confirm camera layout</button>
+    </form>
+</div>
+{% endblock %}

@@ -20,7 +20,9 @@ On the map, each Saved or Sentry event shows one clip per recording timestamp. C
 
 Open **Settings** > **Recording Status**. The panel checks the existing read-only `RecentClips` view every 30 seconds while open. It works independently of the video browser, map, archive and cloud sync. **Observed** shows when the Pi last read the directory, in UTC. Each clip time comes from the car's filename and can differ from the Pi clock.
 
-TeslaUSB expects front, back and both repeaters. Once it sees either pillar camera, it expects both until the web app restarts. If both pillars could be missing at startup, set `recording_cameras: 6` under `web` in `config.yaml` and restart the web app. Use `4` to limit checks to the four standard angles.
+Open **Confirm or change your cameras** under Recording Status, select the cameras your vehicle records and save. Recording Status and new incident requests then expect exactly those cameras, including after a restart. The page shows which cameras appear in recent clips. TeslaUSB still collects clips from cameras you did not select into incident requests.
+
+Until you confirm, both checks expect front, back and both repeaters. Once either pillar camera records, Recording Status also expects both pillars until the web app restarts. An incident request collects whichever pillar clips it finds but does not require a pillar that never appears. Older `web.recording_cameras` and `incident.expected_cameras` settings still apply to both checks. If they disagree, TeslaUSB expects every camera in either one and the page asks you to choose. Saving writes `camera_layout` to `config.yaml`, which takes priority over both older settings.
 
 | Status | What it means |
 | --- | --- |
@@ -282,7 +284,7 @@ In **Settings → Advanced settings → Camera filename time zone**, preview the
 
 During a repeated hour, either UTC offset can match the same filename. Check the saved clips against the incident. A skipped local time cannot match a clip.
 
-By default, **Preserve incident** requests the previous 120 seconds and the next 60 seconds. Set `before_seconds` and `after_seconds` to whole numbers between 0 and 900. At least one must be positive. Set `expected_cameras` to the angles your vehicle records. TeslaUSB expects front, back and both repeaters by default. It also collects either pillar camera when present. List both pillars explicitly to report a missing pillar even when it never appears.
+By default, **Preserve incident** requests the previous 120 seconds and the next 60 seconds. Set `before_seconds` and `after_seconds` to whole numbers between 0 and 900. At least one must be positive. [Confirm your cameras](#check-the-cameras) so that a request reports a missing pillar even when it never appears.
 
 From the installation directory on the Pi, you can request a window immediately and check its progress.
 
