@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) keeps owner settings on Git and direct-download upgrades. If the settings merge fails, the script restores the original `config.yaml` and stops.
+- [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) keeps owner settings, file permissions and ownership on Git and direct-download upgrades. If the settings merge fails, the script restores the original `config.yaml` and stops.
 
 - [#108](https://github.com/unstatusthequo/TeslaUSB/issues/108) adds a [trusted Wi-Fi guide](docs/operator/HOTSPOT.md) before setup and upgrade downloads. Choose saved profiles by name, set hotspot limits and confirm replacements without losing spent usage.
 

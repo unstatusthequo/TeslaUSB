@@ -7,10 +7,8 @@ import sys
 from helpers.config_yaml import load_config_yaml
 
 
-# A confirmed setting has no shipped value. The two nullable settings
-# accept an explicit owner override in place of automatic behavior.
+# Confirmations are absent from shipped settings until the owner opts in.
 CONFIRMATIONS = {'camera_layout': list, 'incident.timezone': str}
-NULLABLE = {'cleanup.policies': dict, 'cloud_archive.delete_unsynced': bool}
 
 
 def carry_settings(owner, defaults):
@@ -23,15 +21,18 @@ def carry_settings(owner, defaults):
             if not isinstance(key, str) or not key or '.' in key or not key.isprintable():
                 raise ValueError('Invalid settings key')
             path = prefix + key
-            default = current.get(key, missing)
-            if default is missing and CONFIRMATIONS.get(path) is type(value):
-                patch[path] = value
-            elif default is None and NULLABLE.get(path) is type(value):
-                patch[path] = value
-            elif isinstance(value, dict) and value and (
-                    default is missing or (isinstance(default, dict) and default)):
-                visit(value, current.get(key, {}), path + '.')
-            elif type(value) is not type(default):
+            default = current.get(key, missing) if current is not None else missing
+            if default is missing:
+                if current is not None and CONFIRMATIONS.get(path) is type(value):
+                    patch[path] = value
+                elif isinstance(value, dict) and value:
+                    visit(value, None, path + '.')
+                else:
+                    dropped.append(path)
+            elif isinstance(default, dict) and default and isinstance(value, dict):
+                visit(value, default, path + '.')
+            elif (default is not None and type(value) is not type(default)
+                  and not (type(default) is float and type(value) is int)):
                 dropped.append(path)
             elif value != default:
                 patch[path] = value
@@ -52,7 +53,7 @@ def main(saved):
 
     def changes(defaults):
         patch, skipped = carry_settings(owner, defaults)
-        dropped.extend(skipped)
+        dropped[:] = skipped
         return patch
 
     update_config_yaml(changes)
@@ -63,6 +64,6 @@ def main(saved):
 if __name__ == '__main__':
     try:
         main(sys.argv[1])
-    except Exception:
+    except Exception as exc:
         # Parser errors may quote an entire line containing a secret.
-        sys.exit('Could not carry forward config.yaml settings.')
+        sys.exit(type(exc).__name__)
