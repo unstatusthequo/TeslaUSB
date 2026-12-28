@@ -46,7 +46,9 @@
         {% endif %}
     </dl>
 
-    {% if suggested == 6 %}
+    {% if layout.confirmed %}
+        <p>Your confirmed cameras are selected below.</p>
+    {% elif suggested == 6 %}
         <p>Suggested: six cameras, because a pillar camera recorded. All six are selected below.</p>
     {% elif suggested == 4 %}
         <p>Suggested: four cameras, because front, back and both repeaters recorded and no pillar clip was seen.

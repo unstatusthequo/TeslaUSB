@@ -2,7 +2,9 @@
 
 import os
 from pathlib import Path
+import runpy
 import shutil
+import threading
 
 import pytest
 import yaml
@@ -20,7 +22,9 @@ LATER = '2024-05-11_12-03-00'
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
     path = tmp_path / 'config.yaml'
-    shutil.copy(Path(__file__).parents[1] / 'config.yaml', path)
+    shipped = yaml.safe_load((Path(__file__).parents[1] / 'config.yaml').read_text())
+    shipped['incident'].update(before_seconds=60, after_seconds=0)
+    path.write_text(yaml.safe_dump(shipped, sort_keys=False))
     monkeypatch.setattr(config_updater, 'CONFIG_YAML', str(path))
     # Register the key so teardown also removes what a save adds in memory.
     monkeypatch.setitem(config.config, 'camera_layout', None)
@@ -52,10 +56,11 @@ def browser(settings, source):
 
 
 def restart(monkeypatch, path):
-    """Reload settings from disk and discard all monitor memory."""
-    saved = yaml.safe_load(path.read_text())
-    if 'camera_layout' in saved:
-        monkeypatch.setitem(config.config, 'camera_layout', saved['camera_layout'])
+    """Reload settings from disk through config.py and discard all monitor memory."""
+    wrapper = path.parent / 'scripts' / 'web' / 'config.py'
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(config.__file__, wrapper)
+    monkeypatch.setattr(config, 'config', runpy.run_path(str(wrapper))['config'])
     monkeypatch.setattr(recording_status, 'monitor', recording_status.RecordingMonitor())
 
 
@@ -201,6 +206,68 @@ def test_rejected_save_and_invalid_setting(browser, settings, source):
     with pytest.raises(ValueError):
         incident_window.preserve()
     assert 'not valid' in browser.get('/settings/cameras/').get_data(as_text=True)
+
+
+def checked_cameras(page):
+    return tuple(camera for camera in SIX if f'value="{camera}" checked' in page)
+
+
+@pytest.mark.parametrize('layout', [CORE, CORE[:3]])
+def test_the_form_shows_exactly_the_confirmed_cameras(browser, source, layout):
+    source[0](OLD, SIX, 120)
+    page = confirm(browser, layout)
+    assert checked_cameras(page) == layout
+    assert 'Suggested:' not in page and 'to suggest a layout' not in page
+    assert 'Observed but not expected' in page
+
+
+def test_saving_keeps_the_running_monitor_and_its_stall_history(browser, source):
+    write, read = source
+    write(OLD, CORE, 120)
+    read()
+    assert read(recording_status.STALE_SECONDS)['state'] == 'stale'
+    before = recording_status.monitor
+    confirm(browser, CORE[:3])
+    assert recording_status.monitor is before
+    sample = read(recording_status.CACHE_SECONDS)
+    assert sample['state'] == 'stale'
+    assert tuple(row['camera'] for row in sample['angles']) == CORE[:3]
+
+
+@pytest.mark.parametrize('method', ['get', 'post'])
+def test_the_page_waits_for_an_observation_in_progress(browser, source, method):
+    request = threading.Thread(
+        target=lambda: getattr(browser, method)('/settings/cameras/', data={'camera': 'front'}),
+        daemon=True)
+    with recording_status.monitor.lock:
+        request.start()
+        request.join(1)
+        assert request.is_alive()
+    request.join(10)
+    assert not request.is_alive()
+
+
+@pytest.mark.parametrize('web', ['missing', None])
+def test_a_missing_or_empty_web_section_does_not_block_either_check(
+        settings, source, archive, monkeypatch, web):
+    if web is None:
+        monkeypatch.setitem(config.config, 'web', None)
+    else:
+        monkeypatch.delitem(config.config, 'web')
+    assert recording_status.RecordingMonitor().expected == CORE
+    _, report = incident_gaps(archive, monkeypatch, (), TAP)
+    assert set(report['angles']) == set(CORE)
+
+
+def test_a_failed_save_does_not_show_the_error_text(browser, source, monkeypatch, caplog):
+    def fail(updates):
+        raise OSError('/private/synthetic/config.yaml')
+
+    monkeypatch.setattr(config_updater, 'update_config_yaml', fail)
+    page = confirm(browser, CORE)
+    assert 'Could not save the camera layout' in page
+    assert '/private/synthetic' not in page
+    assert '/private/synthetic' in caplog.text
 
 
 def test_shipped_config_leaves_the_layout_unconfirmed():

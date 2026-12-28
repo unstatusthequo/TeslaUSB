@@ -32,12 +32,13 @@ def _suggestion(seen, expected):
 @camera_layout_bp.get('/')
 def index():
     recording_status.monitor.snapshot()
-    monitor = recording_status.monitor
     layout = camera_layout.current()
-    seen = set(monitor.seen)
-    expected = set(monitor.expected)
-    suggested = _suggestion(seen, expected)
-    checked = expected | set(config.CAMERA_ANGLES[:suggested or 0])
+    seen, expected = recording_status.monitor.cameras()
+    if layout.confirmed:
+        suggested, checked = None, set(layout.angles)
+    else:
+        suggested = _suggestion(seen, expected)
+        checked = expected | set(config.CAMERA_ANGLES[:suggested or 0])
     return render_template(
         'camera_layout.html',
         page='settings',
@@ -62,17 +63,17 @@ def save():
     if not angles:
         flash('Select at least one camera. Nothing was saved.', 'danger')
         return redirect(url_for('camera_layout.index'))
-    removed = set(recording_status.monitor.expected) - set(angles)
+    removed = recording_status.monitor.cameras()[1] - set(angles)
     try:
         update_config_yaml({'camera_layout': list(angles)})
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception('Failed to save the camera layout')
-        flash(f'Failed to save: {e}', 'danger')
+        flash('Could not save the camera layout. Check the web service log.', 'danger')
         return redirect(url_for('camera_layout.index'))
 
     # Apply now, without a web restart.
     config.config['camera_layout'] = list(angles)
-    recording_status.monitor = recording_status.RecordingMonitor()
+    recording_status.monitor.reload_layout()
     message = f'Camera layout confirmed: {_names(angles)}.'
     if removed:
         message += f' No longer expected: {_names(removed)}.'

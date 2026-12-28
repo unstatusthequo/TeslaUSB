@@ -139,16 +139,33 @@ class RecordingMonitor:
         self.source_checked = None
         self.observed = None
         self.observed_at = None
-        self.layout = camera_layout.current()
-        self.expected = self.layout.angles
         self.seen = set()
         self.state = 'inaccessible'
         self.pace = None
         self.tip = None
         self.advanced = False
         self.unchanged_since = None
-        self.rows = [dict(camera=camera, last_closed_clip=None, state='unknown', gap_at=None)
+        self.rows = []
+        self._apply_layout()
+
+    def _apply_layout(self):
+        self.layout = camera_layout.current()
+        self.expected = self.layout.angles
+        last = {row['camera']: row['last_closed_clip'] for row in self.rows}
+        self.rows = [dict(camera=camera, last_closed_clip=last.get(camera),
+                          state='unknown', gap_at=None)
                      for camera in self.expected]
+        self.attempt = self.pace = None
+
+    def reload_layout(self):
+        """Apply a changed camera layout and keep the observation history."""
+        with self.lock:
+            self._apply_layout()
+
+    def cameras(self):
+        """Return copies of the observed and expected cameras."""
+        with self.lock:
+            return set(self.seen), set(self.expected)
 
     def _progress(self, files, started):
         tip = max((stamp for clips in files.values() for stamp in clips), default='')

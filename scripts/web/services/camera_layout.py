@@ -39,7 +39,8 @@ def current():
         return Layout(angles or FOUR, angles is not None, {}, False, angles is None)
 
     legacy, invalid = {}, False
-    count = str(config.config['web'].get('recording_cameras'))
+    web = config.config.get('web')
+    count = str(web.get('recording_cameras')) if isinstance(web, dict) else None
     if count in ('4', '6'):
         legacy['web.recording_cameras'] = config.CAMERA_ANGLES[:int(count)]
     incident = config.config.get('incident')
