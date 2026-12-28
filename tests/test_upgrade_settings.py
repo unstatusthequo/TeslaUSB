@@ -1,5 +1,6 @@
 """Run both upgrade transports without network access or setup."""
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -308,7 +309,7 @@ def test_upgrade(tmp_path, transport, fault):
         assert status != 0
         assert config.read_bytes() == original
         if fault == 'invalid':
-            assert '"status": "block"' in output and 'Restored original' not in output
+            assert '  BLOCK configuration:' in output and 'Restored original' not in output
         else:
             assert 'Restored original config.yaml' in output
             assert (config.parent / 'cleanup.sh').read_text() == 'old code'
@@ -317,30 +318,30 @@ def test_upgrade(tmp_path, transport, fault):
     assert config.stat().st_mode & 0o777 == 0o644
 
 
-def plan_from(output):
-    return json.JSONDecoder().raw_decode(output[output.index('{'):])[0]
+def checks_from(output):
+    rows = re.findall(r'^  (OK|WARN|BLOCK) +(\w+):', output, re.M)
+    return {name: status.lower() for status, name in rows}
 
 
 @pytest.mark.parametrize('transport', ['git', 'curl'])
 @pytest.mark.parametrize('fault', ['preview', 'empty_preview', 'blocked', 'low'])
 def test_preflight(tmp_path, transport, fault):
     _, _, _, _, status, output = run_upgrade(tmp_path, transport, fault)
-    plan = plan_from(output)
-    checks = {row['name']: row['status'] for row in plan['checks']}
-    assert checks == {
+    assert checks_from(output) == {
         'configuration': 'ok' if fault == 'empty_preview' else 'warn',
         'recording': 'warn' if fault == 'preview' else 'ok',
         'space': 'block' if fault == 'low' else 'ok',
         'rollback': 'block' if fault == 'blocked' else 'ok',
     }
     assert status == int(fault in ('blocked', 'low'))
-    assert plan['from'] and plan['to'] and plan['steps']
+    assert re.search(r'^Upgrade plan \((git|download)\): \S+ -> \S+$', output, re.M)
+    assert re.search(r'^Disk-writing steps:\n  1\. ', output, re.M)
     if fault == 'preview':
         assert 'parked' in output and 'interrupts recording' in output
-        assert 'offline_ap.passphrase' in plan['settings']['carried']
-        assert 'removed' in plan['settings']['dropped']
-        assert 'network.web_port' in plan['settings']['new']
-        assert {'key': 'mapping.enabled', 'reason': 'type changed'} in plan['settings']['skipped']
+        assert re.search(r'^Settings carried: .*offline_ap\.passphrase', output, re.M)
+        assert re.search(r'^Settings dropped: .*removed', output, re.M)
+        assert re.search(r'^New settings with defaults: .*network\.web_port', output, re.M)
+        assert 'Setting not carried: mapping.enabled (type changed)' in output
 
 
 def rerun(tmp_path, option):

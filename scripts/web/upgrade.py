@@ -296,10 +296,25 @@ def preflight(tmp, target, saved):
             'settings': settings, 'steps': steps}, files
 
 
+def render(plan):
+    lines = [f"Upgrade plan ({plan['method']}): {plan['from'][:12]} -> {plan['to'][:12]}", 'Checks:']
+    lines += [f"  {c['status'].upper():5} {c['name']}: {c['detail']}" for c in plan['checks']]
+    settings = plan['settings']
+    for label, key in (('Settings carried', 'carried'), ('Settings dropped', 'dropped'),
+                       ('New settings with defaults', 'new')):
+        if settings.get(key):
+            lines.append(f"{label}: {', '.join(settings[key])}")
+    for item in settings.get('skipped', []):
+        lines.append(f"Setting not carried: {item['key']} ({item['reason']})")
+    lines.append('Disk-writing steps:')
+    lines += [f'  {number}. {step}' for number, step in enumerate(plan['steps'], 1)]
+    return '\n'.join(lines)
+
+
 def upgrade(tmp, target, option):
     saved = tmp / 'teslausb-config.saved'
     plan, files = preflight(tmp, target, saved)
-    print(json.dumps(plan, indent=2), flush=True)
+    print(render(plan), flush=True)
     if any(item['status'] == 'block' for item in plan['checks']):
         sys.exit(1)
     if option == '--preflight':
