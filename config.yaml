@@ -260,7 +260,7 @@ archive:
 incident:
   before_seconds: 120
   after_seconds: 60
-  timezone: UTC
+  # Confirm the filename time zone in Advanced settings (defaults to UTC).
   # Confirm your cameras under Settings > Recording Status.
 
 # ============================================================================

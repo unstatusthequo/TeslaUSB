@@ -21,6 +21,7 @@ from services.archive_queue import recording_mounts
 
 _WAKE = threading.Event()
 _ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
+REQUEST_MIN_FREE = 1024 * 1024
 _SEGMENT = 60
 _GRACE = 120
 
@@ -44,7 +45,7 @@ def _database(create=False):
     vault._check_root(root)
     path = root / 'requests.db'
     if create:
-        if vault._free() < 1024 * 1024:
+        if vault._free() < REQUEST_MIN_FREE:
             raise OSError('recording reserve reached')
         root.mkdir(mode=0o700, exist_ok=True)
         vault._check_root(root)
@@ -74,11 +75,27 @@ def _database(create=False):
         yield db
 
 
-def web_token():
+def has_web_token():
+    root = file_safety.incident_requests()
+    vault._check_root(root)
+    path = root / 'requests.db'
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT typeof(digest), length(digest) FROM access WHERE id=1').fetchone()
+        if row is not None and row != ('blob', 32):
+            raise ValueError('invalid incident token record')
+        return row is not None
+
+
+def web_token(*, replace=True):
     vault.public_key()
     token = secrets.token_hex(32)
     with _database(create=True) as db:
-        db.execute('INSERT OR REPLACE INTO access VALUES (1, ?)',
+        insert = 'INSERT OR REPLACE' if replace else 'INSERT'
+        db.execute(insert + ' INTO access VALUES (1, ?)',
                    (hashlib.sha256(token.encode()).digest(),))
     return {'token': token}
 

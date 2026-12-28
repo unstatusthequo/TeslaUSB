@@ -278,7 +278,15 @@ For details, open `http://<pi-ip>/api/system/health`. The `session` object gives
 
 ## Preserve an incident offline
 
-Set this up while parked. [Initialize the vault key](#lock-originals-in-the-incident-vault) once and save the public key separately.
+While parked, run this from the installation directory on a trusted Pi console or SSH session.
+
+```sh
+sudo python3 scripts/web/incident.py setup
+```
+
+Type `yes` to [initialize a missing signing key](#lock-originals-in-the-incident-vault) once. Save the displayed **public key** in a trusted file off the Pi. Keep the private key on the Pi. If you want the local button, accept the separate token prompt and save the token privately. Rerunning setup keeps both credentials. With redirected input or output, setup only lists checks and exits nonzero if any need attention.
+
+Resolve any warnings and rerun setup. The space check covers the minimum for a request. Actual clips may need more. **Setup ready** means no checks failed. It saves no clips. Wait for a completed request and run `sudo python3 scripts/web/incident.py status <id>` for each returned vault ID. Check for `protected` before relying on a copy.
 
 In **Settings → Advanced settings → Camera filename time zone**, preview the zone the camera uses (default `UTC`). Compare the last closed clip with a known recording time and check the Pi clock. The browser suggests a zone offline. Travel never updates it. Confirm the zone to save `incident.timezone`. New web and CLI requests use the confirmed zone immediately. Existing requests keep their original zone and UTC window.
 
@@ -298,9 +306,9 @@ Replace `1` with the returned request number. The local web process collects cli
 
 ### Use the local button
 
-1. Run `sudo python3 scripts/web/incident.py web-token` on a trusted console. Save the token privately. Repeating this command invalidates the previous token. The token allows requests and status checks. It grants no access to video or release commands.
+1. Use the token from setup. Only run `sudo python3 scripts/web/incident.py web-token` on a trusted console to deliberately replace it. This invalidates the previous token. The token allows requests and status checks. It grants no access to video or release commands.
 2. Open `http://127.0.0.1/incident` on the Pi. From another computer, use an SSH tunnel such as `ssh -N -L 8080:127.0.0.1:80 pi@teslausb.local` with your SSH account, hostname and configured web port. Open `http://127.0.0.1:8080/incident` on that computer. The page accepts loopback connections only.
-3. Enter the token and select **Unlock**. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window in the same time zone extends that request and keeps the cameras required by either press. You can close the page after confirmation.
+3. Enter the token only on the page and select **Unlock**. Keep it out of URLs, logs and browser storage. The page keeps the token in memory until you reload or close it. Select **Preserve incident** once. Another press that overlaps a pending window in the same time zone extends that request and keeps the cameras required by either press. If unlock fails, check the saved token. If the connection drops, reload and unlock to check the latest request before pressing again.
 
 | Result | What it means |
 | --- | --- |
