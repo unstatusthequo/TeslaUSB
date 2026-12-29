@@ -289,20 +289,17 @@ def test_readers(monitor, snapshots, monkeypatch):
     assert status.read() is None
 
 
-@pytest.mark.parametrize('isolated', [False, True])
 @pytest.mark.parametrize('exit_code', range(4))
-def test_cli_in_second_process(monitor, isolated, exit_code, snapshots):
+def test_cli_in_second_process(monitor, exit_code, snapshots):
     if exit_code == 1:
         snapshots.a['recovery'] = {'status': 'blocked'}
     monitor.tick(stopping=exit_code == 3)
-    prefix = []
-    if isolated:
-        if not shutil.which('unshare') or subprocess.run(['unshare', '-n', 'true']).returncode:
-            pytest.skip('network namespace unavailable')
-        prefix = ['unshare', '-n']
     code = """
-import runpy, sys, time
+import runpy, socket, sys, time
 from pathlib import Path
+def refuse(*args, **kwargs):
+    raise OSError('network refused')
+socket.socket = socket.create_connection = socket.getaddrinfo = refuse
 original = Path.open
 paths = {'/run/teslausb/progress.json': sys.argv[2], '/proc/sys/kernel/random/boot_id': sys.argv[3]}
 def fixture_open(self, *args, **kwargs):
@@ -312,7 +309,7 @@ time.CLOCK_BOOTTIME = 7
 time.clock_gettime = lambda clock: int(sys.argv[4])
 runpy.run_path(sys.argv[1], run_name='__main__')
 """
-    result = subprocess.run(prefix + [sys.executable, '-c', code, status.__file__, status.PATH, status.BOOT,
+    result = subprocess.run([sys.executable, '-c', code, status.__file__, status.PATH, status.BOOT,
                                       '281' if exit_code == 2 else '100'],
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == exit_code, result.stderr
