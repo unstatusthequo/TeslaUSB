@@ -35,7 +35,7 @@ No revision has a vehicle test. Upgrade only while parked.
 
 ### Credential warnings
 
-- Keep the settings export private. It holds no passwords or keys, but it does reveal the cloud provider and folder names.
+- Keep the settings export private. It reveals the exporting hostname, configuration path, cloud provider and folder names. Delete the copy on the Pi after verification.
 - The rollback point is a private directory next to the installation. It holds your original settings, including credentials. Keep it private. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
 - Older cloud credentials without a destination ID need reconnection and verification before protected cleanup can remove clips. [#68](https://github.com/unstatusthequo/TeslaUSB/issues/68)
 - [Initialize a signing key](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault) before the first incident preview. Save the public key and incident checkpoints separately. Existing selections stay unsigned. [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13)
@@ -64,7 +64,7 @@ See [hardware test status](docs/contributor/CHANGE_EVIDENCE.md#hardware-test-sta
 
 ### Install and upgrade
 
-- [#45](https://github.com/unstatusthequo/TeslaUSB/issues/45) Run `carry_settings.py --export` on a read-only copy of the old installation and `--restore` after setup on the new card. Check the destination before typing `yes`.
+- [#45](https://github.com/unstatusthequo/TeslaUSB/issues/45) Use `carry_settings.py --export FILE --config PATH` from a current Git checkout to read a mounted backup and `--restore` after setup on the new card. Check both cards and each changed value before typing `yes`.
 - [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#install) through private passwords, fallback Wi-Fi, Music and drive sizing. Confirm settings before sizing. Reruns keep existing images. Declining the sizes keeps the saved settings.
 - [#108](https://github.com/unstatusthequo/TeslaUSB/issues/108) adds a [trusted Wi-Fi guide](docs/operator/HOTSPOT.md) for setup and upgrade downloads. Choose saved profiles by name, set hotspot limits and confirm replacements without losing spent usage.
 - [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Unknown connections get restricted traffic. Each new connection gets its own profile, even when its network name matches a trusted one. Settings keeps the active profile if a switch fails.
