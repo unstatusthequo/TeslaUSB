@@ -11,6 +11,7 @@ These pages are for people who install and run TeslaUSB Redux. To install a devi
 | Back up footage to a cloud provider | [Cloud archive](../CLOUD_ARCHIVE.md) |
 | Preserve, verify and export an incident | [Preserve incidents](INCIDENTS.md) |
 | Keep a signed incident export off the device | [Incident retention](../INCIDENT_RETENTION.md) |
+| Enroll or reset the dashboard administrator passphrase | [Dashboard administrator](ADMIN.md) |
 | Choose trusted Wi-Fi and limit hotspot uploads | [Use a phone hotspot](HOTSPOT.md) |
 | Send private alerts to your own receiver | [Private alerts](ALERTS.md) |
 | See whether the web service, archive or indexer has stalled | [Diagnose a stalled service](STALLS.md) |
