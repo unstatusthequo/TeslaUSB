@@ -4,10 +4,11 @@ import os
 import subprocess
 import threading
 import time
+import unicodedata
 import logging
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify
 
-from config import GADGET_DIR
+from config import GADGET_DIR, TARGET_USER
 from utils import get_base_context
 from services import mode_switch, network_policy
 from services.mode_service import classify, mode_display, observe
@@ -880,17 +881,39 @@ def save_network_settings():
     """Save network settings (Samba password) from the settings page."""
     from helpers.config_updater import update_config_yaml
 
-    password = request.form.get('samba_password', '').strip()
-    if not password:
+    password = request.form.get('samba_password', '')
+    if not password.strip():
         flash("Samba password cannot be empty.", "danger")
+        return redirect(url_for('mode_control.index'))
+    if any(unicodedata.category(c) in ('Cc', 'Zl', 'Zp') for c in password):
+        flash("Samba password cannot contain line breaks or control characters.", "danger")
+        return redirect(url_for('mode_control.index'))
+    if len(password) > 128:
+        flash("Samba password must be 128 characters or fewer.", "danger")
         return redirect(url_for('mode_control.index'))
 
     try:
         update_config_yaml({'network.samba_password': password})
-        # Update Samba user password live
         result = subprocess.run(
-            ["sudo", "-n", "bash", "-c",
-             f"echo -e '{password}\\n{password}' | smbpasswd -s -a pi"],
+            ["sudo", "-n", "smbpasswd", "-s", "-a", TARGET_USER],
+            input=f"{password}\n{password}\n",
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+        )
+        if result.returncode == 0:
+            flash("Samba password updated.", "success")
+        else:
+            flash("Password saved to config but Samba update failed. Run setup_usb.sh to apply.", "warning")
+    except Exception as e:
+        logger.warning("Samba password save failed: %s", type(e).__name__)
+        flash("Failed to save the Samba password. Check the service log.", "danger")
+
+    return redirect(url_for('mode_control.index'))
+
+    try:
+        update_config_yaml({'network.samba_password': password})
+        result = subprocess.run(
+            ["sudo", "-n", "smbpasswd", "-s", "-a", TARGET_USER],
+            input=f"{password}\n{password}\n",
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
