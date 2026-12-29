@@ -274,8 +274,9 @@ def _request_switch(target):
     global _pending, _refused
     with _switch_guard:
         running, before, _ = mode_switch.read()
-        if _pending or running or shutdown.state.phase != 'idle':
+        if _pending or running or shutdown.is_active():
             return False
+        shutdown.state = shutdown.State('idle')
         _pending, _refused = target, None
     threading.Thread(target=_run_switch, args=(target, before),
                      name="mode-switch", daemon=True).start()

@@ -7,7 +7,7 @@ Use this page after installation. It covers the installation checks, mode switch
 1. Park and stop recording. Keep the Pi powered. If the car uses the drive, wait for it to sleep. Disconnect the USB data cable only if a separate supply keeps the Pi powered. In Network Sharing, finish copying files and eject the shares on every computer.
 2. Unlock **Settings → Administrator**. In **System**, select **Shut Down**. Follow any instructions about busy storage, then try again. You can cancel before confirming.
 3. Confirm **Shut Down** to stop recording and request a normal system shutdown. Once accepted, you cannot cancel it. If shutdown fails, leave power connected and check the message before trying again.
-4. Keep power connected while the Pi shuts down. A lost connection means the outcome is **unconfirmed**. On a Pi Zero 2 W, watch the green activity LED through shutdown until it goes dark and stays dark. A momentary pause in activity does not confirm a halt. If unsure, leave power connected.
+4. Keep power connected while the Pi shuts down. A lost connection means the outcome is **unconfirmed**. On a Pi Zero 2 W, watch the green activity LED through shutdown until it goes dark and stays dark. On other models, check the halt indicator for your board. A momentary pause in activity does not confirm a halt. If unsure, leave power connected.
 
 After the halt, disconnect power before removing the card. To restart, reconnect power and check that recording resumes. An interrupted or unknown session still triggers the usual startup checks.
 

@@ -1012,9 +1012,9 @@
             <dialog id="shutdownDialog" aria-labelledby="shutdownTitle"
                     style="max-width:min(26rem,90vw); box-sizing:border-box; color:inherit; background:var(--bg-primary,white); border:1px solid var(--border-color); border-radius:12px">
                 <h3 id="shutdownTitle">Shut down TeslaUSB?</h3>
-                <p>Recording will stop. Leave power connected until the green LED on the Pi Zero 2 W goes dark and stays dark.</p>
+                <p>Recording will stop. Leave power connected until shutdown finishes. On a Pi Zero 2 W, wait for the green activity LED to go dark and stay dark. On other models, check your board’s halt indicator.</p>
                 <p>To restart, disconnect and reconnect power. Once accepted, shutdown cannot be cancelled.</p>
-                <p id="shutdownWarnings"></p>
+                <p id="shutdownWarnings" hidden></p>
                 <button type="button" id="shutdownCancel" class="btn btn-secondary" autofocus>Cancel</button>
                 <button type="button" id="shutdownConfirm" class="btn btn-danger">Shut Down</button>
             </dialog>
@@ -1026,47 +1026,54 @@
                 const status = document.getElementById('shutdownStatus');
                 const unconfirmed = 'Unconfirmed. Check the LED before removing power.';
 
-                function pending(data) {
+                function pending(data, afterAcceptance = false) {
                     if (data.phase === 'accepted' || data.phase === 'shutting_down') {
                         status.textContent = (data.phase === 'accepted' ? 'Shutdown accepted.' : 'Shutting down.') +
-                            ' Cannot be cancelled. Leave power connected until the green LED goes dark and stays dark.';
-                        setTimeout(() => check(false), 1500);
+                            ' Cannot be cancelled. Leave power connected until the Pi Zero 2 W green activity LED stays dark. On other models, check your board’s halt indicator.';
+                        setTimeout(() => check('accepted'), 1500);
                         return true;
                     }
-                    if (data.phase === 'checking' || data.phase === 'confirmed') {
+                    if (!afterAcceptance && data.phase === 'checking') {
                         status.textContent = 'Checking storage…';
-                        setTimeout(() => check(false), 1500);
+                        setTimeout(() => check('checking'), 1500);
                         return true;
                     }
                     return false;
                 }
 
-                async function check(preview) {
+                async function check(reason) {
                     open.disabled = true;
                     try {
                         const data = await fetchWithTimeout(url, {cache: 'no-store'}, response => {
                             if (!response.ok) throw new Error();
                             return response.json();
                         });
-                        if (pending(data)) return;
-                        if (!preview && data.phase === 'failed') {
+                        if (pending(data, reason === 'accepted')) return;
+                        if (reason === 'preview') {
+                            const error = data.phase === 'failed' ? data.error : '';
+                            status.textContent = [error, ...data.blockers.map(b => b.action)].filter(Boolean).join(' ');
+                            if (!data.blockers.length) {
+                                const warnings = document.getElementById('shutdownWarnings');
+                                warnings.textContent = [error, ...data.warnings].filter(Boolean).join(' ');
+                                warnings.hidden = !warnings.textContent;
+                                dialog.showModal();
+                            }
+                        } else if (data.phase === 'failed') {
                             status.textContent = data.error;
-                        } else if (data.blockers.length) {
-                            status.textContent = data.blockers.map(b => b.action).join(' ');
-                        } else if (preview) {
-                            status.textContent = '';
-                            document.getElementById('shutdownWarnings').textContent = data.warnings.join(' ');
-                            dialog.showModal();
-                        } else {
-                            status.textContent = data.error || unconfirmed;
+                        } else if (reason === 'accepted') {
+                            status.textContent += ' ' + unconfirmed;
+                        } else if (reason === 'checking') {
+                            status.textContent = data.blockers.map(b => b.action).join(' ') || unconfirmed;
                         }
                     } catch {
-                        status.textContent = preview ? 'Cannot check shutdown status. Try again.' : unconfirmed;
+                        if (reason === 'accepted') status.textContent += ' ' + unconfirmed;
+                        else status.textContent = reason === 'checking' ? unconfirmed : 'Cannot check shutdown status. Try again.';
                     }
                     open.disabled = false;
                 }
 
-                open.onclick = () => check(true);
+                document.addEventListener('DOMContentLoaded', () => check('load'));
+                open.onclick = () => { if (!open.disabled) return check('preview'); };
                 document.getElementById('shutdownCancel').onclick = () => dialog.close();
                 document.getElementById('shutdownConfirm').onclick = async () => {
                     if (!dialog.open) return;
@@ -1075,12 +1082,18 @@
                     status.textContent = 'Checking storage…';
                     try {
                         const response = await adminFetch(url, {confirm: true});
-                        const data = await response.json();
-                        if (pending(data)) return;
-                        if (response.status === 401 || response.status === 403) {
+                        let data;
+                        try { data = await response.json(); } catch {}
+                        const code = response.status;
+                        if (code === 401 || code === 403) {
                             status.textContent = 'Shutdown denied. Unlock Administrator in Settings and try again.';
-                        } else if (response.status === 409) {
+                        } else if ((code === 202 || code === 409) && data && pending(data)) {
+                            return;
+                        } else if (code === 409 && Array.isArray(data?.blockers) && data.blockers.length &&
+                                   data.blockers.every(b => typeof b?.action === 'string')) {
                             status.textContent = 'Shutdown blocked. ' + data.blockers.map(b => b.action).join(' ');
+                        } else if (code >= 400 && code < 500) {
+                            status.textContent = 'Shutdown rejected. ' + (data?.error || 'Try again.');
                         } else {
                             status.textContent = unconfirmed;
                         }
