@@ -119,6 +119,8 @@ See [hardware test status](docs/contributor/CHANGE_EVIDENCE.md#hardware-test-sta
 
 ### Fixes for startup, mode switching and power loss
 
+- [#54](https://github.com/unstatusthequo/TeslaUSB/issues/54) adds **Shut Down** under **Settings → System** in both modes. Unlock Administrator first and [check the halt indicator](docs/operator/MAINTENANCE.md#shut-down-from-the-dashboard) before removing power.
+
 - [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55) runs each switch between Tesla USB and Network Sharing in its own service, so a dashboard crash or restart no longer stops it halfway. Settings shows the step, allows one switch at a time and checks the car connection, mounts and network sharing before it shows a mode.
 - [#37](https://github.com/unstatusthequo/TeslaUSB/issues/37) keeps USB available across short sessions that reach the 95-second stability mark after presentation. Restarting a service within one Linux boot no longer adds an attempt.
 - [PR #90](https://github.com/unstatusthequo/TeslaUSB/pull/90) for [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) makes the third consecutive unresolved startup in a rolling ten-minute window enter recovery. On a Pi without a real-time clock, clock rollback can make failures appear closer together. The dashboard distinguishes saved files from failed or deferred USB refreshes. See [USB startup and recovery](docs/ARCHITECTURE.md#usb-startup-and-recovery).
