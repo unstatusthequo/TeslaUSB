@@ -85,8 +85,21 @@ See the [power recovery test matrix](../contributor/POWER_RECOVERY.md) for synth
 
 1. Stop recording, close the shares, and shut down with `sudo poweroff`. Make a verified offline backup of the whole card. Include the images, configuration, databases, and `ArchivedClips`.
 2. Follow [Upgrade and roll back](UPGRADE.md). [upgrade.sh](../../upgrade.sh) previews the plan, keeps a private rollback point and carries matching settings from `config.yaml`. If you have an older `upgrade.sh`, back up `config.yaml` and update the script before running it. Older scripts can overwrite your settings. Back up other local edits because the upgrade replaces tracked files.
-3. On a spare card, [set up a fresh checkout](../../readme.md#install) and record its revision. Reapply settings to its own `config.yaml`. Check recording, playback, archive progress, and network sharing before replacing the original card.
+3. To move to a spare card, follow [Replace the card](#replace-the-card).
 4. If the test fails, power down and return to the original card. If footage is missing, preserve the card offline. Run repairs only on a copy. [cleanup.sh](../../cleanup.sh) removes state and cannot restore an installation.
+
+### Replace the card
+
+1. **Preserve the original.** While parked, check the latest verified backup in **Storage Health**. [Export each protected incident](INCIDENTS.md), copy its ZIP off the card and verify it offline with the saved public key. Stop recording, close shares and run `sudo poweroff`. Make and verify an offline image of the whole card. Set the original aside.
+2. **Export from a read-only copy of the old installation.** On a computer with Python 3 and PyYAML, open the TeslaUSB directory in the mounted backup. Run `python3 -B scripts/web/carry_settings.py --export ~/teslausb-settings.json`. Keep the output outside the backup. If the old version lacks this command, use a separate current checkout on the computer with a copy of the old `config.yaml`. In that case **From** identifies the checkout used for export. The command creates a private file and refuses to overwrite one. It omits passwords and keys but reveals your cloud provider and folder names.
+3. **Set up the new card.** [Install a fresh checkout](../../readme.md#install), record the revision and run `sudo bash ./setup_usb.sh`. Choose trusted Wi-Fi, new passwords, fallback Wi-Fi, Music and drive sizes. Finish setup before restoring. Copy your export to `~/teslausb-settings.json` on the new Pi over SSH.
+4. **Review the destination.** From the new checkout, run `python3 scripts/web/carry_settings.py --restore ~/teslausb-settings.json`. If setup left a root-owned private settings lock, run the same command with `sudo`. Leave at least 16 MiB free. Check **From** and **To**, the carried settings and any skipped, dropped or excluded names. Type `yes` only on the new card. Restore keeps setup answers and device settings. It saves the prior configuration in `config.yaml.previous`. After an interruption, rerun restore with the same export.
+5. **Reconnect.** Run `sudo systemctl restart gadget_web.service` and reconnect your provider on the **Cloud** page. Review retention and cleanup. Hotspot usage starts at zero, so lower the limit to your remaining allowance for this period. Reissue status and alert grants. For incidents, [create a new signing key](INCIDENTS.md) with `sudo python3 scripts/web/incident.py setup`. Never copy the old key. [Set the card ID again](RECORDING_AND_STORAGE.md) only for a confirmed Swissbit S-56u.
+6. **Verify before retiring the old card.** Run the [first recording check](../../readme.md#check-your-first-recording), confirm cameras and restored preferences in Settings, and check playback, archive progress and sharing. Storage Health starts with fresh history. If a check fails, power down and put the original card back. Keep the whole-card backup.
+
+Footage stays on the original card and in the backup. Restore skips disk images, `ArchivedClips`, databases and chime files. Copying archived clips without their sync records can upload them again.
+
+### USB cleanup and settings recovery
 
 **USB cleanup normally skips the installed boot sequence.** TeslaUSB presents the camera image to the car first. The deferred cleanup task leaves exported images and read-only mounts alone. It never mounts or remounts an image to delete files. To run cleanup yourself, switch to Edit mode when parked and review **Preview Cleanup**.
 

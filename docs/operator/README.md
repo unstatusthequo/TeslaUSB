@@ -15,6 +15,7 @@ These pages are for people who install and run TeslaUSB Redux. To install a devi
 | Send private alerts to your own receiver | [Private alerts](ALERTS.md) |
 | See whether the web service, archive or indexer has stalled | [Diagnose a stalled service](STALLS.md) |
 | Check the installation, switch modes, upgrade or recover | [Maintenance and recovery](MAINTENANCE.md) |
+| Move settings to a new card | [Replace the card](MAINTENANCE.md#replace-the-card) |
 | Preview an upgrade, roll back, or rehearse on a spare card | [Upgrade and roll back](UPGRADE.md) |
 | Install the earlier port 5000 fork | [Legacy setup](LEGACY_SETUP.md) |
 
