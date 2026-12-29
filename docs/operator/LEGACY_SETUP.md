@@ -8,7 +8,7 @@ This independent community fork builds on Michael Hacker's (`mphacker`) original
 
 ## Before you install
 
-Use a dedicated Raspberry Pi Zero 2 W, a USB data cable, and a microSD card sized for your recordings. The intended OS is Raspberry Pi OS with desktop, 64-bit Debian Trixie. Setup expects systemd, NetworkManager, `/boot/firmware/config.txt`, and a USB controller that supports device mode through `dwc2`.
+Use a dedicated Raspberry Pi Zero 2 W, a USB data cable, and a microSD card sized for your recordings. The intended OS is Raspberry Pi OS Lite, 64-bit Debian Trixie, with no desktop. Setup expects systemd, NetworkManager, `/boot/firmware/config.txt`, and a USB controller that supports device mode through `dwc2`.
 
 This guide is based on code review. We have not verified it on a Pi or in a vehicle, including a Cybertruck. Treat Pi 4, Pi 5, other OS images, and fallback Wi-Fi as experimental.
 
