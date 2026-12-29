@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import config
+from helpers import image_check
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ def _save_json(path, value):
 def get_presentation():
     """Read the latest boot or mode transition report without adding it to history."""
     report = _read_json(PRESENTATION_FILE, None)
-    if (isinstance(report, dict) and report.get('context') in ('boot', 'transition')
+    if (isinstance(report, dict) and report.get('context') in ('boot', 'transition', 'edit')
             and report.get('previous') in ('orderly', 'interrupted', 'unknown')
             and isinstance(report.get('checks'), list)
             and all(isinstance(item, dict) for item in report['checks'])):
@@ -163,7 +164,9 @@ _restore_status()
 
 def get_status():
     with _lock:
-        return dict(_status, presentation=get_presentation())
+        presentation = get_presentation()
+        pending = image_check.load_ledger(config.USB_PARTITIONS)
+        return dict(_status, presentation=presentation, pending=pending)
 
 
 def _check_outcome(report):
@@ -180,7 +183,7 @@ def _check_outcome(report):
     return outcome
 
 
-def latest_result(partition_num, presentation):
+def _latest(partition_num, presentation):
     """Compare manual and automatic checks. Missing evidence cannot establish health."""
     manual = get_last_check(partition_num)
     if presentation is None:
@@ -190,13 +193,24 @@ def latest_result(partition_num, presentation):
 
     partition = f'part{partition_num}'
     check = next((item for item in presentation['checks'] if item.get('partition') == partition), None)
-    stamp = presentation.get('timestamp')
-    if not check or type(stamp) not in (float, int) or not 0 < stamp <= time.time():
+    stamp = check.get('timestamp', presentation.get('timestamp')) if check else None
+    if type(stamp) not in (float, int) or not 0 < stamp <= time.time():
         return 'unknown', None
     age = (time.time() - stamp) / 3600
     if manual and manual['age_hours'] < age:
         return manual['result'], manual['age_hours']
     return check['outcome'], age
+
+
+def latest_result(partition_num, presentation):
+    entry = image_check.load_ledger(config.USB_PARTITIONS).get(f'part{partition_num}')
+    if not entry:
+        return _latest(partition_num, presentation)
+    critical = entry['outcome'] in ('dirty', 'errors')
+    stamp = entry['updated'] if critical else entry['since']
+    now = time.time()
+    age = (now - stamp) / 3600 if stamp is not None and stamp <= now else None
+    return (entry['outcome'] if critical else 'pending'), age
 
 
 def _stop_group(process):

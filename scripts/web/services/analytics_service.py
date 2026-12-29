@@ -183,6 +183,8 @@ def get_storage_health():
         drive = _friendly_name(name)
         if result == 'clean':
             message = 'No recent filesystem check with a valid date.'
+        elif result == 'pending':
+            message = 'Filesystem check pending.'
         elif result == 'never_checked':
             message = 'No filesystem check recorded.'
         else:

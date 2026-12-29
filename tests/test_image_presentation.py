@@ -111,6 +111,10 @@ def test_busy_writer_on_second_image_prevents_bind(present, tmp_path, enabled):
     assert 'bind' not in trace
     assert report(tmp_path)['checks'][1]['outcome'] == 'busy'
     assert 'Refusing concurrent' in output
+    ledger = tmp_path / 'image-checks-pending.json'
+    assert ledger.exists() == enabled
+    if enabled:
+        assert json.loads(ledger.read_text())['pending']['part2']['outcome'] == 'busy'
     unit = (ROOT / 'templates/present_usb_on_boot.service').read_text()
     assert 'RestartPreventExitStatus=75' in unit
 
@@ -124,6 +128,8 @@ def test_only_one_deadline_and_no_reset_after_mount_failure(present, tmp_path):
     assert 'unavailable for local browsing' in output
     result = report(tmp_path)
     assert 1800 <= result['elapsed_ms'] < 3000
+    pending = json.loads((tmp_path / 'image-checks-pending.json').read_text())['pending']
+    assert [entry['outcome'] for entry in pending.values()] == ['timeout'] * 3
     assert [c['outcome'] for c in result['checks']] == ['timeout'] * 3
     trace, output = present('--boot', music=True)
     assert trace == ['start', 'bind']
@@ -569,3 +575,77 @@ esac""")
     trace, message = present("--boot", rc=1)
     assert "Leaving the gadget unchanged" in message
     assert trace == ["--poison", "confirm-poison", "boot retry deactivate rc=1", "confirm-poison"]
+
+
+def test_orderly_reboot_keeps_skip_and_pending_entry(present, tmp_path, monkeypatch):
+    from helpers import image_check
+    from services import storage_health
+
+    path = tmp_path / 'image-checks-pending.json'
+    monkeypatch.setattr(image_check, 'LEDGER', path)
+    entry = dict(since=100, updated=101, reason='interrupted', outcome='timeout',
+                 filesystem='vfat', elapsed_ms=1840)
+    path.write_text(json.dumps(dict(version=1, pending={'part1': entry})))
+    trace, _ = present('--boot', previous='orderly')
+    assert trace == ['bind']
+    assert image_check.load_ledger(['part1']) == {'part1': entry}
+    assert storage_health._image('TeslaCam', 1, report(tmp_path))['level'] == 'warning'
+
+
+def test_ledger_write_failure_never_blocks_bind(present, tmp_path):
+    (tmp_path / 'image-checks-pending.json').mkdir()
+    command(tmp_path / 'python3', f'''
+if [[ "$2" == record ]]; then exec 2>>"$TRACE"; fi
+exec "{sys.executable}" "$@"''')
+    trace, _ = present('--boot', previous='interrupted')
+    assert trace[2] == 'bind'
+    assert trace[3].startswith('WARNING: pending image checks were not saved')
+
+
+def test_settle_with_open_writer_is_busy_not_clean(tmp_path, monkeypatch):
+    from helpers import image_check
+
+    image = tmp_path / 'cam.img'
+    image.write_bytes(bytes(512))
+    monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
+    monkeypatch.setattr(image_check, 'REPORT', tmp_path / 'report.json')
+    monkeypatch.setenv('PATH', str(tmp_path))
+    command(tmp_path / 'losetup', 'exit 0')
+    image_check.LEDGER.write_text('{')
+    with image.open('r+b'):
+        image_check.settle(True, [image])
+    assert image_check.load_ledger(['part1'])['part1']['outcome'] == 'busy'
+
+
+def test_unreadable_ledger_fails_closed_and_heals(present, tmp_path, monkeypatch):
+    from helpers import image_check
+    from services import fsck_service
+
+    path = tmp_path / 'image-checks-pending.json'
+    monkeypatch.setattr(image_check, 'LEDGER', path)
+    path.write_text('broken')
+    for part in (1, 2):
+        assert fsck_service.latest_result(part, None) == ('pending', None)
+    trace, _ = present('--boot', previous='orderly')
+    assert trace == ['bind']
+    saved = json.loads(path.read_text())
+    assert saved['version'] == 1
+    assert set(saved['pending']) == {'part1', 'part2'}
+    assert all(item['reason'] == 'unreadable' for item in saved['pending'].values())
+
+
+def test_lost_boot_report_records_active_drives_with_bounded_kill_grace(present, tmp_path):
+    command(tmp_path / 'timeout', f'''
+if [[ "$*" == *"image_check.py record "* ]]; then
+    echo "record $1 $2 $3" >> "$TRACE"
+    shift 3
+    exec "$@"
+elif [[ "$*" == *"image_check.py boot "* ]]; then
+    exit 124
+fi
+exec "{shutil.which('timeout')}" "$@"''')
+    trace, _ = present('--boot', rc=75)
+    assert trace == ['record -k 1 10']
+    saved = json.loads((tmp_path / 'image-checks-pending.json').read_text())
+    assert set(saved['pending']) == {'part1', 'part2'}
+    assert all(row['outcome'] == 'failed' for row in saved['pending'].values())
