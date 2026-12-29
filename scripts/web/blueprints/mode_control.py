@@ -10,7 +10,8 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 
 from config import GADGET_DIR, TARGET_USER
 from utils import get_base_context
-from services import mode_switch, network_policy
+from helpers.admin_gate import admin_json
+from services import mode_switch, network_policy, shutdown
 from services.mode_service import classify, mode_display, observe
 from services.partition_mount_service import check_operation_in_progress
 from services.ap_service import ap_status, ap_force, get_ap_config, update_ap_config
@@ -273,8 +274,9 @@ def _request_switch(target):
     global _pending, _refused
     with _switch_guard:
         running, before, _ = mode_switch.read()
-        if _pending or running:
+        if _pending or running or shutdown.is_active():
             return False
+        shutdown.state = shutdown.State('idle')
         _pending, _refused = target, None
     threading.Thread(target=_run_switch, args=(target, before),
                      name="mode-switch", daemon=True).start()
@@ -579,6 +581,22 @@ def present_usb():
 def edit_usb():
     """Switch to edit mode with local mounts and Samba."""
     return _switch_response('edit')
+
+
+@mode_control_bp.get("/shutdown")
+def shutdown_status():
+    response = jsonify(shutdown.preview())
+    response.cache_control.no_store = True
+    return response
+
+
+@mode_control_bp.post("/shutdown")
+@admin_json()
+def shutdown_device():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('confirm') is not True:
+        return jsonify(error='Confirmation required.'), 400
+    return shutdown.start()
 
 
 @mode_control_bp.route("/mode_status")
