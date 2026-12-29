@@ -306,6 +306,7 @@ def _save_ledger(pending, images):
         if pending:
             _replace_without_truncating(LEDGER, tmp, pending)
         else:
+            tmp.unlink(missing_ok=True)
             LEDGER.unlink(missing_ok=True)
         directory = os.open(LEDGER.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -316,9 +317,42 @@ def _save_ledger(pending, images):
         print(f'WARNING: pending image checks were not saved: {error}', file=sys.stderr)
 
 
-def record(images):
-    report = json.loads(REPORT.read_text())
-    pending = load_ledger(check['partition'] for check in report['checks'])
+def _valid_report_row(row):
+    if (not isinstance(row, dict) or row.get('partition') not in ('part1', 'part2', 'part3')
+            or not isinstance(row.get('reason'), str) or not isinstance(row.get('filesystem'), str)
+            or type(row.get('elapsed_ms')) is not int or row['elapsed_ms'] < 0):
+        return False
+    if row.get('outcome') == 'clean':
+        return row['filesystem'] in CHECKERS and type(row.get('rc')) is int and row['rc'] == 0
+    return row.get('outcome') in ('skipped', 'timeout', 'busy', 'failed', 'unsupported',
+                                  'errors', 'dirty', 'inconclusive')
+
+
+def _read_report():
+    try:
+        report = json.loads(REPORT.read_text())
+        if (isinstance(report, dict) and report.get('previous') in ('orderly', 'interrupted', 'unknown')
+                and type(report.get('timestamp')) in (int, float)
+                and 0 <= report['timestamp'] < 253402300800
+                and isinstance(report.get('checks'), list)
+                and all(_valid_report_row(row) for row in report['checks'])):
+            return report
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def record(context, enabled, images):
+    parts = [f'part{i}' for i in range(1, len(images) + 1)]
+    pending = load_ledger(parts)
+    report = _read_report()
+    if (not report or report.get('context') != context
+            or [row['partition'] for row in report['checks']] != parts):
+        if context != 'boot' or not enabled:
+            return
+        report = dict(context='boot', previous='unknown', timestamp=time.time(), checks=[
+            dict(partition=part, reason='unknown', outcome='failed', filesystem='unknown', elapsed_ms=0)
+            for part in parts])
     updated = reconcile(pending, report, report['timestamp'])
     if pending or updated:
         _save_ledger(updated, images)
@@ -339,7 +373,7 @@ def settle(enabled, images):
         return
     parts = [f'part{i}' for i in range(1, len(images) + 1)]
     pending = load_ledger(parts)
-    if not pending:
+    if pending.keys().isdisjoint(parts):
         return
     start = time.monotonic()
     deadline = start + SETTLE_BUDGET
@@ -351,6 +385,9 @@ def settle(enabled, images):
         if part not in pending:
             continue
         then = time.monotonic()
+        if then >= deadline:
+            check.update(outcome='timeout', reason='budget exhausted')
+            continue
         check['reason'] = pending[part]['reason']
         try:
             with ExitStack() as stack:
@@ -368,8 +405,20 @@ def settle(enabled, images):
         check['elapsed_ms'] = round((time.monotonic() - then) * 1000)
     report = dict(context='edit', previous='unknown', timestamp=time.time(), checks=checks,
                   elapsed_ms=round((time.monotonic() - start) * 1000))
+    updated = reconcile(pending, report, report['timestamp'])
+    previous = _read_report()
+    rows = {}
+    if previous:
+        for row in previous['checks']:
+            row.setdefault('timestamp', previous['timestamp'])
+            rows[row['partition']] = row
+    for check in checks:
+        part = check['partition']
+        if part in pending or part not in rows:
+            rows[part] = dict(check, timestamp=report['timestamp'])
+    report['checks'] = [rows[key] for key in sorted(rows)]
     _publish(report)
-    _save_ledger(reconcile(pending, report, report['timestamp']), images)
+    _save_ledger(updated, images)
     return report
 
 
@@ -379,7 +428,7 @@ if __name__ == '__main__':
     if action == 'quick':
         print(json.dumps(quick(args[0])))
     elif action == 'record':
-        record(args)
+        record(args[0], args[1] == 'true', args[2:])
     elif action == 'edit':
         settle(args[0] == 'true', args[1:])
     elif action in ('boot', 'transition'):

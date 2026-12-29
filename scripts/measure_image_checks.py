@@ -41,7 +41,8 @@ def parse_args(argv):
 
 
 def first_crossing(rows, startup):
-    return next((row for row in rows if row['seconds'] > image_check.BUDGET - startup), None)
+    return next((row for row in rows if row['outcome'] not in ('clean', 'dirty', 'errors')
+                 or row['seconds'] > image_check.BUDGET - startup), None)
 
 
 def cluster_aligned_clip_size(space, files, fill):
@@ -103,6 +104,9 @@ def measure(image):
                 result['seconds'] = time.monotonic() - start
                 result['rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             os.write(write_fd, json.dumps(result).encode())
+        except subprocess.TimeoutExpired as error:
+            os.write(write_fd, json.dumps(dict(outcome='timeout', seconds=error.timeout,
+                                               rc=None, rss_kib=None)).encode())
         except Exception as error:
             print(f'Measurement failed: {error}', file=sys.stderr, flush=True)
             os._exit(1)
@@ -129,17 +133,31 @@ def main(argv):
     startup = float(subprocess.check_output(
         [sys.executable, '-B', '-c', 'import image_check, time; print(time.monotonic())'],
         cwd=Path(image_check.__file__).parent)) - start
+    run_grid(args, image, mount, startup)
+
+
+def run_grid(args, image, mount, startup):
     rows = []
     for fs, size, files, fill in product(args.fs, args.size_gib, args.files, args.fill):
-        prepare(image, mount, fs, size, files, fill)
-        for cache in ('cold', 'warm'):
-            row = dict(fs=fs, size_gib=size, files=files, fill=fill, cache=cache,
-                       startup_seconds=startup, **measure(image))
-            print(json.dumps(row), flush=True)
-            rows.append(row)
-        image.unlink()
-    print(json.dumps(dict(budget_seconds=image_check.BUDGET - startup,
-                          first_crossing=first_crossing(rows, startup))))
+        try:
+            prepare(image, mount, fs, size, files, fill)
+            for cache in ('cold', 'warm'):
+                start = time.monotonic()
+                try:
+                    sample = measure(image)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                    outcome = 'timeout' if isinstance(error, subprocess.TimeoutExpired) else 'failed'
+                    sample = dict(outcome=outcome, seconds=time.monotonic() - start,
+                                  rc=None, rss_kib=None, error=str(error))
+                row = dict(fs=fs, size_gib=size, files=files, fill=fill, cache=cache,
+                           startup_seconds=startup, **sample)
+                print(json.dumps(row), flush=True)
+                rows.append(row)
+        finally:
+            image.unlink(missing_ok=True)
+    crossings = {fs: first_crossing((row for row in rows if row['fs'] == fs), startup)
+                 for fs in args.fs}
+    print(json.dumps(dict(budget_seconds=image_check.BUDGET - startup, first_crossing=crossings)))
 
 
 if __name__ == '__main__':

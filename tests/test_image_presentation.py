@@ -632,3 +632,20 @@ def test_unreadable_ledger_fails_closed_and_heals(present, tmp_path, monkeypatch
     assert saved['version'] == 1
     assert set(saved['pending']) == {'part1', 'part2'}
     assert all(item['reason'] == 'unreadable' for item in saved['pending'].values())
+
+
+def test_lost_boot_report_records_active_drives_with_bounded_kill_grace(present, tmp_path):
+    command(tmp_path / 'timeout', f'''
+if [[ "$*" == *"image_check.py record "* ]]; then
+    echo "record $1 $2 $3" >> "$TRACE"
+    shift 3
+    exec "$@"
+elif [[ "$*" == *"image_check.py boot "* ]]; then
+    exit 124
+fi
+exec "{shutil.which('timeout')}" "$@"''')
+    trace, _ = present('--boot', rc=75)
+    assert trace == ['record -k 1 10']
+    saved = json.loads((tmp_path / 'image-checks-pending.json').read_text())
+    assert set(saved['pending']) == {'part1', 'part2'}
+    assert all(row['outcome'] == 'failed' for row in saved['pending'].values())

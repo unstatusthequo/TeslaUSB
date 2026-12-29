@@ -359,7 +359,7 @@ def test_check_over_remaining_budget_on_interrupted_boot_stays_pending(client, t
     assert report['elapsed_ms'] < 3000
     light = report['checks'][1]
     assert (light['outcome'], light['reason']) == ('timeout', 'budget exhausted')
-    checker.record(images)
+    checker.record('boot', True, images)
     assert list(json.loads(ledger.read_text())['pending']) == ['part2']
     assert fsck_service.latest_result(2, fsck_service.get_presentation())[0] == 'pending'
 
@@ -370,7 +370,7 @@ def automatic(outcome, context='boot'):
     return dict(context=context, previous='interrupted', checks=[check])
 
 
-def test_newer_clean_overrides_pending_older_does_not(client, monkeypatch, tmp_path):
+def test_manual_clean_never_clears_or_hides_pending(client, monkeypatch, tmp_path):
     from helpers import image_check
 
     monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
@@ -383,8 +383,10 @@ def test_newer_clean_overrides_pending_older_does_not(client, monkeypatch, tmp_p
     assert client.get('/fsck/api/status').json['pending'] == entry
     assert any('Filesystem check pending.' in a for a in analytics_service.get_storage_health()['alerts'])
     manual_results('clean', 1)
-    assert fsck_service.latest_result(1, None)[0] == 'clean'
-    assert client.get('/fsck/api/status').json['pending'] == {}
+    assert fsck_service.latest_result(1, None)[0] == 'pending'
+    assert client.get('/fsck/api/status').json['pending'] == entry
+    assert image_check.load_ledger(['part1']) == entry
+    assert any('Filesystem check pending.' in a for a in analytics_service.get_storage_health()['alerts'])
 
 
 def test_transition_timeout_creates_no_entry_but_clean_clears_one():
@@ -480,3 +482,156 @@ def test_settle_rechecks_lease_and_respects_disabled(client, monkeypatch, tmp_pa
     assert not image_check.LEDGER.exists()
     assert fsck_service.latest_result(1, fsck_service.get_presentation())[0] == 'clean'
     assert image_check.settle(True, images) is None
+
+
+@pytest.fixture
+def automatic_checks(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from helpers import image_check
+
+    monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
+    monkeypatch.setattr(image_check, 'REPORT', fsck_service.PRESENTATION_FILE)
+    monkeypatch.setattr(image_check, 'fcntl', SimpleNamespace(F_GETLEASE=1, F_RDLCK=2, fcntl=lambda *_: 2))
+    monkeypatch.setattr(image_check, '_try_reserve_idle_image', lambda *_: True)
+    images = [config.IMG_CAM_PATH, config.IMG_LIGHTSHOW_PATH]
+    for path in images:
+        Path(path).write_bytes(bytes(512))
+    return image_check, images
+
+
+def test_undated_manual_clean_cannot_mask_pending_or_break_status(automatic_checks, client, monkeypatch):
+    checker, images = automatic_checks
+    entry = checker.reconcile({}, automatic('timeout'), 1)
+    checker._save_ledger(entry, images)
+    monkeypatch.setattr(fsck_service, 'get_last_check', lambda _: dict(result='clean', age_hours=None))
+    checker._publish(dict(automatic('timeout'), timestamp=time.time()))
+    assert client.get('/fsck/api/status').json['pending'] == entry
+    assert fsck_service.latest_result(1, fsck_service.get_presentation())[0] == 'pending'
+
+
+@pytest.mark.parametrize('contents', [None, '{', 'null', 'incomplete', 'transition'])
+def test_missing_or_invalid_boot_report_owes_each_enabled_drive(automatic_checks, contents):
+    checker, images = automatic_checks
+    if contents in ('transition', 'incomplete'):
+        report = dict(automatic('clean', 'transition'), timestamp=time.time())
+        report['checks'][0]['rc'] = 0
+        report['checks'].append(dict(report['checks'][0], partition='part2'))
+        if contents == 'incomplete':
+            report['context'] = 'boot'
+            del report['checks'][1]['rc']
+        checker._publish(report)
+    elif contents is not None:
+        checker.REPORT.write_text(contents)
+    checker.record('boot', False, images)
+    checker.record('transition', True, images)
+    assert not checker.LEDGER.exists()
+    checker.record('boot', True, images)
+    pending = checker.load_ledger([])
+    assert set(pending) == {'part1', 'part2'}
+    assert all((e['reason'], e['outcome']) == ('unknown', 'failed') for e in pending.values())
+
+
+@pytest.mark.parametrize('outcome, expected, hours', [
+    ('timeout', 'pending', 4), ('dirty', 'dirty', 1), ('errors', 'errors', 1)])
+def test_pending_age_tracks_origin_and_errors_track_attempt(automatic_checks, outcome, expected, hours):
+    checker, images = automatic_checks
+    for offset in (1, -1):
+        now = time.time()
+        pending = checker.reconcile({}, automatic('timeout'), now - offset * 4 * 3600)
+        checker._save_ledger(checker.reconcile(pending, automatic(outcome), now - offset * 3600), images)
+        result, age = fsck_service.latest_result(1, None)
+        assert result == expected
+        assert age == (pytest.approx(hours, abs=0.01) if offset == 1 else None)
+
+
+def test_disabled_music_stays_pending_without_replacing_report(automatic_checks, client):
+    checker, images = automatic_checks
+    entry = checker.reconcile({}, automatic('timeout'), 1)['part1']
+    checker._save_ledger({'part3': entry}, images)
+    checker.REPORT.write_text('{}')
+    assert checker.settle(True, images) is None
+    assert checker.REPORT.read_text() == '{}'
+    assert client.get('/fsck/api/status').json['pending'] == {'part3': entry}
+
+
+def test_settle_does_not_open_next_image_after_deadline(automatic_checks, monkeypatch):
+    from types import SimpleNamespace
+
+    checker, images = automatic_checks
+    checker.record('boot', True, images)
+    clock = [0]
+    monkeypatch.setattr(checker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    original = checker._open_image
+
+    def opened(path, stack):
+        assert path != images[1]
+        return original(path, stack)
+
+    def inspect(*args, **kwargs):
+        clock[0] += 90
+        return dict(outcome='clean', filesystem='vfat', rc=0)
+
+    monkeypatch.setattr(checker, '_open_image', opened)
+    monkeypatch.setattr(checker, 'inspect_fd', inspect)
+    row = checker.settle(True, images)['checks'][1]
+    assert (row['outcome'], row['reason']) == ('timeout', 'budget exhausted')
+    assert checker.load_ledger([])['part2']['outcome'] == 'timeout'
+
+
+def test_mid_check_timeout_settles_without_refreshing_other_clean_drive(
+        automatic_checks, monkeypatch, client):
+    import subprocess
+    from types import SimpleNamespace
+    from services import storage_health
+
+    checker, images = automatic_checks
+    elapsed = 0
+    now = time.time()
+    monkeypatch.delenv('TESLAUSB_CHECK_START', raising=False)
+    monkeypatch.setattr(checker, 'previous_session', lambda _: ('interrupted', 'validated'))
+    monkeypatch.setattr(checker, 'time', SimpleNamespace(monotonic=lambda: elapsed, time=lambda: now))
+    attempts = []
+
+    def run(command, deadline, **kwargs):
+        nonlocal elapsed
+        if command[0] == 'blkid':
+            return SimpleNamespace(returncode=0, stdout=b'vfat')
+        attempts.append(deadline - elapsed)
+        if len(attempts) == 2:
+            elapsed = deadline
+            raise subprocess.TimeoutExpired(command, attempts[-1])
+        elapsed += 1.5
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(checker, '_run', run)
+    now -= 7200
+    checker._publish(checker.presentation('boot', True, images))
+    checker.record('boot', True, images)
+    status = client.get('/fsck/api/status').json
+    assert attempts == [2, 0.5]
+    assert status['pending']['part2']['outcome'] == 'timeout'
+    assert storage_health._image('LightShow', 2, status['presentation'])['level'] == 'warning'
+    stale = checker.LEDGER.with_suffix('.tmp')
+    stale.write_text('interrupted write')
+    now += 7200
+    checker.settle(True, images)
+    assert attempts == [2, 0.5, 90]
+    assert not checker.LEDGER.exists() and not stale.exists()
+    status = client.get('/fsck/api/status').json
+    assert status['pending'] == {}
+    report = status['presentation']
+    assert fsck_service.latest_result(1, report) == ('clean', pytest.approx(2, abs=0.01))
+    assert fsck_service.latest_result(2, report) == ('clean', pytest.approx(0, abs=0.01))
+
+
+def test_copied_clean_music_row_cannot_clear_unattempted_debt(automatic_checks, monkeypatch):
+    checker, images = automatic_checks
+    entry = checker.reconcile({}, automatic('timeout'), 1)['part1']
+    checker._save_ledger({'part1': entry, 'part3': entry}, images)
+    report = dict(automatic('clean'), timestamp=100)
+    report['checks'][0].update(partition='part3', rc=0, timestamp=50)
+    checker._publish(report)
+    monkeypatch.setattr(checker, 'inspect_fd', lambda *a, **kw: dict(outcome='clean', filesystem='vfat', rc=0))
+    merged = checker.settle(True, images)
+    assert merged['checks'][-1] == report['checks'][0]
+    assert checker.load_ledger([]) == {'part3': entry}

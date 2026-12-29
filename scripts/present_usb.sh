@@ -392,7 +392,8 @@ if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
 fi
 
 record_image_checks() {
-  timeout 10 python3 "$SCRIPT_DIR/web/helpers/image_check.py" record "$IMG_CAM" "$IMG_LIGHTSHOW" "$IMG_MUSIC" ||
+  timeout -k 1 10 python3 "$SCRIPT_DIR/web/helpers/image_check.py" record \
+    "$context" "$BOOT_FSCK_ENABLED" "${images[@]}" ||
     echo "WARNING: pending image checks were not saved" >&2
 }
 
