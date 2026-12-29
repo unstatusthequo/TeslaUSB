@@ -7,7 +7,7 @@ import time
 import logging
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify
 
-from config import GADGET_DIR
+from config import GADGET_DIR, TARGET_USER
 from utils import get_base_context
 from services import mode_switch, network_policy
 from services.mode_service import classify, mode_display, observe
@@ -884,13 +884,15 @@ def save_network_settings():
     if not password:
         flash("Samba password cannot be empty.", "danger")
         return redirect(url_for('mode_control.index'))
+    if any(ord(c) < 32 or ord(c) == 127 for c in password):
+        flash("Samba password cannot contain line breaks or control characters.", "danger")
+        return redirect(url_for('mode_control.index'))
 
     try:
         update_config_yaml({'network.samba_password': password})
-        # Update Samba user password live
         result = subprocess.run(
-            ["sudo", "-n", "bash", "-c",
-             f"echo -e '{password}\\n{password}' | smbpasswd -s -a pi"],
+            ["sudo", "-n", "smbpasswd", "-s", "-a", TARGET_USER],
+            input=f"{password}\n{password}\n",
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
