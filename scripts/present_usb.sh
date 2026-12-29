@@ -315,7 +315,7 @@ mode_record_step teardown
 if [ "$BOOT_MODE" -eq 0 ] || [ -d "$CONFIGFS_GADGET" ]; then
   # A gadget can also appear after the initial boot check.
   deactivate_usb_stability || exit 1
-  # Stop conflicting rpi-usb-gadget service if running (Pi OS Bookworm+ default)
+  # Stop conflicting rpi-usb-gadget service if running (Raspberry Pi OS default)
   # This service claims the UDC for a USB Ethernet gadget, blocking our mass-storage gadget
   for svc in rpi-usb-gadget.service usb-gadget.service; do
     if systemctl is-active --quiet "$svc" 2>/dev/null; then

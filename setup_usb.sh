@@ -987,7 +987,7 @@ fi
 # The wifi.powersave=2 setting above is the key to aggressive roaming.
 
 # ===== Detect and disable conflicting USB gadget services =====
-# Raspberry Pi OS Bookworm+ ships with rpi-usb-gadget enabled by default on
+# Raspberry Pi OS ships with rpi-usb-gadget enabled by default on
 # OTG-capable boards (e.g. Pi Zero 2 W). It configures a USB Ethernet gadget
 # that claims the UDC, preventing TeslaUSB's mass-storage gadget from binding.
 # We also check for usb-gadget.service (alternative naming on some images).
@@ -1014,7 +1014,7 @@ for svc in rpi-usb-gadget.service usb-gadget.service; do
 done
 
 # ===== Disable cloud-init (issue #74 boot speed) =====
-# cloud-init delays boot by ~6s on Pi OS Bookworm and is unnecessary for a
+# cloud-init delays boot by ~6s on Raspberry Pi OS and is unnecessary for a
 # Pi USB gadget appliance — we don't need cloud metadata, datasource probing,
 # or per-instance config. Drop the disabled flag (recognized by every cloud-init
 # version) and mask the units as defense in depth.

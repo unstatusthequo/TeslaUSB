@@ -63,8 +63,8 @@ def check_space(directory, config):
 
 def preflight():
     release = platform.freedesktop_os_release()
-    if release.get("ID") not in ("debian", "raspbian") or release.get("VERSION_ID") not in ("12", "13"):
-        sys.exit("Use Raspberry Pi OS or Debian Bookworm (12) or Trixie (13).")
+    if release.get("ID") not in ("debian", "raspbian") or release.get("VERSION_ID") != "13":
+        sys.exit("Use Raspberry Pi OS Trixie (Debian 13). Setup supports only the current release.")
     try:
         account = pwd.getpwnam(os.environ.get("SUDO_USER", ""))
     except KeyError:
