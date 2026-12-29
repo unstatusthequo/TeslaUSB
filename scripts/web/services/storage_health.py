@@ -175,6 +175,11 @@ def _previous():
 
 def _image(title, part, presentation):
     outcome, hours = _read_or_none(fsck_service.latest_result, part, presentation) or ('unknown', None)
+    if outcome == 'pending':
+        return _finding(f'{title} filesystem', 'warning',
+                        'The check owed after an interrupted session has not finished.',
+                        'While parked, switch to Network Sharing to finish it. '
+                        'If it stays pending, verify the image offline.')
     if outcome not in (*fsck_service.OUTCOMES, 'skipped', 'never_checked'):
         outcome = 'unknown'
     age = _age(hours * 3600) if _number(hours) else 'age unknown'

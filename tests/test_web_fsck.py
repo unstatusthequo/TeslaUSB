@@ -362,3 +362,121 @@ def test_check_over_remaining_budget_on_interrupted_boot_stays_pending(client, t
     checker.record(images)
     assert list(json.loads(ledger.read_text())['pending']) == ['part2']
     assert fsck_service.latest_result(2, fsck_service.get_presentation())[0] == 'pending'
+
+
+def automatic(outcome, context='boot'):
+    check = dict(partition='part1', reason='interrupted', outcome=outcome,
+                 filesystem='vfat', elapsed_ms=1840)
+    return dict(context=context, previous='interrupted', checks=[check])
+
+
+def test_newer_clean_overrides_pending_older_does_not(client, monkeypatch, tmp_path):
+    from helpers import image_check
+
+    monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
+    updated = time.time() - 7200
+    entry = image_check.reconcile({}, automatic('timeout'), updated)
+    image_check._save_ledger(entry, [])
+    manual_results('clean', 3)
+    result, age = fsck_service.latest_result(1, None)
+    assert result == 'pending' and age == pytest.approx(2, abs=0.01)
+    assert client.get('/fsck/api/status').json['pending'] == entry
+    assert any('Filesystem check pending.' in a for a in analytics_service.get_storage_health()['alerts'])
+    manual_results('clean', 1)
+    assert fsck_service.latest_result(1, None)[0] == 'clean'
+    assert client.get('/fsck/api/status').json['pending'] == {}
+
+
+def test_transition_timeout_creates_no_entry_but_clean_clears_one():
+    from helpers.image_check import reconcile
+
+    assert reconcile({}, automatic('timeout', 'transition'), 1) == {}
+    owed = reconcile({}, automatic('busy'), 2)
+    assert reconcile(owed, automatic('clean', 'transition'), 3) == {}
+
+
+@pytest.mark.parametrize('outcome', ['timeout', 'failed', 'unsupported', 'errors', 'dirty',
+                                     'busy', 'inconclusive', 'skipped'])
+def test_reconcile_is_idempotent(outcome):
+    from helpers.image_check import reconcile
+
+    owed = reconcile({}, automatic('timeout'), 1)
+    attempt = automatic(outcome, 'edit')
+    updated = reconcile(owed, attempt, 2)
+    assert reconcile(updated, attempt, 2) == updated
+    assert owed['part1']['updated'] == updated['part1']['since'] == 1
+    assert updated['part1']['updated'] == (1 if outcome == 'skipped' else 2)
+    assert updated['part1']['outcome'] not in ('clean', 'skipped')
+
+
+@pytest.mark.parametrize('malformed', ['{', ' ' * 4097, '{"version":2,"pending":{}}',
+                                       '{"version":1,"pending":{"part4":{}}}',
+                                       '{"version":1,"pending":{"part1":{"outcome":"clean"}}}'])
+def test_bad_ledger_cannot_be_overridden_by_history(client, tmp_path, monkeypatch, malformed):
+    from helpers import image_check
+
+    monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
+    image_check.LEDGER.write_text(malformed)
+    manual_results('clean')
+    assert fsck_service.latest_result(1, None) == ('pending', None)
+    assert set(client.get('/fsck/api/status').json['pending']) == set(config.USB_PARTITIONS)
+
+
+@pytest.mark.parametrize('fault', ['alias', 'tmp-alias', 'replace', 'fsync'])
+def test_failed_save_preserves_images_and_existing_debt(tmp_path, monkeypatch, fault, capsys):
+    import os
+    from helpers import image_check
+
+    path = tmp_path / 'ledger.json'
+    monkeypatch.setattr(image_check, 'LEDGER', path)
+    entry = image_check.reconcile({}, automatic('timeout'), 1)
+    image_check._save_ledger(entry, [])
+    assert path.stat().st_mode & 0o777 == 0o644
+    image = tmp_path / 'cam.img'
+    if fault == 'alias':
+        os.link(path, image)
+    elif fault == 'tmp-alias':
+        image.write_bytes(b'original')
+        os.link(image, path.with_suffix('.tmp'))
+    else:
+        def fail(*args):
+            raise OSError('out of space')
+        monkeypatch.setattr(os, fault, fail)
+        image.write_bytes(b'original')
+    before = image.read_bytes()
+    image_check._save_ledger(image_check.reconcile(entry, automatic('errors'), 2), [image])
+    assert 'WARNING: pending image checks were not saved' in capsys.readouterr().err
+    assert image.read_bytes() == before
+    assert image_check.load_ledger(['part1']) == entry
+
+
+def test_settle_rechecks_lease_and_respects_disabled(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from helpers import image_check
+
+    monkeypatch.setattr(image_check, 'LEDGER', tmp_path / 'ledger.json')
+    monkeypatch.setattr(image_check, 'REPORT', fsck_service.PRESENTATION_FILE)
+    images = [config.IMG_CAM_PATH, config.IMG_LIGHTSHOW_PATH]
+    entry = image_check.reconcile({}, automatic('timeout'), 1)
+    image_check._save_ledger(entry, images)
+    assert image_check.settle(False, images) is None
+    assert image_check.load_ledger(['part1']) == entry
+    monkeypatch.setattr(image_check, '_try_reserve_idle_image', lambda *_: True)
+    monkeypatch.setattr(image_check, 'fcntl', SimpleNamespace(F_GETLEASE=1, F_RDLCK=2, fcntl=lambda *_: 0))
+
+    def inspect(fd, deadline, *, memory_limit):
+        assert 89 < deadline - time.monotonic() <= 90
+        assert memory_limit == image_check.CHECKER_MEMORY
+        return dict(outcome='clean', filesystem='vfat', rc=0)
+
+    monkeypatch.setattr(image_check, 'inspect_fd', inspect)
+    image_check.settle(True, images)
+    status = client.get('/fsck/api/status').json
+    assert status['pending']['part1']['outcome'] == 'busy'
+    assert status['presentation']['context'] == 'edit'
+    assert status['presentation']['checks'][1]['reason'] == 'not pending'
+    monkeypatch.setattr(image_check.fcntl, 'fcntl', lambda *_: 2)
+    image_check.settle(True, images)
+    assert not image_check.LEDGER.exists()
+    assert fsck_service.latest_result(1, fsck_service.get_presentation())[0] == 'clean'
+    assert image_check.settle(True, images) is None

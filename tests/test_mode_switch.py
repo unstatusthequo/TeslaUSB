@@ -28,7 +28,7 @@ linux = pytest.mark.skipif(
 
 PRESENT_STEPS = ['lock', 'stop_samba', 'unmount', 'detach', 'teardown',
                  'image_check', 'bind', 'mount_ro', 'done']
-EDIT_STEPS = ['lock', 'unbind', 'unmount', 'detach', 'mount_rw', 'start_samba', 'done']
+EDIT_STEPS = ['lock', 'unbind', 'unmount', 'detach', 'image_check', 'mount_rw', 'start_samba', 'done']
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +75,9 @@ def _edit_switch(tmp_path):
     helpers = scripts / 'web/helpers'
     helpers.mkdir(parents=True, exist_ok=True)
     (helpers / 'safe_mode.py').write_text('')
+    helper = ROOT / 'scripts/web/helpers/image_check.py'
+    (helpers / helper.name).write_text(
+        helper.read_text().replace('/run/teslausb-', f'{tmp_path}/teslausb-'))
     shutil.copy(ROOT / 'scripts/config.sh', scripts)
     script = (ROOT / 'scripts/edit_usb.sh').read_text()
     for real in ('/sys/kernel/config', '/sys/class/udc', '/mnt/gadget'):
@@ -842,3 +845,48 @@ def test_web_switch_answers_while_slow_and_verifies_the_result(
     state = client.get('/settings/mode_status').json
     assert state['switch']['outcome'] == 'succeeded'
     assert (state['verified_mode'], state['disagreements']) == (target, [])
+
+
+def seed_pending(tmp_path):
+    ledger = tmp_path / 'image-checks-pending.json'
+    entry = dict(since=100, updated=101, reason='interrupted', outcome='timeout',
+                 filesystem='vfat', elapsed_ms=1840)
+    ledger.write_text(json.dumps(dict(version=1, pending={'part1': entry})))
+    return ledger
+
+
+@linux
+@pytest.mark.parametrize('owed', [True, False])
+def test_network_sharing_finishes_pending_check_before_write_mount(edit_switch, tmp_path, owed):
+    if owed:
+        ledger = seed_pending(tmp_path)
+    edit_switch.fake('fsck.vfat', 'echo check >> "$MOUNTS.checked"; cat "$MOUNTS" >> "$MOUNTS.checked"')
+    edit_switch.run()
+    assert latest()['outcome'] == 'succeeded'
+    checked = tmp_path / 'mounts.checked'
+    if not owed:
+        assert not checked.exists()
+        return
+    assert checked.read_text() == 'check\n'
+    assert not ledger.exists()
+    report = json.loads((tmp_path / 'teslausb-image-checks.json').read_text())
+    assert report['context'] == 'edit'
+    assert [check['outcome'] for check in report['checks']] == ['clean', 'skipped']
+
+
+@linux
+def test_failed_network_sharing_check_keeps_entry_and_switches(edit_switch, tmp_path, monkeypatch):
+    from helpers import image_check
+    from services import fsck_service, storage_health
+
+    ledger = seed_pending(tmp_path)
+    monkeypatch.setattr(image_check, 'LEDGER', ledger)
+    monkeypatch.setattr(fsck_service, 'PRESENTATION_FILE', tmp_path / 'teslausb-image-checks.json')
+    edit_switch.fake('fsck.vfat', 'exit 4')
+    edit_switch.run()
+    assert latest()['outcome'] == 'succeeded'
+    entry = image_check.load_ledger(['part1'])['part1']
+    assert (entry['outcome'], entry['since']) == ('errors', 100)
+    report = fsck_service.get_presentation()
+    assert report['context'] == 'edit'
+    assert storage_health._image('TeslaCam', 1, report)['level'] == 'critical'

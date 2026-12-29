@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import config
+from helpers import image_check
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ def _save_json(path, value):
 def get_presentation():
     """Read the latest boot or mode transition report without adding it to history."""
     report = _read_json(PRESENTATION_FILE, None)
-    if (isinstance(report, dict) and report.get('context') in ('boot', 'transition')
+    if (isinstance(report, dict) and report.get('context') in ('boot', 'transition', 'edit')
             and report.get('previous') in ('orderly', 'interrupted', 'unknown')
             and isinstance(report.get('checks'), list)
             and all(isinstance(item, dict) for item in report['checks'])):
@@ -163,7 +164,12 @@ _restore_status()
 
 def get_status():
     with _lock:
-        return dict(_status, presentation=get_presentation())
+        presentation = get_presentation()
+        pending = image_check.load_ledger(config.USB_PARTITIONS)
+        for part in list(pending):
+            if _superseded(pending[part], _latest(int(part[-1]), presentation)):
+                del pending[part]
+        return dict(_status, presentation=presentation, pending=pending)
 
 
 def _check_outcome(report):
@@ -180,23 +186,37 @@ def _check_outcome(report):
     return outcome
 
 
-def latest_result(partition_num, presentation):
-    """Compare manual and automatic checks. Missing evidence cannot establish health."""
+def _latest(partition_num, presentation):
     manual = get_last_check(partition_num)
-    if presentation is None:
-        if not manual:
-            return 'never_checked', None
-        return manual['result'], manual['age_hours']
+    if presentation is not None:
+        part = f'part{partition_num}'
+        check = next((item for item in presentation['checks'] if item.get('partition') == part), None)
+        stamp = presentation.get('timestamp')
+        if not check or type(stamp) not in (float, int) or not 0 < stamp <= time.time():
+            return 'unknown', None, None
+        age = (time.time() - stamp) / 3600
+        if not manual or manual['age_hours'] >= age:
+            return check['outcome'], age, stamp
+    if manual:
+        return manual['result'], manual['age_hours'], datetime.fromisoformat(manual['timestamp']).timestamp()
+    return 'never_checked', None, None
 
-    partition = f'part{partition_num}'
-    check = next((item for item in presentation['checks'] if item.get('partition') == partition), None)
-    stamp = presentation.get('timestamp')
-    if not check or type(stamp) not in (float, int) or not 0 < stamp <= time.time():
-        return 'unknown', None
-    age = (time.time() - stamp) / 3600
-    if manual and manual['age_hours'] < age:
-        return manual['result'], manual['age_hours']
-    return check['outcome'], age
+
+def _superseded(entry, latest):
+    outcome, age, stamp = latest
+    return (outcome == 'clean' and age >= 0 and entry['updated'] is not None
+            and stamp > entry['updated'])
+
+
+def latest_result(partition_num, presentation):
+    latest = _latest(partition_num, presentation)
+    entry = image_check.load_ledger(config.USB_PARTITIONS).get(f'part{partition_num}')
+    if not entry or _superseded(entry, latest):
+        return latest[:2]
+    since = entry['since']
+    age = (time.time() - since) / 3600 if since is not None else None
+    outcome = entry['outcome']
+    return (outcome if outcome in ('dirty', 'errors') else 'pending'), age
 
 
 def _stop_group(process):

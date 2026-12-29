@@ -351,6 +351,12 @@ if ! wait_until images_released 5 "loop release"; then
 fi
 log_timing "Loop devices cleaned up"
 
+mode_record_step image_check
+timeout -k 1 95 python3 "$SCRIPT_DIR/web/helpers/image_check.py" edit \
+    "$BOOT_FSCK_ENABLED" "${LOOP_IMAGES[@]}" ||
+  echo "WARNING: pending image checks did not finish" >&2
+log_timing "Pending image checks attempted"
+
 # Prepare mount points
 mode_record_step mount_rw
 echo "Preparing mount points..."

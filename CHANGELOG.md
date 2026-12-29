@@ -79,6 +79,7 @@ See [hardware test status](docs/contributor/CHANGE_EVIDENCE.md#hardware-test-sta
 
 ### Check recording and device health
 
+- [#126](https://github.com/unstatusthequo/TeslaUSB/issues/126) keeps unfinished [image checks](docs/operator/MAINTENANCE.md#check-the-recording-images) visible in Settings and Storage Health after a power loss. While parked, switch to Network Sharing to retry them before the drives open for writing.
 - [#113](https://github.com/unstatusthequo/TeslaUSB/issues/113) adds [First recording check](readme.md#check-your-first-recording) in Settings. It checks USB, the latest complete set of camera clips, playback, local copies and optional cloud verification without changing USB mode.
 - [#8](https://github.com/unstatusthequo/TeslaUSB/issues/8) adds [Recording Status](docs/operator/RECORDING_AND_STORAGE.md#check-the-cameras). It shows the last closed clip for each expected camera, the observation age and recent gaps. It reads the existing recording view without changing USB mode, mounts or the watchdog.
 - [#111](https://github.com/unstatusthequo/TeslaUSB/issues/111) lets you confirm your cameras once in Settings, without editing YAML. Recording Status and new incident requests use that list. Until you confirm, older camera settings apply, and disagreements are shown without dropping a camera. Earlier incident records do not change.

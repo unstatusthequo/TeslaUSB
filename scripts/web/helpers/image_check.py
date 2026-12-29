@@ -11,6 +11,8 @@ import threading
 import time
 
 REPORT = Path('/run/teslausb-image-checks.json')
+LEDGER = Path(__file__).absolute().parents[3] / 'image-checks-pending.json'
+SETTLE_BUDGET = 90
 SESSION = Path(__file__).with_name('session.py')
 CHECKERS = {'vfat': 'fsck.vfat', 'exfat': 'fsck.exfat'}
 BUDGET = 2.0
@@ -224,21 +226,166 @@ def presentation(context, enabled, images):
                 elapsed_ms=round((time.monotonic() - start) * 1000))
 
 
+def _valid_entry(entry):
+    if not isinstance(entry, dict) or set(entry) != {
+        'since', 'updated', 'reason', 'outcome', 'filesystem', 'elapsed_ms'
+    }:
+        return False
+    for key in ('since', 'updated'):
+        value = entry[key]
+        if value is None and entry['reason'] == 'unreadable':
+            continue
+        if type(value) not in (int, float) or not 0 <= value < 253402300800:
+            return False
+    return (entry['reason'] in ('interrupted', 'unknown', 'unreadable')
+            and entry['outcome'] in ('timeout', 'busy', 'failed', 'unsupported', 'errors', 'dirty')
+            and entry['filesystem'] in (*CHECKERS, 'unknown')
+            and type(entry['elapsed_ms']) is int and entry['elapsed_ms'] >= 0)
+
+
+def load_ledger(partitions):
+    try:
+        with ExitStack() as stack:
+            fd = _open_image(LEDGER, stack)
+            data = os.read(fd, 4097)
+        if len(data) <= 4096:
+            doc = json.loads(data.decode('utf-8'))
+            if (isinstance(doc, dict) and set(doc) == {'version', 'pending'}
+                    and type(doc['version']) is int and doc['version'] == 1
+                    and isinstance(doc['pending'], dict)
+                    and all(key in ('part1', 'part2', 'part3') and _valid_entry(entry)
+                            for key, entry in doc['pending'].items())):
+                return doc['pending']
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {key: dict(since=None, updated=None, reason='unreadable', outcome='failed',
+                      filesystem='unknown', elapsed_ms=0) for key in partitions}
+
+
+def reconcile(ledger, report, now):
+    pending = ledger.copy()
+    for check in report['checks']:
+        part, outcome = check['partition'], check['outcome']
+        if outcome == 'clean':
+            pending.pop(part, None)
+        elif outcome != 'skipped':
+            if part not in pending:
+                if (report['context'] != 'boot' or report['previous'] == 'orderly'
+                        or check['reason'] == 'disabled'):
+                    continue
+                pending[part] = dict(since=now, reason=report['previous'])
+            pending[part] = dict(pending[part], updated=now,
+                                 outcome='failed' if outcome == 'inconclusive' else outcome,
+                                 filesystem=check['filesystem'], elapsed_ms=check['elapsed_ms'])
+    return pending
+
+
+def _replace_without_truncating(path, tmp, pending):
+    tmp.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(tmp, flags, 0o644), 'w') as stream:
+        os.fchmod(stream.fileno(), 0o644)
+        json.dump(dict(version=1, pending=pending), stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+
+
+def _save_ledger(pending, images):
+    tmp = LEDGER.with_suffix('.tmp')
+    try:
+        for path in (LEDGER, tmp):
+            for image in images:
+                try:
+                    if path.samefile(image):
+                        raise OSError('Ledger aliases an image')
+                except FileNotFoundError:
+                    continue
+        if pending:
+            _replace_without_truncating(LEDGER, tmp, pending)
+        else:
+            LEDGER.unlink(missing_ok=True)
+        directory = os.open(LEDGER.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as error:
+        print(f'WARNING: pending image checks were not saved: {error}', file=sys.stderr)
+
+
+def record(images):
+    report = json.loads(REPORT.read_text())
+    pending = load_ledger(check['partition'] for check in report['checks'])
+    updated = reconcile(pending, report, report['timestamp'])
+    if pending or updated:
+        _save_ledger(updated, images)
+
+
+def _publish(report):
+    print('Image validation:', json.dumps(report), flush=True)
+    try:
+        tmp = REPORT.with_suffix('.tmp')
+        tmp.write_text(json.dumps(report))
+        os.replace(tmp, REPORT)
+    except OSError as error:
+        print(f'Could not save image validation report: {error}', file=sys.stderr)
+
+
+def settle(enabled, images):
+    if not enabled:
+        return
+    parts = [f'part{i}' for i in range(1, len(images) + 1)]
+    pending = load_ledger(parts)
+    if not pending:
+        return
+    start = time.monotonic()
+    deadline = start + SETTLE_BUDGET
+    checks = []
+    for part, image in zip(parts, images):
+        check = dict(partition=part, reason='not pending', outcome='skipped',
+                     filesystem='unknown', rc=None, elapsed_ms=0)
+        checks.append(check)
+        if part not in pending:
+            continue
+        then = time.monotonic()
+        check['reason'] = pending[part]['reason']
+        try:
+            with ExitStack() as stack:
+                fd = _open_image(image, stack)
+                if not _try_reserve_idle_image(fd, deadline):
+                    check['outcome'] = 'busy'
+                else:
+                    check.update(inspect_fd(fd, deadline, memory_limit=CHECKER_MEMORY))
+                    if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+                        check['outcome'] = 'busy'
+        except subprocess.TimeoutExpired:
+            check['outcome'] = 'timeout'
+        except (OSError, ValueError):
+            check['outcome'] = 'failed'
+        check['elapsed_ms'] = round((time.monotonic() - then) * 1000)
+    report = dict(context='edit', previous='unknown', timestamp=time.time(), checks=checks,
+                  elapsed_ms=round((time.monotonic() - start) * 1000))
+    _publish(report)
+    _save_ledger(reconcile(pending, report, report['timestamp']), images)
+    return report
+
+
 if __name__ == '__main__':
     signal.signal(signal.SIGIO, signal.SIG_IGN)
     action, *args = sys.argv[1:]
     if action == 'quick':
         print(json.dumps(quick(args[0])))
+    elif action == 'record':
+        record(args)
+    elif action == 'edit':
+        settle(args[0] == 'true', args[1:])
     elif action in ('boot', 'transition'):
         report = presentation(action, args[0] == 'true', args[1:])
-        print('Image validation:', json.dumps(report), flush=True)
-        try:
-            tmp = REPORT.with_suffix('.tmp')
-            tmp.write_text(json.dumps(report))
-            os.replace(tmp, REPORT)
-        except OSError as error:
-            print(f'Could not save image validation report: {error}', file=sys.stderr)
+        _publish(report)
         if not report['safe_to_bind']:
             sys.exit(75)
     else:
-        sys.exit('Expected boot, transition or quick')
+        sys.exit('Expected boot, transition, record, edit or quick')

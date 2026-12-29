@@ -1525,18 +1525,23 @@ function showFsckStatus(message, type) {
     box.querySelector('button').hidden = type !== 'info';
 }
 
-function showPresentation(report) {
+function showPresentation(report, pending = {}) {
     const box = document.getElementById('fsck-presentation');
-    if (!report || !report.checks.length) {
-        box.textContent = 'No automatic checks reported this boot.';
-        return;
+    box.textContent = 'No automatic checks reported this boot.';
+    if (report?.checks.length) {
+        const context = report.context === 'boot'
+            ? `Boot (previous session ${report.previous})`
+            : report.context === 'edit' ? 'Network Sharing check' : 'USB mode transition';
+        box.textContent = report.timestamp ? `${context} · ${new Date(report.timestamp * 1000).toLocaleString()}` : context;
     }
-    const context = report.context === 'boot'
-        ? `Boot (previous session ${report.previous})`
-        : 'USB mode transition';
-    box.textContent = report.timestamp ? `${context} · ${new Date(report.timestamp * 1000).toLocaleString()}` : context;
     const list = document.createElement('ul');
-    for (const check of report.checks) {
+    for (const [part, entry] of Object.entries(pending)) {
+        const item = document.createElement('li');
+        const since = entry.since == null ? 'unknown' : new Date(entry.since * 1000).toLocaleString();
+        item.textContent = `${getFriendlyPartitionName(part)} · pending since ${since}, last attempt ${entry.outcome}, ${entry.elapsed_ms} ms`;
+        list.append(item);
+    }
+    for (const check of report?.checks || []) {
         const item = document.createElement('li');
         const drive = getFriendlyPartitionName(check.partition);
         const rc = check.rc == null ? '' : `, exit ${check.rc}`;
@@ -1567,7 +1572,7 @@ async function updateFsckStatus(showResult = false) {
         const response = await fetch('/fsck/api/status');
         if (!response.ok) throw new Error('Unable to load filesystem check status.');
         const status = await response.json();
-        showPresentation(status.presentation);
+        showPresentation(status.presentation, status.pending);
         const name = getFriendlyPartitionName(status.partition);
         if (status.running) {
             disableFsckButtons(true);

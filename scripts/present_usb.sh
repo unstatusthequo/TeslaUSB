@@ -391,6 +391,11 @@ if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
   exit 1
 fi
 
+record_image_checks() {
+  timeout 10 python3 "$SCRIPT_DIR/web/helpers/image_check.py" record "$IMG_CAM" "$IMG_LIGHTSHOW" "$IMG_MUSIC" ||
+    echo "WARNING: pending image checks were not saved" >&2
+}
+
 mode_record_step image_check
 context=transition
 if [ "$BOOT_MODE" -eq 1 ]; then
@@ -412,6 +417,7 @@ if TESLAUSB_CHECK_START="$check_start" timeout -k 0.25 3 python3 "$SCRIPT_DIR/we
 else
   echo "Image busy or ownership unknown (rc=$?). Refusing concurrent USB access." >&2
   echo "blocked" > "$STATE_FILE" || echo "Unable to save blocked USB status." >&2
+  record_image_checks
   exit 75
 fi
 
@@ -496,6 +502,8 @@ echo "$UDC_DEVICE" | sudo tee UDC > /dev/null
 activate_usb_stability
 
 log_timing "USB bound to controller"
+record_image_checks
+log_timing "Pending image check save attempted"
 
 echo "Updating mode state..."
 echo "present" > "$STATE_FILE"

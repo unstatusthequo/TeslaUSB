@@ -204,3 +204,11 @@ def test_disk_with_unresolved_read_only_alert_is_not_healthy(dashboard):
     dashboard.media['alerts'] = [dict(code='read_only', roles=['camera'], evidence_current=False)]
     rows = report(dashboard.client, 'warning')
     assert rows['OS, TeslaCam, LightShow']['level'] == 'warning'
+
+
+def test_pending_image_warns_and_explains_how_to_finish(dashboard):
+    dashboard.checks[1] = ('pending', 2)
+    row = report(dashboard.client, 'warning')['TeslaCam filesystem']
+    assert row['level'] == 'warning'
+    assert 'has not finished' in row['observation']
+    assert 'While parked, switch to Network Sharing' in row['guidance']
