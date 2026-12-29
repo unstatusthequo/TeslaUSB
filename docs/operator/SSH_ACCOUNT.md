@@ -1,7 +1,8 @@
 # Change the Raspberry Pi OS password
 
 Choose the OS username when preparing Raspberry Pi OS. Install TeslaUSB under
-that account. In **Settings → Administrator**, [enroll a separate dashboard
+that account. The dashboard accepts installation accounts with UIDs from
+1000 through 60000, excluding `root` and `nobody`. In **Settings → Administrator**, [enroll a separate dashboard
 passphrase](ADMIN.md) before using the account controls.
 
 Plain HTTP exposes the dashboard passphrase, session cookie and new OS
@@ -13,8 +14,9 @@ connection, preferably an SSH tunnel if you still have access.
    lines in `.ssh/authorized_keys` without displaying the keys.
 2. Retype the dashboard administrator passphrase. Enter the new OS password
    twice and choose **Change OS password**. Use 12 to 128 characters with no
-   control characters or leading or trailing spaces. The username and
-   `raspberry` are forbidden. System policy may reject other passwords.
+   control characters, line breaks or leading or trailing whitespace. The
+   dashboard rejects the username and `raspberry` regardless of case.
+   System policy may reject other passwords.
 3. Choose **Lock**. Keep any existing SSH session open while testing a new
    connection. If the result was uncertain, check access before trying again.
 

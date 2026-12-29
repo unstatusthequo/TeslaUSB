@@ -10,7 +10,7 @@
     <form id="accountChange" method="post" autocomplete="off">
         <label for="accountPhrase">Dashboard administrator passphrase</label>
         <input class="settings-form-input" type="password" id="accountPhrase" autocomplete="off" required>
-        <p>Use 12 to 128 characters, without control characters or spaces at either end. Avoid the username and factory default.</p>
+        <p>Use 12 to 128 characters, without control characters, line breaks or whitespace at either end. Avoid the username and factory default in any letter case.</p>
         <label for="accountNew">New Raspberry Pi OS password</label>
         <input class="settings-form-input" type="password" id="accountNew" autocomplete="new-password" required>
         <label for="accountConfirm">Confirm new OS password</label>
@@ -32,32 +32,50 @@
 
     function clear() {
         generation++;
+        show.disabled = submit.disabled = false;
         panel.hidden = true;
         identity.textContent = policy.textContent = message.textContent = '';
         form.reset();
     }
-    document.getElementById('adminLock').addEventListener('click', clear);
-    document.getElementById('adminUnlock').addEventListener('submit', clear);
+    document.getElementById('adminLock')?.addEventListener('click', clear);
+    document.getElementById('adminUnlock')?.addEventListener('submit', clear);
     window.addEventListener('pagehide', clear);
 
-    async function send(body) {
-        const current = ++generation;
+    function errorMessage(result) {
+        return result.message || ({
+            wrong_key: 'Incorrect dashboard passphrase.',
+            locked: 'Too many attempts. Wait up to 15 minutes.',
+            anonymous: 'Unlock Administrator first.',
+            expired: 'Session expired. Unlock again.'
+        }[result.error] || 'Request denied.');
+    }
+
+    async function request(path, body, failure, onSuccess) {
+        let current = ++generation;
         show.disabled = submit.disabled = true;
-        message.textContent = body ? 'Changing password…' : 'Checking account…';
         try {
-            const response = await adminFetch(body ? '/admin/account/password' : '/admin/account', body);
+            const response = await adminFetch(path, body);
+            if (current !== generation) return;
+            if (response.status === 401) {
+                clear();
+                current = generation;
+                failure = 'Unlock Administrator first.';
+            }
             const result = await response.json();
             if (current !== generation) return;
-            if (!response.ok || body) {
-                if (response.ok || response.status === 401) clear();
-                message.textContent = result.message || ({
-                    wrong_key: 'Incorrect dashboard passphrase.',
-                    locked: 'Too many attempts. Wait up to 15 minutes.',
-                    anonymous: 'Unlock Administrator first.',
-                    expired: 'Session expired. Unlock again.'
-                }[result.error] || 'Request denied.');
-                return;
-            }
+            if (response.ok) onSuccess(result);
+            else message.textContent = errorMessage(result);
+        } catch {
+            if (current === generation) message.textContent = failure;
+        } finally {
+            if (current === generation) show.disabled = submit.disabled = false;
+        }
+    }
+
+    function loadAccount() {
+        clear();
+        message.textContent = 'Checking account…';
+        return request('/admin/account', undefined, 'Account unavailable.', result => {
             const state = {P: 'password set', L: 'password locked', NP: 'no password'}[result.account_state] || 'password state unknown';
             identity.textContent = 'Username (read-only): ' + result.username + ' · UID ' + result.uid +
                 ' · Home: ' + result.home + ' · ' + state + ' · authorized_keys entries: ' + (result.authorized_keys ?? 'unknown');
@@ -67,14 +85,18 @@
             }[result.ssh_password_login] || 'Password authentication status unknown.');
             panel.hidden = false;
             message.textContent = '';
-        } catch {
-            if (current === generation) message.textContent = body
-                ? 'Change unconfirmed. Check the OS login before retrying.' : 'Account unavailable.';
-        } finally {
-            show.disabled = submit.disabled = false;
-        }
+        });
     }
-    show.addEventListener('click', () => { clear(); return send(); });
+
+    function changePassword(body) {
+        message.textContent = 'Changing password…';
+        return request('/admin/account/password', body, 'Change unconfirmed. Check the OS login before retrying.', result => {
+            clear();
+            message.textContent = result.message;
+        });
+    }
+
+    show.addEventListener('click', loadAccount);
     form.addEventListener('submit', event => {
         event.preventDefault();
         const body = {
@@ -82,8 +104,12 @@
             new: document.getElementById('accountNew').value,
             confirm: document.getElementById('accountConfirm').value
         };
+        if (body.new !== body.confirm) {
+            message.textContent = 'Enter the same password twice.';
+            return;
+        }
         form.reset();
-        return send(body);
+        return changePassword(body);
     });
 })();
 </script>
