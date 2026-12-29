@@ -1,0 +1,115 @@
+<h4>Raspberry Pi OS login (SSH)</h4>
+<p>This password is separate from the dashboard administrator passphrase, Samba password (Network Sharing), and Wi-Fi and hotspot passwords.</p>
+<p>Forgot the OS password? Unlock above and confirm your dashboard passphrase below. You don’t need the old OS password. If you forgot the dashboard passphrase or never enrolled, use teslausb-admin.txt on the boot partition to enroll again.</p>
+<button type="button" class="btn btn-secondary" id="accountShow">Show SSH account</button>
+<div id="accountPanel" hidden>
+    <p id="accountIdentity"></p>
+    <p>To change the username, reinstall under the new user. The home folder, Samba user, sudo rules and service group depend on this name.</p>
+    <p id="accountPolicy"></p>
+    <p>Plain HTTP can expose both passwords. Use a trusted connection.</p>
+    <form id="accountChange" method="post" autocomplete="off">
+        <label for="accountPhrase">Dashboard administrator passphrase</label>
+        <input class="settings-form-input" type="password" id="accountPhrase" autocomplete="off" required>
+        <p>Use 12 to 128 characters, without control characters, line breaks or whitespace at either end. Avoid the username and factory default in any letter case.</p>
+        <label for="accountNew">New Raspberry Pi OS password</label>
+        <input class="settings-form-input" type="password" id="accountNew" autocomplete="new-password" required>
+        <label for="accountConfirm">Confirm new OS password</label>
+        <input class="settings-form-input" type="password" id="accountConfirm" autocomplete="new-password" required>
+        <button type="submit" class="btn btn-primary">Change OS password</button>
+    </form>
+</div>
+<p id="accountMessage" role="status"></p>
+<script>
+(() => {
+    const show = document.getElementById('accountShow');
+    const panel = document.getElementById('accountPanel');
+    const identity = document.getElementById('accountIdentity');
+    const policy = document.getElementById('accountPolicy');
+    const form = document.getElementById('accountChange');
+    const submit = form.querySelector('button');
+    const message = document.getElementById('accountMessage');
+    let generation = 0;
+
+    function clear() {
+        generation++;
+        show.disabled = submit.disabled = false;
+        panel.hidden = true;
+        identity.textContent = policy.textContent = message.textContent = '';
+        form.reset();
+    }
+    document.getElementById('adminLock')?.addEventListener('click', clear);
+    document.getElementById('adminUnlock')?.addEventListener('submit', clear);
+    window.addEventListener('pagehide', clear);
+
+    function errorMessage(result) {
+        return result.message || ({
+            wrong_key: 'Incorrect dashboard passphrase.',
+            locked: 'Too many attempts. Wait up to 15 minutes.',
+            anonymous: 'Unlock Administrator first.',
+            expired: 'Session expired. Unlock again.'
+        }[result.error] || 'Request denied.');
+    }
+
+    async function request(path, body, failure, onSuccess) {
+        let current = ++generation;
+        show.disabled = submit.disabled = true;
+        try {
+            const response = await adminFetch(path, body);
+            if (current !== generation) return;
+            if (response.status === 401) {
+                clear();
+                current = generation;
+                failure = 'Unlock Administrator first.';
+            }
+            const result = await response.json();
+            if (current !== generation) return;
+            if (response.ok) onSuccess(result);
+            else message.textContent = errorMessage(result);
+        } catch {
+            if (current === generation) message.textContent = failure;
+        } finally {
+            if (current === generation) show.disabled = submit.disabled = false;
+        }
+    }
+
+    function loadAccount() {
+        clear();
+        message.textContent = 'Checking account…';
+        return request('/admin/account', undefined, 'Account unavailable.', result => {
+            const state = {P: 'password set', L: 'password locked', NP: 'no password'}[result.account_state] || 'password state unknown';
+            identity.textContent = 'Username (read-only): ' + result.username + ' · UID ' + result.uid +
+                ' · Home: ' + result.home + ' · ' + state + ' · authorized_keys entries: ' + (result.authorized_keys ?? 'unknown');
+            policy.textContent = 'SSH policy for localhost (sshd -T): ' + ({
+                true: 'Password authentication is enabled.',
+                false: 'Password authentication is off. A new password will not enable SSH password login. Existing SSH keys still work.'
+            }[result.ssh_password_login] || 'Password authentication status unknown.');
+            panel.hidden = false;
+            message.textContent = '';
+        });
+    }
+
+    function changePassword(body) {
+        message.textContent = 'Changing password…';
+        return request('/admin/account/password', body, 'Change unconfirmed. Check the OS login before retrying.', result => {
+            clear();
+            message.textContent = result.message;
+        });
+    }
+
+    show.addEventListener('click', loadAccount);
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        const body = {
+            passphrase: document.getElementById('accountPhrase').value,
+            new: document.getElementById('accountNew').value,
+            confirm: document.getElementById('accountConfirm').value
+        };
+        if (body.new !== body.confirm) {
+            message.textContent = 'Enter the same password twice.';
+            return;
+        }
+        form.reset();
+        return changePassword(body);
+    });
+})();
+</script>

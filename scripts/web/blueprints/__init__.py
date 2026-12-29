@@ -11,6 +11,7 @@ from .mapping import mapping_bp
 from .cleanup import cleanup_bp
 from .api import api_bp
 from .admin import admin_bp
+from .account import account_bp
 from .fsck import fsck_bp
 from .music import music_bp
 from .boombox import boombox_bp
@@ -36,6 +37,7 @@ __all__ = [
     'cleanup_bp',
     'api_bp',
     'admin_bp',
+    'account_bp',
     'fsck_bp',
     'music_bp',
     'boombox_bp',
