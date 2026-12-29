@@ -321,3 +321,44 @@ def test_restart_after_one_failed_write_preserves_latest_result(client, monkeypa
         assert fsck_service.get_last_check(1)['result'] == 'failed'
         assert len(fsck_service.get_history()) == 3
         assert analytics_service.get_storage_health()['status'] == 'warning'
+
+
+def test_check_over_remaining_budget_on_interrupted_boot_stays_pending(client, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from helpers import image_check as checker
+
+    elapsed = 0.0
+    trace = []
+
+    def inspect(fd, deadline, *, memory_limit):
+        nonlocal elapsed
+        trace.append('fsck')
+        elapsed += 1.9
+        return dict(outcome='clean', filesystem='vfat', rc=0)
+
+    def previous(deadline):
+        nonlocal elapsed
+        elapsed += 0.1
+        return 'interrupted', 'validated'
+
+    monkeypatch.delenv('TESLAUSB_CHECK_START', raising=False)
+    monkeypatch.setattr(checker, 'time', SimpleNamespace(monotonic=lambda: elapsed, time=time.time))
+    monkeypatch.setattr(checker, 'previous_session', previous)
+    monkeypatch.setattr(checker, '_reserve_for_presentation', lambda *_: True)
+    monkeypatch.setattr(checker, 'fcntl', SimpleNamespace(F_GETLEASE=1, F_RDLCK=2, fcntl=lambda *_: 2))
+    monkeypatch.setattr(checker, 'inspect_fd', inspect)
+    monkeypatch.setattr(checker, 'REPORT', fsck_service.PRESENTATION_FILE)
+    ledger = tmp_path / 'image-checks-pending.json'
+    monkeypatch.setattr(checker, 'LEDGER', ledger, raising=False)
+    images = [config.IMG_CAM_PATH, config.IMG_LIGHTSHOW_PATH]
+    report = checker.presentation('boot', True, images)
+    checker.REPORT.write_text(json.dumps(report))
+    if report['safe_to_bind']:
+        trace.append('bind')
+    assert trace == ['fsck', 'bind']
+    assert report['elapsed_ms'] < 3000
+    light = report['checks'][1]
+    assert (light['outcome'], light['reason']) == ('timeout', 'budget exhausted')
+    checker.record(images)
+    assert list(json.loads(ledger.read_text())['pending']) == ['part2']
+    assert fsck_service.latest_result(2, fsck_service.get_presentation())[0] == 'pending'
