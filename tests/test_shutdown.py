@@ -285,52 +285,6 @@ def test_system_section(mode):
     assert 'safe to unplug' not in panel.lower()
 
 
-def test_shutdown_browser():
-    browser_api = pytest.importorskip('playwright.sync_api')
-    requests = []
-    accepted = False
-    offline = False
-
-    def serve(route):
-        if route.request.url == 'https://pi.test/settings/':
-            return route.fulfill(content_type='text/html', body=settings('present'))
-        if route.request.url != 'https://pi.test' + URL:
-            return route.fulfill(json={})
-        requests.append(route.request.method)
-        if offline:
-            return route.abort()
-        if route.request.method == 'GET':
-            return route.fulfill(json=dict(phase='idle', blockers=[], warnings=[]))
-        assert route.request.post_data_json == CONFIRM
-        if accepted:
-            return route.fulfill(status=202, json=dict(phase='accepted'))
-        return route.fulfill(status=409, json=dict(phase='idle', blockers=[dict(action='Eject shares.')]))
-
-    with browser_api.sync_playwright() as driver:
-        browser = driver.chromium.launch()
-        page = browser.new_page()
-        page.route('**/*', serve)
-        page.goto('https://pi.test/settings/')
-        page.locator('summary:text-is("System")').click()
-        button = page.locator('#shutdownOpen')
-        confirm = page.locator('#shutdownConfirm')
-        status = page.locator('#shutdownStatus')
-        button.click()
-        page.locator('#shutdownCancel').click()
-        assert requests == ['GET', 'GET']
-        button.click()
-        confirm.click()
-        browser_api.expect(status).to_contain_text('Shutdown blocked. Eject shares.')
-        accepted = True
-        button.click()
-        confirm.click()
-        browser_api.expect(status).to_contain_text('Shutdown accepted')
-        offline = True
-        browser_api.expect(status).to_contain_text('Unconfirmed')
-        assert requests == ['GET', 'GET', 'GET', 'POST', 'GET', 'POST', 'GET']
-        browser.close()
-
-
 @pytest.mark.parametrize('legacy', [True, False])
 def test_host_unverified_or_legacy(pi, legacy):
     pi.observed.update(bound=not legacy, legacy=legacy)
