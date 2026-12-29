@@ -52,6 +52,7 @@ from blueprints import (
     mapping_bp,
     cleanup_bp,
     api_bp,
+    admin_bp,
     fsck_bp,
     captive_portal_bp,
     catch_all_redirect,
@@ -77,6 +78,7 @@ app.register_blueprint(media_bp)
 app.register_blueprint(analytics_bp)
 app.register_blueprint(cleanup_bp)
 app.register_blueprint(api_bp)
+app.register_blueprint(admin_bp)
 app.register_blueprint(fsck_bp)
 app.register_blueprint(cloud_archive_bp)
 app.register_blueprint(archive_queue_bp)

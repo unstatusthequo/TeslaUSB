@@ -10,6 +10,7 @@ from .analytics import analytics_bp
 from .mapping import mapping_bp
 from .cleanup import cleanup_bp
 from .api import api_bp
+from .admin import admin_bp
 from .fsck import fsck_bp
 from .music import music_bp
 from .boombox import boombox_bp
@@ -34,6 +35,7 @@ __all__ = [
     'mapping_bp',
     'cleanup_bp',
     'api_bp',
+    'admin_bp',
     'fsck_bp',
     'music_bp',
     'boombox_bp',

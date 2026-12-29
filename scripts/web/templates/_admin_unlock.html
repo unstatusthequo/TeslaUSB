@@ -1,0 +1,79 @@
+<p>Use a separate dashboard passphrase.</p>
+<p id="adminEnrollment"></p>
+<form id="adminUnlock" method="post">
+    <p id="adminWarning" hidden>This connection is not encrypted. Other devices on this network could see your passphrase when you sign in. On a shared network, use the TeslaUSB hotspot or an SSH tunnel.</p>
+    <label for="adminPhrase">Dashboard administrator passphrase</label>
+    <input class="settings-form-input" type="password" id="adminPhrase" autocomplete="off" required>
+    <button type="submit" class="btn btn-primary">Unlock</button>
+    <button type="button" class="btn btn-secondary" id="adminLock">Lock</button>
+</form>
+<p id="adminMessage" role="status"></p>
+<script>
+function adminFetch(path, body) {
+    const options = { mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store' };
+    if (body !== undefined) {
+        options.method = 'POST';
+        options.headers = {'Content-Type': 'application/json'};
+        options.body = JSON.stringify(body);
+    }
+    return fetch(path, options);
+}
+
+(() => {
+    const form = document.getElementById('adminUnlock');
+    const submit = form.querySelector('button[type="submit"]');
+    const details = form.closest('details');
+    const phrase = document.getElementById('adminPhrase');
+    const lock = document.getElementById('adminLock');
+    const message = document.getElementById('adminMessage');
+    const enrollment = document.getElementById('adminEnrollment');
+
+    async function refresh() {
+        try {
+            const response = await adminFetch('/admin/status');
+            if (!response.ok) throw new Error('status');
+            const { enrollment: state, transport } = await response.json();
+            document.getElementById('adminWarning').hidden = transport !== 'plain_http';
+            enrollment.textContent = {
+                none: 'To enroll, save one line of 12 to 128 characters in teslausb-admin.txt on the boot partition.',
+                file_pending: 'A boot file is ready. Unlock with the new passphrase to finish enrollment.',
+                enrolled: 'Passphrase enrolled. Select Lock when finished, even after reloading this page.'
+            }[state] || 'Enrollment status unavailable.';
+        } catch {
+            enrollment.textContent = 'Enrollment status unavailable.';
+        }
+    }
+
+    async function change(unlock) {
+        const body = unlock ? {passphrase: phrase.value} : {};
+        phrase.value = '';
+        lock.disabled = submit.disabled = true;
+        message.textContent = unlock ? 'Unlocking…' : 'Locking…';
+        try {
+            const response = await adminFetch(unlock ? '/admin/unlock' : '/admin/lock', body);
+            const result = await response.json();
+            message.textContent = response.ok ? (result.unlocked ? 'Unlocked.' : 'Locked.') : ({
+                wrong_key: 'Incorrect dashboard passphrase.',
+                locked: 'Too many attempts. Wait up to 15 minutes before trying again.',
+                not_enrolled: 'Check the boot file and key permissions, then try again.',
+                expired: 'Session expired. Unlock again.',
+                anonymous: 'Already locked.'
+            }[result.error] || 'Request denied.');
+        } catch {
+            message.textContent = 'Could not confirm session status. Check the connection and try again.';
+        } finally {
+            lock.disabled = submit.disabled = false;
+            refresh();
+        }
+    }
+    details.addEventListener('toggle', () => {
+        if (details.open) refresh();
+    });
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        change(true);
+    });
+    lock.addEventListener('click', () => change(false));
+    refresh();
+})();
+</script>

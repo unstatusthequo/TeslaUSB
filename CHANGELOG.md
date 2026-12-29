@@ -36,6 +36,7 @@ No revision has a vehicle test. Upgrade only while parked.
 ### Credential warnings
 
 - Keep the settings export private. It reveals the exporting hostname, configuration path, cloud provider and folder names. Delete the copy on the Pi after verification.
+- [Enroll a dashboard administrator passphrase](docs/operator/ADMIN.md) from the boot partition. You can replace a forgotten passphrase during a lockout. The dashboard warns before sign-in over plain HTTP from another device. [#145](https://github.com/unstatusthequo/TeslaUSB/issues/145)
 - The rollback point is a private directory next to the installation. It holds your original settings, including credentials. Keep it private. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
 - Older cloud credentials without a destination ID need reconnection and verification before protected cleanup can remove clips. [#68](https://github.com/unstatusthequo/TeslaUSB/issues/68)
 - [Initialize a signing key](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault) before the first incident preview. Save the public key and incident checkpoints separately. Existing selections stay unsigned. [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13)
