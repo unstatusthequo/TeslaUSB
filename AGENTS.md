@@ -86,7 +86,7 @@ flag duplication and tangled control flow, and check correctness, data
 safety, failure cases and tests. If the skill is unavailable, report the
 gap and have the same reviewer perform the equivalent checks.
 
-Prepare one sanitized UTF-8 `sanitized-review.txt` of at most 128 KiB
+Prepare one sanitized UTF-8 `sanitized-review.txt` of at most 256 KiB
 including all context. Exclude credentials, personal configuration,
 vehicle data and footage. Tell the reviewer to answer from the text alone
 and run no tools. A change larger than the limit goes in self-contained
