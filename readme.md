@@ -17,7 +17,7 @@ If your checkout uses port 5000 and has no `config.yaml`, follow the [guide for 
 ## What you need
 
 - A Raspberry Pi Zero 2 W. Other boards with USB device mode are experimental.
-- Raspberry Pi OS Desktop, 64-bit, Debian Trixie. Setup refuses earlier releases such as Bookworm.
+- Raspberry Pi OS Lite, 64-bit, Debian Trixie, with no desktop. Setup refuses earlier releases such as Bookworm.
 - A USB data cable from the Pi's **USB** port to the car's dashcam port.
 - A microSD card. Setup keeps 5 GiB free for the OS and reserves 50 GiB for the local archive. Each drive needs at least 512 MiB more.
 - A private, password-protected home Wi-Fi network.
