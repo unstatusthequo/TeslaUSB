@@ -38,7 +38,7 @@ No revision has a vehicle test. Upgrade only while parked.
 - The rollback point is a private directory next to the installation. It holds your original settings, including credentials. Keep it private. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
 - Older cloud credentials without a destination ID need reconnection and verification before protected cleanup can remove clips. [#68](https://github.com/unstatusthequo/TeslaUSB/issues/68)
 - [Initialize a signing key](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault) before the first incident preview. Save the public key and incident checkpoints separately. Existing selections stay unsigned. [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13)
-- [#144](https://github.com/unstatusthequo/TeslaUSB/issues/144) **Settings > Network** now stores the Samba password exactly as typed, including quotes and symbols, and applies it to the installed user instead of `pi`. A password with a line break or other control character is refused.
+- **Settings > Network** now stores the Samba password exactly as typed, including quotes, symbols and surrounding spaces, and applies it to the installed user instead of `pi`. A password with a line break or other control character, or longer than 128 characters, is refused. [#144](https://github.com/unstatusthequo/TeslaUSB/issues/144)
 
 ### Storage and retention warnings
 
