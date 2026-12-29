@@ -4,6 +4,10 @@ This record keeps the test commands, test results, hardware test status and revi
 
 Add evidence for a new change here, under a heading that names the issue. Keep the changelog entry to what owners see and what they must do.
 
+## Card replacement (#45)
+
+`python -B -m pytest -p no:cacheprovider -q tests/test_settings_migration.py tests/test_setup_guide.py tests/test_upgrade_settings.py --tb=short` passed 193 tests on macOS, including 39 synthetic migration tests. For #109 and #113, partial and incompatible restores kept omitted values and setup choices intact, and retry after an interrupted write preserved the prior configuration. Finish setup first and repeat the recording check after recovery. The spare-card power cut, recording check and swap-back still need hardware.
+
 ## Inherited archive baseline
 
 These pull requests built the archive baseline. The table lists them in review order.

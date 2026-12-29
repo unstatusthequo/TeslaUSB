@@ -24,7 +24,7 @@ No revision has a vehicle test. Upgrade only while parked.
 - If file replacement fails, `upgrade.sh` tries to restore the code and settings.
 - After a power cut or an incomplete recovery, run `bash upgrade.sh --rollback` before another upgrade. Rollback works offline. It overwrites settings and code edits made after the upgrade. Check the reported revision and restart before you resume recording. See [Recover the previous version](docs/operator/UPGRADE.md#recover-the-previous-version).
 - Rollback leaves images, recordings, databases and USB state in place. It cannot undo setup, operating system changes or media damage.
-- No guided card replacement or settings migration exists yet. Keep your whole-card backup.
+- To move to a new card, follow [Replace the card](docs/operator/MAINTENANCE.md#replace-the-card). It carries portable settings only. Cloud, Wi-Fi and incident keys are set up again, and footage stays on the old card. Keep the old card and your whole-card backup until the first recording check passes. [#45](https://github.com/unstatusthequo/TeslaUSB/issues/45)
 
 ### Recording warnings
 
@@ -35,6 +35,7 @@ No revision has a vehicle test. Upgrade only while parked.
 
 ### Credential warnings
 
+- Keep the settings export private. It reveals the exporting hostname, configuration path, cloud provider and folder names. Delete the copy on the Pi after verification.
 - The rollback point is a private directory next to the installation. It holds your original settings, including credentials. Keep it private. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
 - Older cloud credentials without a destination ID need reconnection and verification before protected cleanup can remove clips. [#68](https://github.com/unstatusthequo/TeslaUSB/issues/68)
 - [Initialize a signing key](docs/operator/INCIDENTS.md#lock-originals-in-the-incident-vault) before the first incident preview. Save the public key and incident checkpoints separately. Existing selections stay unsigned. [#13](https://github.com/unstatusthequo/TeslaUSB/issues/13)
@@ -63,6 +64,7 @@ See [hardware test status](docs/contributor/CHANGE_EVIDENCE.md#hardware-test-sta
 
 ### Install and upgrade
 
+- [#45](https://github.com/unstatusthequo/TeslaUSB/issues/45) Use `carry_settings.py --export FILE --config PATH` from a current Git checkout to read a mounted backup and `--restore` after setup on the new card. Check both cards and each changed value before typing `yes`.
 - [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#install) through private passwords, fallback Wi-Fi, Music and drive sizing. Confirm settings before sizing. Reruns keep existing images. Declining the sizes keeps the saved settings.
 - [#108](https://github.com/unstatusthequo/TeslaUSB/issues/108) adds a [trusted Wi-Fi guide](docs/operator/HOTSPOT.md) for setup and upgrade downloads. Choose saved profiles by name, set hotspot limits and confirm replacements without losing spent usage.
 - [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19) adds [ordered Wi-Fi profiles and metered upload limits](docs/operator/HOTSPOT.md). Unknown connections get restricted traffic. Each new connection gets its own profile, even when its network name matches a trusted one. Settings keeps the active profile if a switch fails.
