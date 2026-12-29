@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 import config
+from helpers import progress_status
 from services import archive_queue, cloud_archive_service, incident_window, recording_status
 from services.private_alerts import Event
 
@@ -87,6 +88,22 @@ def _cloud():
             yield Event('cloud', _archive_key(path), 'failed')
 
 
+def _service():
+    active, held = [], []
+    rows = progress_status.read_live()
+    if rows is None:
+        raise ValueError('Progress unavailable')
+    for row in rows:
+        incident = row['incident']
+        if incident and incident[1] is None:
+            event = Event('service', f"{row['component']}:{incident[0]}", 'action_needed')
+            if row['state'] == 'action_needed' and not row['startup_grace']:
+                active.append(event)
+            else:
+                held.append(event)
+    return active, held
+
+
 def collect(queue):
     """Return unavailable source names. A source failure leaves other alerts usable."""
     # Both Sentry sources must see the same baselines regardless of poll order.
@@ -116,4 +133,11 @@ def collect(queue):
                     queue.finish_baseline(name)
                 break
             queue.record_many(events, source=name, ready=ready, cutoff=cutoff)
+    try:
+        active, held = _service()
+        held_ids = {queue.event_id(event) for event in held}
+        keys = queue.record_many(active)
+        queue.cancel_pending('service', keys, held_ids=held_ids)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        unavailable.append('service')
     return unavailable

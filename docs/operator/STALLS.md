@@ -43,8 +43,19 @@ Exit codes are 0 for normal operation or a planned hold, 1 for a warning,
 | Worker pause flag without a switch | 15 min | 60 min |
 
 Operation timers restart after a planned hold. Video streaming after the
-handler returns is outside the timer. Queue observations can lag. The older
-Local Archive warning can still show a stall in Edit Mode.
+handler returns is outside the timer. Queue observations can lag. The Local
+Archive watchdog follows Service Progress, so waiting in Edit Mode with
+queued clips no longer counts as a stall. It still reports a stopped worker
+with pending clips and low disk space separately.
+
+If you run [private alerts](ALERTS.md), each component sends one `service`
+alert per incident when it reaches `action_needed` after startup grace.
+A stopped worker appears immediately in System Health. Alerts wait until
+the five-minute grace period ends. Check Service Progress to identify the
+component. Holds and warnings pause retries without resetting their timing.
+If the monitor falls silent or its file is corrupt, previously queued alerts
+can still arrive. Recovery clears pending delivery
+without sending a second notification.
 
 **Monitor silent** means the last running snapshot is more than three minutes
 old on this boot. **Stopping** marks shutdown. **Progress unavailable** means

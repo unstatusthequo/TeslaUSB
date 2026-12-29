@@ -258,11 +258,12 @@ def _format_pause_reason(load_pause: Dict[str, Any],
     return '; '.join(parts)
 
 
-def _archive_block() -> Dict[str, Any]:
+def _archive_block(snapshot=None) -> Dict[str, Any]:
     """Archive watchdog + worker status."""
     try:
         from services import archive_queue, archive_watchdog, archive_worker
-        watchdog = archive_watchdog.get_status() or {}
+        watchdog = (archive_watchdog.get_status() if snapshot is None else
+                    archive_watchdog.get_status(snapshot=snapshot)) or {}
         worker = archive_worker.get_status() or {}
         counts = archive_queue.get_queue_status() or {}
         # Phase 4.3: count files Tesla rotated out before we copied them
@@ -322,10 +323,9 @@ def _archive_block() -> Dict[str, Any]:
     paused_effective = paused or auto_paused
     pause_reason = _format_pause_reason(load_pause, disk_pause)
 
-    # Watchdog severity is the single source of truth for "should the
-    # operator be alarmed". We translate its 4-level ladder into the
-    # health card's 4-level vocabulary 1:1.
-    wd_sev = (watchdog.get('severity') or 'ok').lower()
+    # Translate watchdog disk and progress severities into card colors.
+    wd_sev = str(watchdog.get('severity')).lower()
+    wd_sev = {'critical': SEV_ERROR, 'warning': SEV_WARN}.get(wd_sev, wd_sev)
     if wd_sev not in (SEV_OK, SEV_WARN, SEV_ERROR):
         wd_sev = SEV_UNKNOWN
 
@@ -347,8 +347,7 @@ def _archive_block() -> Dict[str, Any]:
     # Issue #180 — when the watchdog severity (or paused / lost-files
     # branch) wins, we still want the dead-letter count visible so the
     # operator knows there's also failed work waiting in /jobs. The
-    # watchdog message itself already includes "(N queued)", so we
-    # don't append queue_tail to that branch — only the failed tail.
+    # watchdog message describes the cause. Keep queue depth alongside it.
     dead_tail = ''
     if dead > 0:
         dead_tail = f' \u00b7 {dead} failed'
@@ -365,7 +364,7 @@ def _archive_block() -> Dict[str, Any]:
         msg = 'Worker not running' + queue_tail + dead_tail
     elif wd_sev == SEV_ERROR:
         sev = SEV_ERROR
-        msg = (watchdog.get('message') or 'Watchdog error')[:160] + dead_tail
+        msg = (watchdog.get('message') or 'Watchdog error')[:160] + queue_tail + dead_tail
     elif worker.get('source_unavailable'):
         sev = SEV_WARN
         msg = 'TeslaCam unavailable. Waiting to retry queued clips.'
@@ -376,7 +375,7 @@ def _archive_block() -> Dict[str, Any]:
         sev = SEV_WARN
         msg = (f'{lost_24h} clip{"s" if lost_24h != 1 else ""} '
                'lost in last 24h') + queue_tail + dead_tail
-    elif dead > 0:
+    elif dead > 0 and wd_sev == SEV_OK:
         # Issue #180 — actionable wording instead of "N dead-letter
         # rows" jargon. The card's overall row links to /jobs.
         sev = SEV_WARN
@@ -401,7 +400,10 @@ def _archive_block() -> Dict[str, Any]:
             msg = f'Paused: {pause_reason}' + queue_tail
     elif wd_sev == SEV_WARN:
         sev = SEV_WARN
-        msg = (watchdog.get('message') or 'Watchdog warn')[:160] + dead_tail
+        msg = (watchdog.get('message') or 'Watchdog warn')[:160] + queue_tail + dead_tail
+    elif wd_sev == SEV_UNKNOWN:
+        sev = SEV_UNKNOWN
+        msg = (watchdog.get('message') or 'Archive progress unknown.')[:160] + queue_tail + dead_tail
     elif pending > 200:
         sev = SEV_WARN
         if eta_human:
@@ -643,11 +645,11 @@ def _probe_wifi_ap() -> Dict[str, Any]:
 
 _BLOCKS: Tuple[Tuple[str, Callable[[], Dict[str, Any]]], ...] = (
     ('indexer', _indexer_block),
+    ('progress', progress_status.health),
     ('archive', _archive_block),
     ('cloud', _cloud_block),
     ('disk', _disk_block),
     ('wifi', _wifi_block),
-    ('progress', progress_status.health),
 )
 
 
@@ -660,7 +662,7 @@ def _build_health() -> Dict[str, Any]:
 
     for name, fn in _BLOCKS:
         try:
-            block = fn()
+            block = fn(payload.get('progress')) if fn is _archive_block else fn()
         except Exception as e:  # noqa: BLE001 — never let one block 500 the page
             logger.exception("system_health: %s block crashed", name)
             block = {

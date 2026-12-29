@@ -213,12 +213,19 @@ class TestArchiveStatusShape:
         assert body['queue_depth_p3'] == 1
         assert body['pending_count'] == 4
 
-    def test_severity_default_is_ok(self, client):
+    def test_watchdog_progress_unavailable(self, client, db, archive_root, tmp_path, monkeypatch):
+        from helpers import progress_status
+        monkeypatch.setattr(progress_status, 'PATH', tmp_path / 'missing.json')
+        monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda path: None)
+        health = archive_watchdog._compute_health(db, archive_root)
+        monkeypatch.setattr(archive_watchdog, '_last_health', health)
         with patch('blueprints.archive_queue.os.path.isfile',
                    return_value=True):
             r = client.get('/api/archive/status')
         body = r.get_json()
-        assert body['severity'] in ('ok', 'warning', 'error', 'critical')
+        assert body['severity'] == 'unknown'
+        assert 'unknown' in body['message']
+        assert not body['actionable']
 
 
 class TestPruneNowEndpoint:
