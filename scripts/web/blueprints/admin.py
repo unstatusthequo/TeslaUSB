@@ -27,7 +27,8 @@ def status():
         transport = 'https'
     else:
         try:
-            local = ip_address(request.remote_addr).is_loopback
+            addr = ip_address(request.remote_addr)
+            local = (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback
         except ValueError:
             local = False
         transport = 'loopback' if local else 'plain_http'
@@ -45,8 +46,13 @@ def unlock():
 
 @admin_bp.post('/lock')
 def lock():
-    gate.lock(request)
-    response = jsonify(unlocked=False)
+    try:
+        gate.lock(request)
+        response = jsonify(unlocked=False)
+    except gate.Denied as error:
+        if error.reason not in ('expired', 'unknown_session'):
+            raise
+        response = error.response()
     response.delete_cookie(gate.COOKIE, httponly=True, secure=request.is_secure,
                            samesite='Strict', path='/')
     return response

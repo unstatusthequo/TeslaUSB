@@ -21,6 +21,8 @@ function adminFetch(path, body) {
 
 (() => {
     const form = document.getElementById('adminUnlock');
+    const submit = form.querySelector('button[type="submit"]');
+    const details = form.closest('details');
     const phrase = document.getElementById('adminPhrase');
     const lock = document.getElementById('adminLock');
     const message = document.getElementById('adminMessage');
@@ -29,6 +31,7 @@ function adminFetch(path, body) {
     async function refresh() {
         try {
             const response = await adminFetch('/admin/status');
+            if (!response.ok) throw new Error('status');
             const { enrollment: state, transport } = await response.json();
             document.getElementById('adminWarning').hidden = transport !== 'plain_http';
             enrollment.textContent = {
@@ -44,7 +47,7 @@ function adminFetch(path, body) {
     async function change(unlock) {
         const body = unlock ? {passphrase: phrase.value} : {};
         phrase.value = '';
-        lock.disabled = form.querySelector('button').disabled = true;
+        lock.disabled = submit.disabled = true;
         message.textContent = unlock ? 'Unlocking…' : 'Locking…';
         try {
             const response = await adminFetch(unlock ? '/admin/unlock' : '/admin/lock', body);
@@ -59,10 +62,13 @@ function adminFetch(path, body) {
         } catch {
             message.textContent = 'Could not confirm session status. Check the connection and try again.';
         } finally {
-            lock.disabled = form.querySelector('button').disabled = false;
+            lock.disabled = submit.disabled = false;
             refresh();
         }
     }
+    details.addEventListener('toggle', () => {
+        if (details.open) refresh();
+    });
     form.addEventListener('submit', event => {
         event.preventDefault();
         change(true);

@@ -3,25 +3,14 @@
 import json
 import os
 import sqlite3
-from urllib.parse import urlsplit
 from flask import Blueprint, Response, abort, jsonify, request
 
+from helpers.origin import normalize_origin
 from services.partition_mount_service import check_operation_in_progress
 from services.partition_service import get_mount_path
 from config import CHIMES_FOLDER
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
-
-
-def _origin(value):
-    parsed = urlsplit(value)
-    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None
-            or parsed.path or parsed.query or parsed.fragment):
-        raise ValueError('Invalid origin')
-    port = parsed.port
-    if port is None:
-        port = 443 if parsed.scheme == 'https' else 80
-    return parsed.scheme, parsed.hostname, port
 
 
 @api_bp.route('/first-check', methods=['GET', 'POST'])
@@ -30,7 +19,7 @@ def first_check():
 
     if request.method == 'POST':
         try:
-            if _origin(request.headers.get('Origin', '')) != _origin(request.host_url[:-1]):
+            if normalize_origin(request.headers.get('Origin', '')) != normalize_origin(request.host_url[:-1]):
                 abort(403)
         except ValueError:
             abort(403)

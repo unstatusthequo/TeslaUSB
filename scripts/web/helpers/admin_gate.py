@@ -13,7 +13,9 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from flask import jsonify, request
+from flask import jsonify, make_response, request
+
+from helpers.origin import normalize_origin
 
 BOOT_FILE = Path('/boot/firmware/teslausb-admin.txt')
 KEY_FILE = Path('/etc/teslausb/admin/admin.key')
@@ -51,7 +53,10 @@ class Denied(Exception):
         self.reason = reason or code
 
     def response(self):
-        return jsonify(error=self.code, reason=self.reason), self.status
+        response = jsonify(error=self.code, reason=self.reason)
+        response.status_code = self.status
+        response.cache_control.no_store = True
+        return response
 
 
 def connection_allowed(request) -> bool:
@@ -59,22 +64,20 @@ def connection_allowed(request) -> bool:
 
 
 def check_request(request):
-    from blueprints.api import _origin
-
-    if request.method not in ('GET', 'POST'):
+    if request.method not in ('GET', 'HEAD', 'POST'):
         raise Denied(405, 'cross_site', 'method')
     if request.method == 'POST' and request.mimetype != 'application/json':
         raise Denied(415, 'cross_site', 'json_required')
     origin = request.headers.get('Origin')
     if origin is not None:
         try:
-            if _origin(origin) != _origin(request.host_url[:-1]):
+            if normalize_origin(origin) != normalize_origin(request.host_url[:-1]):
                 raise Denied(403, 'cross_site', 'origin')
         except ValueError:
             raise Denied(403, 'cross_site', 'origin') from None
     if request.headers.get('Sec-Fetch-Site') not in (None, 'same-origin'):
         raise Denied(403, 'cross_site', 'fetch_site')
-    if not connection_allowed(request):
+    if not request.remote_addr or not connection_allowed(request):
         raise Denied(403, 'connection')
 
 
@@ -85,7 +88,12 @@ def _check_directory(enrolling=False):
             or parent.st_mode & 0o022):
         raise ValueError
     if enrolling:
-        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            directory.chmod(0o700)
     info = directory.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != _ROOT_UID
             or stat.S_IMODE(info.st_mode) != 0o700):
@@ -99,7 +107,10 @@ def _read(path, limit):
             raise ValueError
         if path == KEY_FILE and (info.st_uid != _ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError
-        return f.read(limit + 1)
+        data = f.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError
+        return data
 
 
 def _key():
@@ -127,9 +138,9 @@ def _derive(phrase, salt):
 
 
 def _consume():
-    raw = _read(BOOT_FILE, 514).decode()
+    raw = _read(BOOT_FILE, 517).decode('utf-8-sig')
     phrase = raw[:-2] if raw.endswith('\r\n') else raw.removesuffix('\n')
-    if not 12 <= len(phrase) <= 128 or any(c in phrase for c in '\r\n\0'):
+    if not 12 <= len(phrase) <= 128 or any(c in phrase for c in '\r\n\0\ufeff'):
         raise ValueError
     salt = secrets.token_bytes(16)
     digest = _derive(phrase, salt)
@@ -154,15 +165,19 @@ def _consume():
 
 
 def _verify(phrase, *, enroll=False):
-    if monotonic() < _lockout.until:
-        raise Denied(429, 'locked')
+    if not isinstance(phrase, str):
+        raise Denied(400, 'invalid_request')
     try:
         if enroll and BOOT_FILE.exists():
             _consume()
+            _lockout.failures = 0
+            _lockout.until = 0
+        if monotonic() < _lockout.until:
+            raise Denied(429, 'locked')
         salt, expected = _key()
     except (OSError, ValueError):
         raise Denied(403, 'not_enrolled') from None
-    if (not isinstance(phrase, str) or not 12 <= len(phrase) <= 128
+    if (not 12 <= len(phrase) <= 128
             or re.search(r'[\ud800-\udfff]', phrase)
             or not hmac.compare_digest(_derive(phrase, salt), expected)):
         _lockout.failures += 1
@@ -183,11 +198,16 @@ def _expired(session, now):
     return now - session.created >= MAX_AGE or now - session.last_used >= IDLE_TIMEOUT
 
 
+def _field(request, name):
+    body = request.get_json(silent=True)
+    return body.get(name) if isinstance(body, dict) else None
+
+
 def unlock(request):
     check_request(request)
-    body = request.get_json(silent=True)
+    phrase = _field(request, 'passphrase')
     with _lock:
-        _verify(body.get('passphrase') if isinstance(body, dict) else None, enroll=True)
+        _verify(phrase, enroll=True)
         now = monotonic()
         token = secrets.token_urlsafe(32)
         previous = _digest(request.cookies.get(COOKIE, ''))
@@ -217,14 +237,21 @@ def _session(request):
     raise Denied(401, 'expired', 'unknown_session')
 
 
-def require_admin(request, fresh_passphrase=None):
-    """For step-up, pass an empty string for missing or null input. None skips step-up."""
-    check_request(request)
+def _require(request, *, step_up, passphrase=None):
     with _lock:
+        check_request(request)
         session = _session(request)
-        if fresh_passphrase is not None:
-            _verify(fresh_passphrase)
+        if step_up:
+            _verify(passphrase)
         session.last_used = monotonic()
+
+
+def require_admin(request):
+    _require(request, step_up=False)
+
+
+def require_step_up(request, passphrase):
+    _require(request, step_up=True, passphrase=passphrase)
 
 
 def lock(request):
@@ -233,12 +260,19 @@ def lock(request):
         _sessions.remove(_session(request))
 
 
-def admin_json(view):
-    @wraps(view)
-    def guarded(*args, **kwargs):
-        try:
-            require_admin(request)
-            return view(*args, **kwargs)
-        except Denied as error:
-            return error.response()
-    return guarded
+def admin_json(step_up_field=None):
+    def decorate(view):
+        @wraps(view)
+        def guarded(*args, **kwargs):
+            try:
+                if step_up_field is None:
+                    require_admin(request)
+                else:
+                    require_step_up(request, _field(request, step_up_field))
+                response = make_response(view(*args, **kwargs))
+            except Denied as error:
+                return error.response()
+            response.cache_control.no_store = True
+            return response
+        return guarded
+    return decorate

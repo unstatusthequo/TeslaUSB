@@ -30,15 +30,18 @@ plain UTF-8 file. Spaces count. Windows and Unix line endings both work.
    If the file stays pending, check its name, contents and permissions.
    Keep the card private. Deleted text may remain recoverable on the card.
 
-To replace a forgotten passphrase, repeat those steps. Replacement ends
-all previous sessions. The key belongs to root with mode `0600`. Enrollment
+To replace a forgotten passphrase, repeat those steps even during a lockout.
+Successful replacement clears the lockout and ends all previous sessions.
+If enrollment fails, the lockout stays in effect.
+
+The key belongs to root with mode `0600`. Enrollment
 creates the private `/etc/teslausb/admin` directory if missing and leaves
 `/etc/teslausb` permissions unchanged. Unlock fails if the private directory
 is not owned by root or its mode differs from `0700`.
 
 ## Session limits
 
-A reload keeps the session. Each administrator request restarts the
+A reload keeps the session. Each successful administrator request restarts the
 30-minute idle timer. The session ends after 12 hours even with activity.
 A change of client address requires another unlock. Restarting the web
 service clears all sessions. A fifth session replaces the oldest.
