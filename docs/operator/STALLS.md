@@ -52,7 +52,9 @@ If you run [private alerts](ALERTS.md), each component sends one `service`
 alert per incident when it reaches `action_needed` after startup grace.
 A stopped worker appears immediately in System Health. Alerts wait until
 the five-minute grace period ends. Check Service Progress to identify the
-component. Holds and warnings stay quiet. Recovery clears pending delivery
+component. Holds and warnings pause retries without resetting their timing.
+If the monitor falls silent or its file is corrupt, previously queued alerts
+can still arrive. Recovery clears pending delivery
 without sending a second notification.
 
 **Monitor silent** means the last running snapshot is more than three minutes

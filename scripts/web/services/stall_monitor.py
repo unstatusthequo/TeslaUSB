@@ -61,10 +61,7 @@ class Record:
     def public(self, now):
         row = {k: getattr(self, k) for k in
                ('component', 'state', 'reason', 'since', 'last_progress_at', 'incident')}
-        # Show a dead worker immediately, but publish its open incident for
-        # private alerts only after startup grace. Keep the original start time.
-        if self.state == 'action_needed' and now - self.started < STARTUP_GRACE:
-            row['incident'] = None
+        row['startup_grace'] = now - self.started < STARTUP_GRACE
         return row
 
 

@@ -428,7 +428,7 @@ def _safe_disk_usage(path: str):
         return None
 
 
-def _classify_severity(snap: dict) -> tuple:
+def _classify_severity(snap: dict, progress: Optional[dict]) -> tuple:
     """Combine current progress with the last worker and disk checks."""
     worker_running = snap['worker_running']
     pending_count = snap['pending_count']
@@ -436,13 +436,10 @@ def _classify_severity(snap: dict) -> tuple:
     disk_warning_mb = snap['disk_warning_mb']
     disk_critical_mb = snap['disk_critical_mb']
     disk_known = snap['disk_known']
-    snapshot = progress_status.read()
-    progress = None
-    if snapshot and snapshot['monitor'] == 'running' and not snapshot['silent']:
-        progress = next(row for row in snapshot['components'] if row['component'] == 'archive')
-
-    if progress is None:
+    if progress is None or progress['state'] not in progress_status.PRIORITY:
         stale_sev, stale_msg = 'unknown', 'Archive progress unknown.'
+    elif progress['reason'] == 'worker_down' and not pending_count:
+        stale_sev, stale_msg = 'ok', 'Archive queue empty.'
     else:
         state = progress['state']
         stale_sev = {'degraded': 'warning', 'action_needed': 'critical'}.get(state, 'ok')
@@ -451,10 +448,7 @@ def _classify_severity(snap: dict) -> tuple:
     # Worker-down with pending work is critical regardless of staleness.
     if (not worker_running) and pending_count > 0:
         stale_sev = 'critical'
-        stale_msg = (
-            f"Archive worker is NOT RUNNING with {pending_count} clips "
-            f"pending — videos are being lost!"
-        )
+        stale_msg = 'Archive worker is NOT RUNNING — videos are being lost!'
 
     # Disk-space severity overlay. Skip entirely when the disk-usage
     # stat failed (``disk_known=False``) so a transient OSError does
@@ -480,7 +474,7 @@ def _classify_severity(snap: dict) -> tuple:
         disk_msg = ''
 
     # Resolve the higher-severity message.
-    rank = {'unknown': 0, 'ok': 0, 'warning': 1, 'error': 2, 'critical': 3}
+    rank = {'unknown': 0, 'ok': 0, 'warning': 1, 'critical': 2}
     if rank[disk_sev] > rank[stale_sev]:
         return disk_sev, disk_msg
     if rank[disk_sev] == rank[stale_sev] and disk_sev != 'ok':
@@ -557,10 +551,12 @@ def _compute_health(db_path: str, archive_root: str) -> Dict[str, Any]:
     return _with_progress(snap)
 
 
-def _with_progress(snap: dict) -> dict:
+def _with_progress(snap: dict, snapshot=None) -> dict:
     # Progress advances between watchdog ticks. Read it outside the state lock.
     if snap['checked_at']:
-        snap['severity'], snap['message'] = _classify_severity(snap)
+        rows = progress_status.read_live(snapshot) or ()
+        progress = next((row for row in rows if row['component'] == 'archive'), None)
+        snap['severity'], snap['message'] = _classify_severity(snap, progress)
     return snap
 
 
@@ -571,7 +567,7 @@ def get_health() -> Dict[str, Any]:
     return _with_progress(snap)
 
 
-def get_status() -> Dict[str, Any]:
+def get_status(*, snapshot=None) -> Dict[str, Any]:
     """Return health + retention state in one snapshot."""
     with _state_lock:
         snap = dict(_last_health)
@@ -583,7 +579,7 @@ def get_status() -> Dict[str, Any]:
             _thread is not None and _thread.is_alive()
         )
         snap['check_interval_seconds'] = _check_interval
-    return _with_progress(snap)
+    return _with_progress(snap, snapshot)
 
 
 # ---------------------------------------------------------------------------

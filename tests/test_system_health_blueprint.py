@@ -533,23 +533,24 @@ def test_archive_block_paused(monkeypatch):
 
 
 @pytest.mark.parametrize('severity,expected', [
-    ('error', 'error'), ('critical', 'error'), ('warning', 'warn'), ('unknown', 'unknown'),
+    ('error', 'error'), ('critical', 'error'), ('warning', 'warn'), ('unknown', 'unknown'), ('future', 'unknown'),
+    (None, 'unknown'),
 ])
 def test_archive_block_watchdog_verdict(monkeypatch, severity, expected):
     import blueprints.system_health as sh
     from services import archive_queue, archive_watchdog, archive_worker
 
     monkeypatch.setattr(archive_queue, 'get_queue_status',
-                        lambda: {'pending': 0, 'dead_letter': 0})
+                        lambda: {'pending': 3, 'dead_letter': 2})
     monkeypatch.setattr(archive_watchdog, 'get_status',
                         lambda: {'severity': severity,
-                                 'message': 'Disk almost full'})
+                                 'message': 'x' * 200})
     monkeypatch.setattr(archive_worker, 'get_status',
                         lambda: {'worker_running': True, 'paused': False})
 
     block = sh._archive_block()
     assert block['severity'] == expected
-    assert 'Disk almost full' in block['message']
+    assert block['message'] == 'x' * 160 + ' · 3 queued · 2 failed'
 
 
 def test_archive_block_files_lost_24h_warns(monkeypatch):

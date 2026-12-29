@@ -89,13 +89,19 @@ def _cloud():
 
 
 def _service():
-    snapshot = progress_status.read()
-    if not snapshot or snapshot['silent'] or snapshot['monitor'] != 'running':
-        return
-    for row in snapshot['components']:
+    active, held = [], []
+    rows = progress_status.read_live()
+    if rows is None:
+        raise ValueError('Progress unavailable')
+    for row in rows:
         incident = row['incident']
-        if row['state'] == 'action_needed' and incident and incident[1] is None:
-            yield Event('service', f"{row['component']}:{incident[0]}", 'action_needed')
+        if incident and incident[1] is None:
+            event = Event('service', f"{row['component']}:{incident[0]}", 'action_needed')
+            if row['state'] == 'action_needed' and not row['startup_grace']:
+                active.append(event)
+            else:
+                held.append(event)
+    return active, held
 
 
 def collect(queue):
@@ -127,5 +133,11 @@ def collect(queue):
                     queue.finish_baseline(name)
                 break
             queue.record_many(events, source=name, ready=ready, cutoff=cutoff)
-    queue.record_many(list(_service()), source='service')
+    try:
+        active, held = _service()
+        held_ids = {queue.event_id(event) for event in held}
+        keys = queue.record_many(active)
+        queue.cancel_pending('service', keys, held_ids=held_ids)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        unavailable.append('service')
     return unavailable

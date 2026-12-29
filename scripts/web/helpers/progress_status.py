@@ -31,6 +31,9 @@ def _stamp(value):
 def _component(row, name):
     if (row['component'] != name or row['state'] not in PRIORITY or row['reason'] not in REASONS):
         raise ValueError
+    grace = row.get('startup_grace', False)
+    if type(grace) is not bool:
+        raise ValueError
     incident = row['incident']
     if incident is not None:
         start, end, reason = incident
@@ -38,14 +41,18 @@ def _component(row, name):
             raise ValueError
         incident = [_stamp(start), None if end is None else _stamp(end), reason]
     last = row['last_progress_at']
-    return dict(component=name, state=row['state'], reason=row['reason'], since=_stamp(row['since']),
+    return dict(component=name, startup_grace=grace, state=row['state'], reason=row['reason'], since=_stamp(row['since']),
                 last_progress_at=None if last is None else _stamp(last), incident=incident)
 
 
-def read():
+def read(*, missing=None):
     """Only return known fields, including when used in a shared diagnostics report."""
     try:
-        with PATH.open('rb') as stream:
+        try:
+            stream = PATH.open('rb')
+        except FileNotFoundError:
+            return missing
+        with stream:
             data = json.loads(stream.read(8192))
         stamp = data['boottime_s']
         if type(stamp) not in (int, float) or stamp < 0:
@@ -61,6 +68,19 @@ def read():
                     components=[_component(row, name) for row, name in zip(data['components'], COMPONENTS)])
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None
+
+
+def read_live(snapshot=None):
+    """Live rows, an empty list for shutdown or fresh boot, or None if unavailable."""
+    if snapshot is None:
+        snapshot = read(missing={'monitor': 'stopping'})
+    if not snapshot or snapshot.get('silent'):
+        return None
+    if snapshot.get('monitor') == 'stopping':
+        return []
+    if snapshot.get('monitor') == 'running':
+        return snapshot['components']
+    return None
 
 
 def _utc(stamp):

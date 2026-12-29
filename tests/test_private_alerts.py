@@ -613,7 +613,7 @@ def progress(sources, tmp_path, monkeypatch):
         rows = []
         for name, state in zip(progress_status.COMPONENTS, states):
             incident = None
-            if state in ('action_needed', 'recovering', 'degraded', 'recovered'):
+            if state in ('action_needed', 'recovering', 'degraded', 'recovered', 'paused'):
                 incident = [start, stamp if state == 'recovered' else None, 'no_progress']
             rows.append(dict(component=name, state=state, since=stamp, reason='watching',
                              incident=incident, last_progress_at=None))
@@ -642,17 +642,13 @@ def test_service_alerts_per_incident(queue, progress, clock):
 
 
 @pytest.mark.parametrize('state', ['starting', 'paused', 'degraded', 'recovering', 'recovered',
-                                   'ok', 'idle', 'missing', 'corrupt', 'silent', 'stopping'])
+                                   'ok', 'idle', 'missing', 'stopping'])
 def test_service_suppresses_delayed_alert(queue, progress, state):
     owner, messages = capture()
     progress(['action_needed'] * 3)
     alert_sources.collect(queue)
     if state == 'missing':
         progress_status.PATH.unlink()
-    elif state == 'corrupt':
-        progress_status.PATH.write_bytes(b'{')
-    elif state == 'silent':
-        progress(['action_needed'] * 3, boot=1)
     elif state == 'stopping':
         progress(['action_needed'] * 3, monitor='stopping')
     else:
@@ -669,6 +665,53 @@ def test_recovery_clears_only_that_components_retry(queue, progress, clock):
     assert queue.deliver(Subscription(lambda key, body: 503)) == 0
     clock.return_value += 60
     progress(['recovered', 'action_needed', 'ok'])
+    alert_sources.collect(queue)
+    assert queue.deliver(owner) == 1
+    assert messages[0]['delayed']
+
+
+@pytest.mark.parametrize('failure', ['silent', 'corrupt', 'invalid_grace', 'missing_boot_id', 'read', 'write'])
+def test_service_unavailable_keeps_pending(queue, progress, monkeypatch, failure):
+    progress(['action_needed', 'idle', 'idle'])
+    alert_sources.collect(queue)
+    queue.record(Event('recording', 'other', 'gap'))
+    if failure == 'silent':
+        progress(['idle'] * 3, boot=1)
+    elif failure == 'corrupt':
+        progress_status.PATH.write_bytes(b'{')
+    elif failure == 'invalid_grace':
+        data = json.loads(progress_status.PATH.read_text())
+        data['components'][0]['startup_grace'] = 'false'
+        progress_status.PATH.write_text(json.dumps(data))
+    elif failure == 'missing_boot_id':
+        progress_status.BOOT.unlink()
+    elif failure == 'read':
+        monkeypatch.setattr(progress_status, 'read', Mock(side_effect=PermissionError))
+    else:
+        monkeypatch.setattr(queue, 'record_many', Mock(side_effect=sqlite3.OperationalError))
+    assert alert_sources.collect(queue) == ['service']
+    owner, messages = capture()
+    assert queue.deliver(owner) == 2
+    assert {m['kind'] for m in messages} == {'service', 'recording'}
+
+
+@pytest.mark.parametrize('hold', ['paused', 'degraded', 'recovering'])
+def test_open_incident_retains_retry(queue, progress, clock, hold):
+    progress(['action_needed', 'idle', 'idle'])
+    alert_sources.collect(queue)
+    assert queue.deliver(Subscription(lambda key, body: 503)) == 0
+    owner, messages = capture()
+    started = clock()
+    for seconds, state in [(10, hold), (10, 'action_needed'), (15, hold)]:
+        clock.return_value += seconds
+        progress([state, 'idle', 'idle'])
+        queue = AlertQueue(queue.path, clock=clock)
+        alert_sources.collect(queue)
+        assert queue.deliver(owner) == 0
+        with closing(sqlite3.connect(queue.path)) as db:
+            assert db.execute('SELECT first_seen, attempts, due FROM alerts').fetchall() == [
+                (started, 1, started + 30)]
+    progress(['action_needed', 'idle', 'idle'])
     alert_sources.collect(queue)
     assert queue.deliver(owner) == 1
     assert messages[0]['delayed']

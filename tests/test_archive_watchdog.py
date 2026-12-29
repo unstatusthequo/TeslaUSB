@@ -48,13 +48,15 @@ def progress(monkeypatch, tmp_path):
     write_progress('idle', 'empty')
 
 
-def write_progress(state, reason):
+def write_progress(state, reason, monitor="running", boot=500):
     stamp = '2026-12-28T10:00:00+00:00'
     rows = [dict(component=name, state='idle', reason='empty', since=stamp,
                  incident=None, last_progress_at=None) for name in progress_status.COMPONENTS]
     rows[1].update(state=state, reason=reason)
+    if state == 'action_needed':
+        rows[1]['incident'] = [stamp, None, reason]
     progress_status.PATH.write_text(json.dumps(dict(
-        version=1, boot_id='synthetic', monitor='running', boottime_s=500,
+        version=1, boot_id='synthetic', monitor=monitor, boottime_s=boot,
         written_at=stamp, components=rows)))
 
 
@@ -212,6 +214,40 @@ class TestArchiveWatchdogLifecycle:
 
 
 class TestArchiveWatchdogSeverity:
+    @pytest.mark.parametrize('rows', [[], [dict(component='archive', state='future', reason='empty')]])
+    def test_unknown_archive_row(self, db, archive_root, monkeypatch, rows):
+        monkeypatch.setattr(progress_status, 'read', lambda **kw: dict(
+            monitor='running', silent=False, components=rows))
+        monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda path: None)
+        assert archive_watchdog._compute_health(db, archive_root)['severity'] == 'unknown'
+
+    @pytest.mark.parametrize('status', ['silent', 'stopping', 'missing', 'corrupt'])
+    @pytest.mark.parametrize('free,pending,expected', [
+        (10000, 0, 'unknown'), (300, 0, 'warning'), (50, 0, 'critical'), (10000, 1, 'critical')])
+    def test_unavailable_overlays(self, db, archive_root, monkeypatch, status, free, pending, expected):
+        if status == 'missing':
+            progress_status.PATH.unlink()
+        elif status == 'corrupt':
+            progress_status.PATH.write_bytes(b'{')
+        else:
+            write_progress('action_needed', 'no_progress',
+                           'running' if status == 'silent' else 'stopping', 1)
+        monkeypatch.setattr(archive_worker, 'is_running', lambda: False)
+        monkeypatch.setattr(archive_watchdog, '_safe_disk_usage', lambda path: _fake_usage(free))
+        monkeypatch.setattr(archive_watchdog.archive_queue, 'get_queue_status',
+                            lambda path: dict(pending=pending))
+        snap = archive_watchdog._compute_health(db, archive_root)
+        assert snap['severity'] == expected
+        assert snap['actionable'] == (expected == 'critical')
+        if pending:
+            assert 'NOT RUNNING' in snap['message']
+
+    def test_classify_without_io(self, monkeypatch):
+        monkeypatch.setattr(progress_status, 'read', lambda: pytest.fail('unexpected read'))
+        snap = dict(worker_running=True, pending_count=1, disk_free_mb=400,
+                    disk_warning_mb=500, disk_critical_mb=100, disk_known=True)
+        assert archive_watchdog._classify_severity(snap, None)[0] == 'warning'
+
     @pytest.mark.parametrize('state,free,severity,words', [
         ('degraded', 50, 'critical', ('CRITICAL',)),
         ('degraded', 300, 'warning', ('degraded', 'low')),
@@ -513,12 +549,13 @@ class TestArchiveWatchdogActionable:
         )
         snap = archive_watchdog._compute_health(db, archive_root)
         assert snap['severity'] == 'critical'
-        assert 'NOT RUNNING with 1 clips pending' in snap['message']
+        assert 'NOT RUNNING' in snap['message'] and '1 clips pending' not in snap['message']
         assert snap['actionable'] is True
 
     def test_worker_not_running_with_empty_queue_is_not_actionable(
         self, db, archive_root, monkeypatch,
     ):
+        write_progress('action_needed', 'worker_down')
         # Worker dead but no work to do — there's no urgency.
         monkeypatch.setattr(
             archive_watchdog.shutil, 'disk_usage',
@@ -528,6 +565,7 @@ class TestArchiveWatchdogActionable:
             archive_worker, 'is_running', lambda: False,
         )
         snap = archive_watchdog._compute_health(db, archive_root)
+        assert snap['severity'] == 'ok'
         assert snap['actionable'] is False
 
     def test_disk_critical_is_actionable(

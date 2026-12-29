@@ -582,9 +582,43 @@ def test_dead_worker_visible_before_alert_grace_ends(monitor, snapshots, monkeyp
     clock = SimpleNamespace(monotonic=lambda: 0)
     monkeypatch.setattr(sm, 'time', clock)
     snapshots.a['worker_running'] = False
-    for t in (0, 299, 300):
+    from datetime import datetime, timedelta
+    wall = datetime.fromisoformat(WALL)
+    monkeypatch.setattr(sm, 'datetime', SimpleNamespace(now=lambda tz: wall + timedelta(seconds=t)))
+    for t in range(0, 301, 30):
         clock.monotonic = lambda: t
         monitor.tick()
         row = status.read()['components'][1]
         assert (row['state'], row['reason']) == ('action_needed', 'worker_down')
-        assert len(list(alert_sources._service())) == (1 if t == 300 else 0)
+        assert row['incident'] == [WALL, None, 'worker_down']
+        assert row['startup_grace'] is (t < 300)
+        assert len(alert_sources._service()[0]) == (1 if t == 300 else 0)
+
+
+def test_idle_dead_archive_does_not_alert(monitor, snapshots, monkeypatch):
+    snapshots.a['worker_running'] = False
+    monkeypatch.setattr(sm.archive_watchdog, 'get_health', lambda: dict(pending_count=0))
+    clock = SimpleNamespace(monotonic=lambda: 0)
+    monkeypatch.setattr(sm, 'time', clock)
+    for t in range(0, 301, 30):
+        clock.monotonic = lambda: t
+        monitor.tick()
+    row = status.read()['components'][1]
+    assert row['state'] == 'idle' and row['incident'] is None
+
+
+def test_health_reads_once(monitor, monkeypatch):
+    from blueprints import system_health
+    monitor.tick()
+    read = Mock(wraps=status.read)
+    monkeypatch.setattr(status, 'read', read)
+    monkeypatch.setattr(system_health, '_BLOCKS', tuple(
+        pair for pair in system_health._BLOCKS if pair[0] in ('archive', 'progress')))
+    monkeypatch.setattr(sm.archive_watchdog, '_last_health', dict(
+        checked_at=WALL, worker_running=True, pending_count=0, disk_free_mb=1000,
+        disk_warning_mb=500, disk_critical_mb=100, disk_known=True))
+    monkeypatch.setattr(sm.archive_watchdog.archive_queue, 'get_queue_status', lambda: {})
+    monkeypatch.setattr(sm.archive_worker, 'get_status', lambda: dict(worker_running=True))
+    result = system_health._build_health()['archive']
+    assert result['severity'] == 'ok'
+    read.assert_called_once()

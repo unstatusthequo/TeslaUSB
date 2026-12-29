@@ -240,14 +240,17 @@ class AlertQueue:
         db.execute('INSERT OR IGNORE INTO sentry_history VALUES (?,?)', (scope, key))
         return True
 
+    def event_id(self, event):
+        identity = f'{event.kind}:{event.source}'.encode()
+        return hmac.new(self._salt, identity, hashlib.sha256).hexdigest()[:32]
+
     def record_many(self, events, *, source=None, ready=frozenset(), cutoff=None):
         baseline = source is not None and source not in ready
         now = int(self.clock())
         keys = []
         with closing(self._connect()) as db, db:
             for event in events:
-                identity = f'{event.kind}:{event.source}'.encode()
-                key = hmac.new(self._salt, identity, hashlib.sha256).hexdigest()[:32]
+                key = self.event_id(event)
                 keys.append(key)
                 due = first = now
                 if event.kind == 'sentry':
@@ -264,22 +267,26 @@ class AlertQueue:
                     WHERE alerts.due IS NOT NULL AND
                         (alerts.state != excluded.state OR alerts.first_seen > excluded.first_seen)
                 """, (key, event.kind, event.state, first, due))
-            if source == 'service':
-                # A delayed notification is useful only while the incident needs action.
-                # Keep acknowledgements across holds and retries of the same incident.
-                pending = db.execute(
-                    "SELECT id FROM alerts WHERE kind='service' AND due IS NOT NULL"
-                ).fetchall()
-                for row in pending:
-                    if row['id'] not in keys:
-                        db.execute('DELETE FROM alerts WHERE id=?', (row['id'],))
         return keys
+
+    def cancel_pending(self, kind, keep_ids, *, held_ids=()):
+        """Retain open retries. Recording the event again releases a hold."""
+        with closing(self._connect()) as db, db:
+            pending = db.execute(
+                'SELECT id, state FROM alerts WHERE kind=? AND due IS NOT NULL', (kind,)
+            ).fetchall()
+            for key, state in pending:
+                if key in held_ids:
+                    if state != 'held':
+                        db.execute("UPDATE alerts SET state='held' WHERE id=? AND due IS NOT NULL", (key,))
+                elif key not in keep_ids:
+                    db.execute('DELETE FROM alerts WHERE id=? AND due IS NOT NULL', (key,))
 
     def _attempt(self, db, subscription, key):
         now = int(self.clock())
         if not subscription.active or subscription.muted(now):
             return None
-        row = db.execute('SELECT * FROM alerts WHERE id=? AND due<=?', (key, now)).fetchone()
+        row = db.execute("SELECT * FROM alerts WHERE id=? AND due<=? AND state!='held'", (key, now)).fetchone()
         if row is None:
             return False
         data = dict(id=key, kind=row['kind'], state=row['state'],
@@ -328,7 +335,7 @@ class AlertQueue:
             with db:
                 db.execute('UPDATE alerts SET due=?, delayed=1 WHERE due>?', (now, now + 3600))
             keys = db.execute("""
-                SELECT id FROM alerts WHERE due <= ? ORDER BY due, rowid LIMIT ?
+                SELECT id FROM alerts WHERE due <= ? AND state!='held' ORDER BY due, rowid LIMIT ?
             """, (now, limit)).fetchall()
             sent = 0
             for key, in keys:
