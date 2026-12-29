@@ -52,7 +52,7 @@ These notes record which changes have run on hardware. The changelog repeats the
 
 - [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55) mode switching: Not yet tested on a Pi.
 - [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107) spare-card guide: Tested on a disposable Pi Zero 2 W spare card. Not yet tested in a vehicle... yet
-- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) hardware watchdog: Verification on both Bookworm and Trixie remains open.
+- [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61) hardware watchdog: Verification on Trixie remains open.
 
 ## Before a release
 

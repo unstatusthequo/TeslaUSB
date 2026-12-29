@@ -156,10 +156,10 @@ def test_save_failure(card, monkeypatch, failure, capsys):
     assert SMB not in out + err + str(error.value) and AP not in out + err + str(error.value)
 
 
-@pytest.mark.parametrize("case", ["ok", "swap", "low", "legacy", "root", "missing", "unsupported"])
+@pytest.mark.parametrize("case", ["ok", "swap", "low", "legacy", "root", "missing", "unsupported", "bookworm"])
 def test_preflight(card, monkeypatch, case, capsys):
     monkeypatch.setattr(guide.platform, "freedesktop_os_release",
-                        lambda: {"ID": "debian", "VERSION_ID": "11" if case == "unsupported" else "13"})
+                        lambda: {"ID": "debian", "VERSION_ID": {"unsupported": "11", "bookworm": "12"}.get(case, "13")})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setenv("SUDO_USER", "example")
 

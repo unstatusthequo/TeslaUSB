@@ -11,13 +11,14 @@ TeslaUSB Redux has no published release. Every change below is on `main` and lis
 No revision has a vehicle test. Upgrade only while parked.
 
 1. Make a verified backup of the whole card.
-2. Back up `config.yaml` and [update `upgrade.sh`](readme.md#upgrade) before you run it. An `upgrade.sh` from before [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) can overwrite your settings.
-3. Configure a [trusted unmetered Wi-Fi profile](docs/operator/HOTSPOT.md) before setup, upgrades or cloud transfers. [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19)
-4. On that network, run `bash upgrade.sh --preflight` and [review the plan](docs/operator/UPGRADE.md#review-the-plan). Preflight leaves the installation unchanged. A `block` stops the upgrade. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
-5. Run `bash upgrade.sh`. The upgrade keeps a rollback point and never switches USB mode.
-6. Run `sudo ./setup_usb.sh` while parked. Setup interrupts recording. It installs the mode switch service from [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55), the updated service units from [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) and [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60), the helper permissions for manual USB commands and the watchdog check from [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61).
-7. If setup stages a new watchdog setting, reboot. Then [verify ownership](docs/operator/MAINTENANCE.md#check-the-hardware-watchdog) before you rerun setup.
-8. Before you drive, run the [first recording check](readme.md#check-your-first-recording) and confirm your cameras under **Settings > Recording Status**.
+2. Check the release with `grep VERSION_CODENAME /etc/os-release`. If it says `bookworm`, stop. Setup now refuses Bookworm. Install Trixie on a new card and [move your settings](docs/operator/MAINTENANCE.md#replace-the-card) with `carry_settings.py`. [#154](https://github.com/unstatusthequo/TeslaUSB/issues/154)
+3. Back up `config.yaml` and [update `upgrade.sh`](readme.md#upgrade) before you run it. An `upgrade.sh` from before [#134](https://github.com/unstatusthequo/TeslaUSB/issues/134) can overwrite your settings.
+4. Configure a [trusted unmetered Wi-Fi profile](docs/operator/HOTSPOT.md) before setup, upgrades or cloud transfers. [#19](https://github.com/unstatusthequo/TeslaUSB/issues/19)
+5. On that network, run `bash upgrade.sh --preflight` and [review the plan](docs/operator/UPGRADE.md#review-the-plan). Preflight leaves the installation unchanged. A `block` stops the upgrade. [#11](https://github.com/unstatusthequo/TeslaUSB/issues/11)
+6. Run `bash upgrade.sh`. The upgrade keeps a rollback point and never switches USB mode.
+7. Run `sudo ./setup_usb.sh` while parked. Setup interrupts recording. It installs the mode switch service from [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55), the updated service units from [#39](https://github.com/unstatusthequo/TeslaUSB/issues/39) and [#60](https://github.com/unstatusthequo/TeslaUSB/issues/60), the helper permissions for manual USB commands and the watchdog check from [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61).
+8. If setup stages a new watchdog setting, reboot. Then [verify ownership](docs/operator/MAINTENANCE.md#check-the-hardware-watchdog) before you rerun setup.
+9. Before you drive, run the [first recording check](readme.md#check-your-first-recording) and confirm your cameras under **Settings > Recording Status**.
 
 ### If an upgrade fails
 
@@ -60,12 +61,13 @@ No revision has a vehicle test. Upgrade only while parked.
 - Guided setup and the first recording check have passed synthetic tests only.
 - The last spare-card test used `4b822f9` on a Pi Zero 2 W. That revision predates guided setup. [#107](https://github.com/unstatusthequo/TeslaUSB/issues/107)
 - Mode switching has not run on a Pi. [#55](https://github.com/unstatusthequo/TeslaUSB/issues/55)
-- Watchdog checks still need verification on Bookworm and Trixie. [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61)
+- Watchdog checks still need verification on Trixie. [#61](https://github.com/unstatusthequo/TeslaUSB/issues/61)
 
 See [hardware test status](docs/contributor/CHANGE_EVIDENCE.md#hardware-test-status) for the recorded notes.
 
 ### Install and upgrade
 
+- [#154](https://github.com/unstatusthequo/TeslaUSB/issues/154) Setup supports only Raspberry Pi OS Trixie (Debian 13) and refuses Bookworm. To upgrade a Bookworm card, install Trixie on a new card and move your settings with `carry_settings.py`.
 - [#45](https://github.com/unstatusthequo/TeslaUSB/issues/45) Use `carry_settings.py --export FILE --config PATH` from a current Git checkout to read a mounted backup and `--restore` after setup on the new card. Check both cards and each changed value before typing `yes`.
 - [#109](https://github.com/unstatusthequo/TeslaUSB/issues/109) guides [interactive setup](readme.md#install) through private passwords, fallback Wi-Fi, Music and drive sizing. Confirm settings before sizing. Reruns keep existing images. Declining the sizes keeps the saved settings.
 - [#108](https://github.com/unstatusthequo/TeslaUSB/issues/108) adds a [trusted Wi-Fi guide](docs/operator/HOTSPOT.md) for setup and upgrade downloads. Choose saved profiles by name, set hotspot limits and confirm replacements without losing spent usage.
