@@ -4,8 +4,8 @@ Single daemon thread that observes the archive subsystem and reports
 health to the web UI. Two responsibilities, both interleaved into one
 thread to stay under the Pi Zero 2 W resource budget:
 
-1. **Health watchdog** (every 60 s by default): compute staleness of the
-   most recent successful copy, classify a severity, and surface the
+1. **Health watchdog** (every 60 s by default): combine the archive
+   progress verdict with worker liveness and disk space. Return the
    summary via :func:`get_health` for the ``/api/archive/status`` JSON
    endpoint and the persistent UI banner.
 
@@ -60,6 +60,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from helpers import progress_status
 from services import archive_queue
 from services import task_coordinator
 
@@ -72,13 +73,6 @@ logger = logging.getLogger(__name__)
 
 # Default tick interval. Overridden by ``ARCHIVE_QUEUE_WATCHDOG_CHECK_INTERVAL_SECONDS``.
 _DEFAULT_CHECK_INTERVAL = 60.0
-
-# Severity thresholds (seconds since the last successful copy). Active
-# only when the queue has pending work — an empty queue with no recent
-# copy is normal (no clips to archive).
-_STALE_WARNING_SECONDS = 5 * 60       # 5 min  → WARNING
-_STALE_ERROR_SECONDS = 10 * 60        # 10 min → ERROR + banner
-_STALE_CRITICAL_SECONDS = 20 * 60     # 20 min → CRITICAL + persistent banner
 
 # Retention cadence: 24 h with 5–15 min jitter on first iteration so a
 # fleet of Pis doesn't all prune at the same wall clock time.
@@ -129,10 +123,9 @@ _db_path: Optional[str] = None
 _archive_root: Optional[str] = None
 _check_interval: float = _DEFAULT_CHECK_INTERVAL
 
-# Last cached health snapshot — refreshed each tick, served by
-# :func:`get_health` so HTTP polling is O(1).
+# Worker, queue and disk observations from the last tick.
 _last_health: Dict[str, Any] = {
-    'severity': 'ok',
+    'severity': 'unknown',
     'message': 'Archive watchdog has not yet run.',
     'last_successful_copy_at': None,
     'last_successful_copy_age_seconds': None,
@@ -435,78 +428,25 @@ def _safe_disk_usage(path: str):
         return None
 
 
-def _classify_severity(*,
-                       worker_running: bool,
-                       pending_count: int,
-                       last_copy_age_seconds: Optional[float],
-                       disk_free_mb: int,
-                       disk_warning_mb: int,
-                       disk_critical_mb: int,
-                       disk_known: bool = True) -> tuple:
-    """Return ``(severity, message)`` for the watchdog tick.
+def _classify_severity(snap: dict) -> tuple:
+    """Combine current progress with the last worker and disk checks."""
+    worker_running = snap['worker_running']
+    pending_count = snap['pending_count']
+    disk_free_mb = snap['disk_free_mb']
+    disk_warning_mb = snap['disk_warning_mb']
+    disk_critical_mb = snap['disk_critical_mb']
+    disk_known = snap['disk_known']
+    snapshot = progress_status.read()
+    progress = None
+    if snapshot and snapshot['monitor'] == 'running' and not snapshot['silent']:
+        progress = next(row for row in snapshot['components'] if row['component'] == 'archive')
 
-    Pure function so tests can drive every branch without mocking the
-    DB or filesystem. Disk-space severity overrides staleness severity
-    when it's higher (CRITICAL beats ERROR beats WARNING beats OK).
-
-    ``disk_known`` is False when ``shutil.disk_usage`` raised OSError
-    (e.g. ``archive_root`` briefly inaccessible). In that case the
-    disk overlay is skipped entirely so a transient stat failure does
-    not pop a misleading "0 MB free, CRITICAL" banner. The companion
-    ``archive_worker._check_disk_space_guard`` likewise fails open on
-    OSError — the watchdog now matches that "fail-quiet on stat
-    error" behavior.
-    """
-    # Staleness severity. Only escalates when there is pending work in
-    # the queue — an idle worker with an empty queue is normal.
-    if pending_count == 0 or last_copy_age_seconds is None:
-        stale_sev = 'ok'
-        stale_msg = (
-            "Archive worker is idle (no pending clips)."
-            if pending_count == 0 else
-            "Archive worker has not yet copied a clip."
-        )
-    elif last_copy_age_seconds < _STALE_WARNING_SECONDS:
-        stale_sev = 'ok'
-        stale_msg = (
-            f"Archive worker is healthy "
-            f"({pending_count} pending, last copy "
-            f"{int(last_copy_age_seconds)}s ago)."
-        )
-    elif last_copy_age_seconds < _STALE_ERROR_SECONDS:
-        # Issue #180 — informative rather than alarming. 5–10 min
-        # without a copy is the normal signature of a load-pause
-        # under heavy backlog (Pi Zero 2 W's SDIO bus contention),
-        # not a "videos may be lost" emergency. Keep the metric so
-        # the operator can correlate with system load.
-        stale_sev = 'warning'
-        stale_msg = (
-            f"Archive worker slow: no copy in "
-            f"{int(last_copy_age_seconds // 60)} min "
-            f"({pending_count} queued). Often caused by SD-card load."
-        )
-    elif last_copy_age_seconds < _STALE_CRITICAL_SECONDS:
-        # Issue #180 — escalate the wording rather than the alarm.
-        # 10–20 min is concerning but not yet "videos are being
-        # lost" — Tesla's RecentClips circular buffer is ~60 min,
-        # so we still have time to drain.
-        stale_sev = 'error'
-        stale_msg = (
-            f"Archive worker not making progress: no copy in "
-            f"{int(last_copy_age_seconds // 60)} min "
-            f"({pending_count} queued). Check system load and "
-            f"SD-card health."
-        )
+    if progress is None:
+        stale_sev, stale_msg = 'unknown', 'Archive progress unknown.'
     else:
-        # 20 min+ stall with pending work IS the genuine emergency —
-        # Tesla's RecentClips ring buffer is rolling clips out faster
-        # than we can copy them. Keep the loud alarm for this case.
-        stale_sev = 'critical'
-        stale_msg = (
-            f"Archive worker is STALLED: no copy in "
-            f"{int(last_copy_age_seconds // 60)} min "
-            f"({pending_count} queued) — videos are being lost!"
-        )
+        state = progress['state']
+        stale_sev = {'degraded': 'warning', 'action_needed': 'critical'}.get(state, 'ok')
+        stale_msg = f"Archive worker {state} ({progress['reason']}).".replace('_', ' ')
 
     # Worker-down with pending work is critical regardless of staleness.
     if (not worker_running) and pending_count > 0:
@@ -540,7 +480,7 @@ def _classify_severity(*,
         disk_msg = ''
 
     # Resolve the higher-severity message.
-    rank = {'ok': 0, 'warning': 1, 'error': 2, 'critical': 3}
+    rank = {'unknown': 0, 'ok': 0, 'warning': 1, 'error': 2, 'critical': 3}
     if rank[disk_sev] > rank[stale_sev]:
         return disk_sev, disk_msg
     if rank[disk_sev] == rank[stale_sev] and disk_sev != 'ok':
@@ -574,16 +514,6 @@ def _compute_health(db_path: str, archive_root: str) -> Dict[str, Any]:
     disk_used_mb = max(disk_total_mb - disk_free_mb, 0)
     disk_warning_mb, disk_critical_mb = _resolve_disk_thresholds()
 
-    severity, message = _classify_severity(
-        worker_running=worker_running,
-        pending_count=pending_count,
-        last_copy_age_seconds=age,
-        disk_free_mb=disk_free_mb,
-        disk_warning_mb=disk_warning_mb,
-        disk_critical_mb=disk_critical_mb,
-        disk_known=disk_known,
-    )
-
     # Issue #180 follow-up — only flag the snapshot as ``actionable``
     # when the operator can actually do something to fix the problem.
     # Most ERROR/CRITICAL severities are caused by transient backlog +
@@ -608,8 +538,6 @@ def _compute_health(db_path: str, archive_root: str) -> Dict[str, Any]:
     actionable = bool(worker_down_with_work or disk_critical)
 
     snap: Dict[str, Any] = {
-        'severity': severity,
-        'message': message,
         'actionable': actionable,
         'last_successful_copy_at': last_copy_iso,
         'last_successful_copy_age_seconds': int(age) if age is not None else None,
@@ -623,25 +551,24 @@ def _compute_health(db_path: str, archive_root: str) -> Dict[str, Any]:
         'disk_warning_mb': disk_warning_mb,
         'disk_critical_mb': disk_critical_mb,
         'disk_known': disk_known,
-        'disk_warning': (
-            disk_known
-            and severity != 'ok'
-            and disk_free_mb < disk_warning_mb
-        ),
+        'disk_warning': disk_known and disk_free_mb < disk_warning_mb,
         'checked_at': _iso_now(),
     }
+    return _with_progress(snap)
+
+
+def _with_progress(snap: dict) -> dict:
+    # Progress advances between watchdog ticks. Read it outside the state lock.
+    if snap['checked_at']:
+        snap['severity'], snap['message'] = _classify_severity(snap)
     return snap
 
 
 def get_health() -> Dict[str, Any]:
-    """Return the most recent cached health snapshot.
-
-    Cheap (returns a copy of the in-memory dict). Updated by the
-    background loop every ``check_interval`` seconds; an HTTP polling
-    UI never blocks on a DB query.
-    """
+    """Combine the cached worker, queue and disk checks with current progress."""
     with _state_lock:
-        return dict(_last_health)
+        snap = dict(_last_health)
+    return _with_progress(snap)
 
 
 def get_status() -> Dict[str, Any]:
@@ -656,7 +583,7 @@ def get_status() -> Dict[str, Any]:
             _thread is not None and _thread.is_alive()
         )
         snap['check_interval_seconds'] = _check_interval
-    return snap
+    return _with_progress(snap)
 
 
 # ---------------------------------------------------------------------------

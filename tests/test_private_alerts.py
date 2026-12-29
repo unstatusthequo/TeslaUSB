@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from helpers import progress_status
 from services import alert_sources, network_policy as network, recording_status
 from services.private_alerts import AlertQueue, Event, Subscription
 
@@ -60,6 +61,7 @@ def sources(tmp_path, monkeypatch):
     import config
     from services import file_safety, incident_vault
 
+    monkeypatch.setattr(progress_status, 'PATH', tmp_path / 'progress.json')
     monkeypatch.setattr(file_safety, 'VAULT', tmp_path / 'vault')
     monkeypatch.setattr(incident_vault, '_OWNER', tmp_path.stat().st_uid)
     monkeypatch.setattr(config, 'RO_MNT_DIR', str(tmp_path / 'mount'))
@@ -598,3 +600,75 @@ def test_interrupted_drive_scan(queue, clock, monkeypatch, sources, reopen, fail
     assert poll() == 0
     assert recovered == 1 and not messages[0]['delayed']
     assert messages[0]['id'] == queue.record(new)
+
+
+@pytest.fixture
+def progress(sources, tmp_path, monkeypatch):
+    monkeypatch.setattr(progress_status, 'BOOT', tmp_path / 'boot')
+    progress_status.BOOT.write_text('synthetic')
+    monkeypatch.setattr(progress_status, 'boottime', lambda: 500)
+    stamp = '2026-12-28T10:00:00+00:00'
+
+    def write(states, *, start=stamp, monitor='running', boot=500):
+        rows = []
+        for name, state in zip(progress_status.COMPONENTS, states):
+            incident = None
+            if state in ('action_needed', 'recovering', 'degraded', 'recovered'):
+                incident = [start, stamp if state == 'recovered' else None, 'no_progress']
+            rows.append(dict(component=name, state=state, since=stamp, reason='watching',
+                             incident=incident, last_progress_at=None))
+        progress_status.PATH.write_text(json.dumps(dict(
+            version=1, boot_id='synthetic', monitor=monitor, boottime_s=boot,
+            written_at=stamp, components=rows)))
+    return write
+
+
+def test_service_alerts_per_incident(queue, progress, clock):
+    owner, messages = capture()
+    progress(['action_needed'] * 3)
+    alert_sources.collect(queue)
+    assert queue.deliver(owner) == 3
+    assert len({m['id'] for m in messages}) == 3
+    assert all(m['kind'] == 'service' and m['state'] == 'action_needed' for m in messages)
+    queue = AlertQueue(queue.path, clock=clock)
+    for state in ('action_needed', 'recovering', 'paused', 'degraded', 'action_needed', 'recovered'):
+        progress([state] * 3)
+        alert_sources.collect(queue)
+        assert queue.deliver(owner) == 0
+    progress(['ok', 'action_needed', 'idle'], start='2026-12-28T10:01:00+00:00')
+    alert_sources.collect(queue)
+    assert queue.deliver(owner) == 1
+    assert len({m['id'] for m in messages}) == 4
+
+
+@pytest.mark.parametrize('state', ['starting', 'paused', 'degraded', 'recovering', 'recovered',
+                                   'ok', 'idle', 'missing', 'corrupt', 'silent', 'stopping'])
+def test_service_suppresses_delayed_alert(queue, progress, state):
+    owner, messages = capture()
+    progress(['action_needed'] * 3)
+    alert_sources.collect(queue)
+    if state == 'missing':
+        progress_status.PATH.unlink()
+    elif state == 'corrupt':
+        progress_status.PATH.write_bytes(b'{')
+    elif state == 'silent':
+        progress(['action_needed'] * 3, boot=1)
+    elif state == 'stopping':
+        progress(['action_needed'] * 3, monitor='stopping')
+    else:
+        progress([state] * 3)
+    alert_sources.collect(queue)
+    assert queue.deliver(owner) == 0
+    assert not messages
+
+
+def test_recovery_clears_only_that_components_retry(queue, progress, clock):
+    owner, messages = capture()
+    progress(['action_needed'] * 3)
+    alert_sources.collect(queue)
+    assert queue.deliver(Subscription(lambda key, body: 503)) == 0
+    clock.return_value += 60
+    progress(['recovered', 'action_needed', 'ok'])
+    alert_sources.collect(queue)
+    assert queue.deliver(owner) == 1
+    assert messages[0]['delayed']

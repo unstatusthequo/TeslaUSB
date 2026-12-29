@@ -322,12 +322,9 @@ def _archive_block() -> Dict[str, Any]:
     paused_effective = paused or auto_paused
     pause_reason = _format_pause_reason(load_pause, disk_pause)
 
-    # Watchdog severity is the single source of truth for "should the
-    # operator be alarmed". We translate its 4-level ladder into the
-    # health card's 4-level vocabulary 1:1.
+    # Translate watchdog disk and progress severities into card colors.
     wd_sev = (watchdog.get('severity') or 'ok').lower()
-    if wd_sev not in (SEV_OK, SEV_WARN, SEV_ERROR):
-        wd_sev = SEV_UNKNOWN
+    wd_sev = {'critical': SEV_ERROR, 'warning': SEV_WARN}.get(wd_sev, wd_sev)
 
     # Issue #180 — keep an at-a-glance "queued, est. ETA" tail visible
     # whenever there's pending work, regardless of which severity
@@ -347,8 +344,7 @@ def _archive_block() -> Dict[str, Any]:
     # Issue #180 — when the watchdog severity (or paused / lost-files
     # branch) wins, we still want the dead-letter count visible so the
     # operator knows there's also failed work waiting in /jobs. The
-    # watchdog message itself already includes "(N queued)", so we
-    # don't append queue_tail to that branch — only the failed tail.
+    # watchdog message describes the cause. Keep queue depth alongside it.
     dead_tail = ''
     if dead > 0:
         dead_tail = f' \u00b7 {dead} failed'
@@ -365,7 +361,7 @@ def _archive_block() -> Dict[str, Any]:
         msg = 'Worker not running' + queue_tail + dead_tail
     elif wd_sev == SEV_ERROR:
         sev = SEV_ERROR
-        msg = (watchdog.get('message') or 'Watchdog error')[:160] + dead_tail
+        msg = (watchdog.get('message') or 'Watchdog error')[:160] + queue_tail + dead_tail
     elif worker.get('source_unavailable'):
         sev = SEV_WARN
         msg = 'TeslaCam unavailable. Waiting to retry queued clips.'
@@ -401,7 +397,10 @@ def _archive_block() -> Dict[str, Any]:
             msg = f'Paused: {pause_reason}' + queue_tail
     elif wd_sev == SEV_WARN:
         sev = SEV_WARN
-        msg = (watchdog.get('message') or 'Watchdog warn')[:160] + dead_tail
+        msg = (watchdog.get('message') or 'Watchdog warn')[:160] + queue_tail + dead_tail
+    elif wd_sev == SEV_UNKNOWN:
+        sev = SEV_UNKNOWN
+        msg = (watchdog.get('message') or 'Archive progress unknown.') + queue_tail
     elif pending > 200:
         sev = SEV_WARN
         if eta_human:

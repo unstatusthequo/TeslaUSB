@@ -18,6 +18,7 @@ from services import archive_watchdog, archive_worker, indexing_worker, task_coo
 from helpers import progress_status as status
 
 log = logging.getLogger(__name__)
+STARTUP_GRACE = 300
 NO_PROGRESS_LIMITS = {'archive': (600, 1200), 'indexer': (600, 1800)}
 LIMITS = {
     'all_handlers_busy': (60, 300), 'slow_handler': (300, 900),
@@ -57,9 +58,14 @@ class Record:
     resumed: float | None = None
     changed: float = 0
 
-    def public(self):
-        return {k: getattr(self, k) for k in
-                ('component', 'state', 'reason', 'since', 'last_progress_at', 'incident')}
+    def public(self, now):
+        row = {k: getattr(self, k) for k in
+               ('component', 'state', 'reason', 'since', 'last_progress_at', 'incident')}
+        # Show a dead worker immediately, but publish its open incident for
+        # private alerts only after startup grace. Keep the original start time.
+        if self.state == 'action_needed' and now - self.started < STARTUP_GRACE:
+            row['incident'] = None
+        return row
 
 
 def _verdict(r, now):
@@ -72,7 +78,7 @@ def _verdict(r, now):
     elif s.fault:
         checks = [(s.fault, now - r.fault_since)]
         normal = ('paused', s.fault)
-    elif now - r.started < 300:
+    elif now - r.started < STARTUP_GRACE:
         return 'starting', 'startup'
     elif not s.pending:
         return 'idle', 'empty'
@@ -310,7 +316,7 @@ class Monitor:
                                          incident=(gap, wall, 'monitor_gap'))
             payload = dict(version=1, boot_id=status.BOOT.read_text().strip(), boottime_s=boot,
                            written_at=wall, monitor='stopping' if stopping else 'running',
-                           components=[r.public() for r in records])
+                           components=[r.public(now) for r in records])
             _write(payload)
             if stopping or self.stop.is_set():
                 return

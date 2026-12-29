@@ -532,20 +532,23 @@ def test_archive_block_paused(monkeypatch):
     assert 'Paused' in block['message']
 
 
-def test_archive_block_watchdog_error(monkeypatch):
+@pytest.mark.parametrize('severity,expected', [
+    ('error', 'error'), ('critical', 'error'), ('warning', 'warn'), ('unknown', 'unknown'),
+])
+def test_archive_block_watchdog_verdict(monkeypatch, severity, expected):
     import blueprints.system_health as sh
     from services import archive_queue, archive_watchdog, archive_worker
 
     monkeypatch.setattr(archive_queue, 'get_queue_status',
                         lambda: {'pending': 0, 'dead_letter': 0})
     monkeypatch.setattr(archive_watchdog, 'get_status',
-                        lambda: {'severity': 'error',
+                        lambda: {'severity': severity,
                                  'message': 'Disk almost full'})
     monkeypatch.setattr(archive_worker, 'get_status',
                         lambda: {'worker_running': True, 'paused': False})
 
     block = sh._archive_block()
-    assert block['severity'] == 'error'
+    assert block['severity'] == expected
     assert 'Disk almost full' in block['message']
 
 

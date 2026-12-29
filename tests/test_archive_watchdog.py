@@ -3,7 +3,7 @@
 Coverage matches the issue spec:
 
 * TestArchiveWatchdogLifecycle      — start, stop, idempotent
-* TestArchiveWatchdogSeverity       — every branch of _classify_severity
+* TestArchiveWatchdogSeverity       — monitor verdicts and disk overlays
 * TestArchiveWatchdogDiskSpace      — synthetic disk_usage drives warn/crit
 * TestArchiveWatchdogReporting      — get_health() / get_status() shape
 * TestArchiveRetention              — prune deletes mp4 by mtime, preserves
@@ -11,13 +11,12 @@ Coverage matches the issue spec:
                                       DOES NOT delete trips/waypoints/events
                                       (the May 7 contract)
 
-The severity classifier is a pure function (`_classify_severity`) so most
-branches are tested without mocking the DB or filesystem at all.
 """
 
 from __future__ import annotations
 
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -25,6 +24,7 @@ import time
 
 import pytest
 
+from helpers import progress_status
 from services import archive_queue
 from services import archive_watchdog
 from services import archive_worker
@@ -37,6 +37,25 @@ from test_archive_worker import _build_minimal_mp4
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def progress(monkeypatch, tmp_path):
+    monkeypatch.setattr(progress_status, 'PATH', tmp_path / 'progress.json')
+    monkeypatch.setattr(progress_status, 'BOOT', tmp_path / 'boot')
+    progress_status.BOOT.write_text('synthetic')
+    monkeypatch.setattr(progress_status, 'boottime', lambda: 500)
+    write_progress('idle', 'empty')
+
+
+def write_progress(state, reason):
+    stamp = '2026-12-28T10:00:00+00:00'
+    rows = [dict(component=name, state='idle', reason='empty', since=stamp,
+                 incident=None, last_progress_at=None) for name in progress_status.COMPONENTS]
+    rows[1].update(state=state, reason=reason)
+    progress_status.PATH.write_text(json.dumps(dict(
+        version=1, boot_id='synthetic', monitor='running', boottime_s=500,
+        written_at=stamp, components=rows)))
 
 
 @pytest.fixture
@@ -66,7 +85,7 @@ def _reset_module_state(synchronized_clock):
         task_coordinator._waiter_count = 0
     # Reset watchdog module state so each test starts clean.
     archive_watchdog._last_health = {
-        'severity': 'ok',
+        'severity': 'unknown',
         'message': 'Archive watchdog has not yet run.',
         'last_successful_copy_at': None,
         'last_successful_copy_age_seconds': None,
@@ -188,201 +207,48 @@ class TestArchiveWatchdogLifecycle:
 
 
 # ---------------------------------------------------------------------------
-# TestArchiveWatchdogSeverity (acceptance criterion 6 — pure function)
+# TestArchiveWatchdogSeverity
 # ---------------------------------------------------------------------------
 
 
 class TestArchiveWatchdogSeverity:
-    """Drive every branch of `_classify_severity` without filesystem/DB."""
+    @pytest.mark.parametrize('state,free,severity,words', [
+        ('degraded', 50, 'critical', ('CRITICAL',)),
+        ('degraded', 300, 'warning', ('degraded', 'low')),
+        ('action_needed', 300, 'critical', ('action needed',)),
+        ('action_needed', None, 'critical', ('action needed',)),
+    ])
+    def test_disk_overlay(self, db, archive_root, monkeypatch, state, free, severity, words):
+        write_progress(state, 'no_progress')
+        monkeypatch.setattr(archive_worker, 'is_running', lambda: True)
+        monkeypatch.setattr(archive_watchdog, '_safe_disk_usage',
+                            lambda path: None if free is None else _fake_usage(free))
+        snap = archive_watchdog._compute_health(db, archive_root)
+        assert snap['severity'] == severity
+        for word in words:
+            assert word in snap['message']
 
-    def test_ok_when_no_pending(self):
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=0,
-            last_copy_age_seconds=None,
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'ok'
-        assert 'idle' in msg.lower()
+    @pytest.mark.parametrize('read', [archive_watchdog.get_health, archive_watchdog.get_status])
+    def test_status_tracks_progress_between_ticks(self, db, archive_root, monkeypatch, read):
+        monkeypatch.setattr(archive_watchdog.shutil, 'disk_usage', lambda path: _fake_usage(10000))
+        archive_watchdog._last_health.update(archive_watchdog._compute_health(db, archive_root))
+        write_progress('action_needed', 'no_progress')
+        assert read()['severity'] == 'critical'
+        write_progress('paused', 'source_unavailable')
+        assert read()['severity'] == 'ok'
+        progress_status.PATH.unlink()
+        assert read()['severity'] == 'unknown'
 
-    def test_ok_when_recent_copy_and_pending(self):
-        sev, _msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=3,
-            last_copy_age_seconds=60,  # 1 min — fresh
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'ok'
-
-    def test_warning_at_5_min_stale_with_pending(self):
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=2,
-            last_copy_age_seconds=6 * 60,  # 6 min
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'warning'
-        assert 'slow' in msg.lower() or 'min' in msg.lower()
-
-    def test_error_at_10_min_stale_with_pending(self):
-        # Acceptance criterion 6: 10 min trigger — banner-worthy.
-        # Issue #180 — wording was toned down from the alarmist
-        # "may be stalled — videos may be lost!" to a neutral
-        # "not making progress" since 10 min without a copy is the
-        # normal signature of a load-pause under heavy backlog,
-        # not yet an emergency. CRITICAL (20 min+) keeps the loud
-        # "STALLED ... videos are being lost!" wording.
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=5,
-            last_copy_age_seconds=15 * 60,  # 15 min
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'error'
-        assert 'no copy in' in msg.lower()
-        assert 'min' in msg.lower()
-        assert '5 queued' in msg.lower()
-
-    def test_critical_at_20_min_stale_with_pending(self):
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=10,
-            last_copy_age_seconds=25 * 60,  # 25 min
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'critical'
-        assert 'stalled' in msg.lower() or 'lost' in msg.lower()
-
-    def test_critical_when_worker_dead_with_pending(self):
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=False,
-            pending_count=4,
-            last_copy_age_seconds=30,  # would otherwise be ok
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'critical'
-        assert 'not running' in msg.lower()
-
-    def test_worker_dead_but_no_pending_is_ok(self):
-        # No pending work + no worker is fine (e.g., disabled subsystem).
-        sev, _msg = archive_watchdog._classify_severity(
-            worker_running=False,
-            pending_count=0,
-            last_copy_age_seconds=None,
-            disk_free_mb=10_000,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'ok'
-
-    def test_disk_warning_when_otherwise_ok(self):
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=0,
-            last_copy_age_seconds=None,
-            disk_free_mb=300,  # < 500 MB
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'warning'
-        assert '300' in msg or 'low' in msg.lower()
-
-    def test_disk_critical_overrides_stale_warning(self):
-        # Stale = warning, disk = critical → final severity = critical.
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=2,
-            last_copy_age_seconds=6 * 60,  # warning
-            disk_free_mb=50,  # critical
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'critical'
-        assert 'critical' in msg.lower()
-
-    def test_stale_critical_overrides_disk_warning(self):
-        # Stale = critical, disk = warning → final = critical (stale wins).
-        sev, _msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=2,
-            last_copy_age_seconds=25 * 60,  # critical
-            disk_free_mb=300,  # warning
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'critical'
-
-    def test_equal_severity_combines_messages(self):
-        # Both warning → message should contain both halves.
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=2,
-            last_copy_age_seconds=6 * 60,
-            disk_free_mb=300,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-        )
-        assert sev == 'warning'
-        # Message has staleness AND disk info combined.
-        assert 'slow' in msg.lower()
-        assert '300' in msg
-
-    def test_severity_thresholds_are_5_10_20_minutes(self):
-        # Verify the literal threshold constants the issue spec mandates.
-        assert archive_watchdog._STALE_WARNING_SECONDS == 5 * 60
-        assert archive_watchdog._STALE_ERROR_SECONDS == 10 * 60
-        assert archive_watchdog._STALE_CRITICAL_SECONDS == 20 * 60
-
-    def test_disk_known_false_skips_disk_overlay(self):
-        # Regression: PR #90 reviewer Info #1.
-        # When disk_usage stat fails (disk_known=False), the disk
-        # overlay must be skipped entirely so a transient OSError
-        # does NOT escalate severity to 'critical' via disk_free_mb=0.
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=True,
-            pending_count=0,
-            last_copy_age_seconds=None,
-            disk_free_mb=0,            # would normally be < critical
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-            disk_known=False,          # OSError happened
-        )
-        assert sev == 'ok'
-        assert 'CRITICAL' not in msg
-        assert '0 MB' not in msg
-
-    def test_disk_known_false_does_not_mask_stale_critical(self):
-        # disk_known=False must not suppress a real staleness-driven
-        # critical: the worker is dead with pending work — the user
-        # MUST see that banner regardless of disk-stat health.
-        sev, msg = archive_watchdog._classify_severity(
-            worker_running=False,
-            pending_count=4,
-            last_copy_age_seconds=30,
-            disk_free_mb=0,
-            disk_warning_mb=500,
-            disk_critical_mb=100,
-            disk_known=False,
-        )
-        assert sev == 'critical'
-        assert 'not running' in msg.lower()
-
-
-# ---------------------------------------------------------------------------
-# TestArchiveWatchdogDiskSpace
-# ---------------------------------------------------------------------------
+    @pytest.mark.parametrize('content', [None, b'{', b'{}'])
+    def test_unavailable(self, db, archive_root, monkeypatch, content):
+        progress_status.PATH.unlink()
+        if content:
+            progress_status.PATH.write_bytes(content)
+        monkeypatch.setattr(archive_watchdog.shutil, 'disk_usage', lambda path: _fake_usage(10000))
+        snap = archive_watchdog._compute_health(db, archive_root)
+        assert snap['severity'] == 'unknown'
+        assert 'unknown' in snap['message']
+        assert not snap['actionable']
 
 
 class TestArchiveWatchdogDiskSpace:
@@ -450,7 +316,7 @@ class TestArchiveWatchdogDiskSpace:
         monkeypatch.setattr(archive_watchdog.shutil, 'disk_usage', _raise)
         snap = archive_watchdog._compute_health(db, archive_root)
         assert snap['disk_known'] is False
-        # Severity comes from staleness (idle queue ⇒ ok), not disk.
+        # The monitor still reports an idle archive.
         assert snap['severity'] == 'ok'
         # Critical-disk message must NOT appear.
         assert 'CRITICAL' not in snap['message']
@@ -562,14 +428,17 @@ class TestArchiveWatchdogActionable:
         snap = archive_watchdog._compute_health(db, archive_root)
         assert snap['actionable'] is False
 
-    def test_running_worker_slow_or_stalled_is_not_actionable(
-        self, db, archive_root, monkeypatch,
+    @pytest.mark.parametrize('state,reason,severity', [
+        ('starting', 'startup', 'ok'), ('ok', 'watching', 'ok'),
+        ('paused', 'source_unavailable', 'ok'), ('paused', 'pause_flag', 'ok'),
+        ('paused', 'load', 'ok'), ('paused', 'disk', 'ok'),
+        ('degraded', 'no_progress', 'warning'), ('action_needed', 'no_progress', 'critical'),
+        ('recovering', 'no_progress', 'ok'), ('recovered', 'no_progress', 'ok'),
+    ])
+    def test_old_copy_with_pending_work_follows_monitor(
+        self, db, archive_root, monkeypatch, state, reason, severity,
     ):
-        # Insert a "last copied" row 25 minutes ago (well into the
-        # CRITICAL stall band) plus a pending row so the watchdog
-        # severity escalates to 'critical' / "videos are being lost!".
-        # actionable MUST still be False because the worker is
-        # running and the operator can't fix it from the web UI.
+        write_progress(state, reason)
         with sqlite3.connect(db) as conn:
             old_iso = time.strftime(
                 '%Y-%m-%dT%H:%M:%S+00:00',
@@ -605,23 +474,15 @@ class TestArchiveWatchdogActionable:
             archive_watchdog.shutil, 'disk_usage',
             lambda _p: _fake_usage(free_mb=10_000),
         )
-        # archive_worker.is_running() defaults to True via the lazy
-        # import path; we don't need to start a real worker for this
-        # test — the watchdog reads the "is the worker thread alive"
-        # bool, which is False here. To exercise the running-but-
-        # stalled branch we patch is_running to True.
-        monkeypatch.setattr(
-            archive_worker, 'is_running', lambda: True,
-        )
+        monkeypatch.setattr(archive_worker, 'is_running', lambda: True)
         snap = archive_watchdog._compute_health(db, archive_root)
-        assert snap['severity'] == 'critical'
-        # The banner gate MUST NOT fire just because the worker
-        # is slow under load — there's nothing the operator can do.
-        assert snap['actionable'] is False, (
-            "actionable must be False for stale-only conditions: a "
-            "running worker that's just slow gives the operator no "
-            "remedy and a banner would be pure noise."
-        )
+        assert snap['pending_count'] == 1
+        assert snap['last_successful_copy_age_seconds'] >= 1200
+        assert snap['severity'] == severity
+        assert state.replace('_', ' ') in snap['message']
+        if state == 'paused':
+            assert 'STALLED' not in snap['message']
+        assert snap['actionable'] is False
 
     def test_worker_not_running_with_pending_is_actionable(
         self, db, archive_root, monkeypatch,
@@ -652,6 +513,7 @@ class TestArchiveWatchdogActionable:
         )
         snap = archive_watchdog._compute_health(db, archive_root)
         assert snap['severity'] == 'critical'
+        assert 'NOT RUNNING with 1 clips pending' in snap['message']
         assert snap['actionable'] is True
 
     def test_worker_not_running_with_empty_queue_is_not_actionable(

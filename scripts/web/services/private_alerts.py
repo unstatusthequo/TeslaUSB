@@ -28,6 +28,7 @@ _STATES = {
     'recording': ('gap',),
     'archive': ('failed',),
     'cloud': ('failed',),
+    'service': ('action_needed',),
 }
 
 
@@ -43,7 +44,7 @@ class Event:
             raise ValueError('Invalid alert event')
 
     def current_at(self, started):
-        return self.kind == 'recording' or (self.kind == 'incident' and (
+        return self.kind in ('recording', 'service') or (self.kind == 'incident' and (
             self.state in ('received', 'collecting') or
             self.observed_at is not None and self.observed_at >= started))
 
@@ -263,6 +264,15 @@ class AlertQueue:
                     WHERE alerts.due IS NOT NULL AND
                         (alerts.state != excluded.state OR alerts.first_seen > excluded.first_seen)
                 """, (key, event.kind, event.state, first, due))
+            if source == 'service':
+                # A delayed notification is useful only while the incident needs action.
+                # Keep acknowledgements across holds and retries of the same incident.
+                pending = db.execute(
+                    "SELECT id FROM alerts WHERE kind='service' AND due IS NOT NULL"
+                ).fetchall()
+                for row in pending:
+                    if row['id'] not in keys:
+                        db.execute('DELETE FROM alerts WHERE id=?', (row['id'],))
         return keys
 
     def _attempt(self, db, subscription, key):

@@ -364,7 +364,8 @@ def _check_actions(tree):
 
 
 def test_no_actions():
-    for module in (sm, status):
+    from services import alert_sources
+    for module in (sm, status, alert_sources):
         _check_actions(ast.parse(Path(module.__file__).read_text()))
 
 
@@ -574,3 +575,16 @@ def test_failed_reader_does_not_hide_other_alarms(monitor, snapshots):
     snapshots.a.update(worker_running=False)
     monitor.tick()
     assert status.read()['components'][1]['reason'] == 'worker_down'
+
+
+def test_dead_worker_visible_before_alert_grace_ends(monitor, snapshots, monkeypatch):
+    from services import alert_sources
+    clock = SimpleNamespace(monotonic=lambda: 0)
+    monkeypatch.setattr(sm, 'time', clock)
+    snapshots.a['worker_running'] = False
+    for t in (0, 299, 300):
+        clock.monotonic = lambda: t
+        monitor.tick()
+        row = status.read()['components'][1]
+        assert (row['state'], row['reason']) == ('action_needed', 'worker_down')
+        assert len(list(alert_sources._service())) == (1 if t == 300 else 0)
